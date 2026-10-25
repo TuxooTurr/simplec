@@ -16,6 +16,7 @@ import asyncio
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
+from backend.folder_tree import tree_from_paths
 from db.requirements_store import RequirementsStore
 
 router = APIRouter()
@@ -29,6 +30,8 @@ class AddRequirementBody(BaseModel):
     # уже посчитан генерацией кейсов; повторный вызов LLM тут не нужен.
     qa_doc: str = Field(default="")
     qa_doc_truncated: bool = Field(default=False)
+    # Папка дерева «/Блок/Раздел/Фича»; "" — без папки.
+    folder: str = Field(default="")
 
 
 @router.get("/api/requirements")
@@ -38,7 +41,64 @@ def list_requirements(feature: str = Query(default="")) -> list[dict]:
 
 @router.post("/api/requirements")
 def add_requirement(body: AddRequirementBody) -> dict:
-    return RequirementsStore.add_requirement(body.name, body.feature, body.text, body.qa_doc, body.qa_doc_truncated)
+    return RequirementsStore.add_requirement(body.name, body.feature, body.text, body.qa_doc, body.qa_doc_truncated,
+                                             body.folder)
+
+
+# ── Дерево папок (блок → раздел → фича) ──────────────────────────────────────
+# Объявлено до /api/requirements/{req_id}: иначе DELETE …/folders примется за id требования.
+
+@router.get("/api/requirements/tree")
+def requirements_tree() -> dict:
+    """То же дерево, что у Zephyr Tool: [{name, path, count, children}], count — требования в папке и вложенных."""
+    items = RequirementsStore.list_requirements()
+    return {"folders": tree_from_paths([i.get("folder", "") for i in items], RequirementsStore.list_folders()),
+            "total": len(items)}
+
+
+class FolderBody(BaseModel):
+    path: str = Field(..., min_length=1)
+
+
+class MoveFolderBody(BaseModel):
+    source: str = Field(..., min_length=1)
+    # Полный новый путь: переименование — тот же родитель с новым именем, перенос — новый родитель.
+    target: str = Field(..., min_length=1)
+
+
+class MoveRequirementsBody(BaseModel):
+    ids: list[str] = Field(..., min_length=1)
+    folder: str = Field(default="")
+
+
+def _folder_call(f, *args):
+    try:
+        return f(*args)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Папка не найдена — обновите дерево")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/api/requirements/folders")
+def create_folder(body: FolderBody) -> dict:
+    return {"path": _folder_call(RequirementsStore.create_folder, body.path)}
+
+
+@router.post("/api/requirements/folders/move")
+def move_folder(body: MoveFolderBody) -> dict:
+    return {"path": _folder_call(RequirementsStore.move_folder, body.source, body.target)}
+
+
+@router.delete("/api/requirements/folders")
+def delete_folder(path: str = Query(..., min_length=1)) -> dict:
+    _folder_call(RequirementsStore.delete_folder, path)
+    return {"status": "deleted"}
+
+
+@router.post("/api/requirements/move")
+def move_requirements(body: MoveRequirementsBody) -> dict:
+    return {"moved": _folder_call(RequirementsStore.move_requirements, body.ids, body.folder)}
 
 
 @router.delete("/api/requirements/{req_id}")

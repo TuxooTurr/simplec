@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo, useRef, useState } from "react";
-import { ChevronRight, FilePlus2, FileText, Folder, FolderOpen, FolderPlus, Layers, MoreHorizontal, Pencil, Search, Sparkles, X } from "lucide-react";
+import { ChevronRight, FilePlus2, FileText, Folder, FolderOpen, FolderPlus, Layers, MoreHorizontal, Pencil, Search, Sparkles, Trash2, X } from "lucide-react";
 import Floating from "@/components/jiratool/Floating";
 import { DRAG_CASES, type ZFolder } from "@/lib/zephyrApi";
 import { isInside, type Parent, type Staging, type StagedCase, type StagedFolder } from "@/lib/zephyrStaging";
@@ -52,7 +52,7 @@ function NameInput({ initial, depth, onDone }: { initial: string; depth: number;
  */
 export default function FolderTree({
   folders, selected, onSelect, total, staging, pickedCase, onPickCase, onMoveCase, onMoveFolder,
-  onCreateFolder, onRenameFolder, onMoveExisting, onDropCases, onNewCase,
+  onCreateFolder, onRenameFolder, onMoveExisting, onDropCases, onNewCase, onDeleteFolder, labels,
 }: {
   folders: ZFolder[];
   /** Путь выбранной папки; "" — все кейсы. */
@@ -72,7 +72,12 @@ export default function FolderTree({
   /** Кейсы из списка бросили на папку. */
   onDropCases?: (keys: string[], folder: string) => void;
   onNewCase?: (folder: string) => void;
+  /** Пункт меню «Удалить папку» — только если передан. */
+  onDeleteFolder?: (path: string) => void;
+  /** Подписи для чужого содержимого (например, требований в «Данных»); по умолчанию — про кейсы. */
+  labels?: { all?: string; tree?: string; newItem?: string };
 }) {
+  const allLabel = labels?.all ?? "Все кейсы";
   const [open, setOpen] = useState<Set<string>>(() => new Set(folders.map(f => f.path)));
   const [q, setQ] = useState("");
   const [drag, setDrag] = useState<Drag>(null);
@@ -232,7 +237,8 @@ export default function FolderTree({
           <Floating anchor={menuBtn} onClose={() => setMenu(null)} width={200} role="menu" ariaLabel={`Папка ${f.name}`} className="p-1">
             {menuItem(FolderPlus, "Новая подпапка", () => { setOpen(o => new Set(o).add(f.path)); setEdit({ mode: "new", path: f.path }); })}
             {menuItem(Pencil, "Переименовать", () => setEdit({ mode: "rename", path: f.path }))}
-            {onNewCase && menuItem(FilePlus2, "Новый кейс здесь", () => onNewCase(f.path))}
+            {onNewCase && menuItem(FilePlus2, labels?.newItem ?? "Новый кейс здесь", () => onNewCase(f.path))}
+            {onDeleteFolder && menuItem(Trash2, "Удалить папку", () => onDeleteFolder(f.path))}
           </Floating>
         )}
         {has && expanded && (
@@ -272,9 +278,9 @@ export default function FolderTree({
         <div {...dropProps("e:")} className={`group flex items-center gap-1.5 px-2 py-1 rounded-md cursor-pointer text-sm
             ${over === "e:" ? "ring-2 ring-primary bg-primary/10" : selected === "" ? "bg-primary/10 text-primary font-medium" : "text-text-main hover:bg-bg-subtle"}`}
           onClick={() => onSelect("")} role="button" tabIndex={0} onKeyDown={e => e.key === "Enter" && onSelect("")}
-          title={editable ? "Все кейсы. Бросьте сюда папку — она переедет в корень проекта" : "Все кейсы"}>
+          title={editable ? `${allLabel}. Бросьте сюда папку — она переедет в корень дерева` : allLabel}>
           <Layers className="w-4 h-4 text-text-muted" />
-          <span className="flex-1">Все кейсы</span>
+          <span className="flex-1">{allLabel}</span>
           {total ? <span className="text-[11px] text-text-muted tabular-nums">{total}</span> : null}
           {editable && (
             <button type="button" onClick={e => { e.stopPropagation(); setEdit({ mode: "new", path: "" }); }} title="Новая папка в корне проекта"
@@ -282,7 +288,7 @@ export default function FolderTree({
               <FolderPlus className="w-3.5 h-3.5" /> папка</button>
           )}
         </div>
-        <ul role="tree" aria-label="Папки кейсов" className="mt-0.5">
+        <ul role="tree" aria-label={labels?.tree ?? "Папки кейсов"} className="mt-0.5">
           {edit?.mode === "new" && edit.path === "" && <li><NameInput initial="" depth={0} onDone={n => { setEdit(null); if (n) onCreateFolder?.("", n); }} /></li>}
           {folders.map(f => node(f, 0))}
           {found && found.keep.size === 0 && <li className="px-2 py-2 text-xs text-text-muted">Папок не найдено.</li>}

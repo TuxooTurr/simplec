@@ -32,6 +32,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from backend.api.jira_defects import _jira_request, _load_cfg
+from backend.folder_tree import tree_from_paths
 from db.postgres import get_db
 
 router = APIRouter()
@@ -211,29 +212,7 @@ def norm_result(x: dict) -> dict:
 
 
 # ── Дерево папок ─────────────────────────────────────────────────────────────
-
-def tree_from_paths(paths: list[str], extra: Optional[list[str]] = None) -> list[dict]:
-    """Пути кейсов «/A/B» → дерево [{name, path, count, children}] (count — кейсы в папке и вложенных).
-    extra — пустые папки (созданы в SimpleTest, кейсов ещё нет): узлы есть, счётчик не растёт."""
-    root: dict[str, Any] = {"children": {}}
-    for p in extra or []:
-        node, acc = root, ""
-        for part in [x for x in (p or "").split("/") if x]:
-            acc += "/" + part
-            node = node["children"].setdefault(part, {"name": part, "path": acc, "count": 0, "children": {}})
-    for p in paths:
-        node = root
-        acc = ""
-        for part in [x for x in (p or "").split("/") if x]:
-            acc += "/" + part
-            node = node["children"].setdefault(part, {"name": part, "path": acc, "count": 0, "children": {}})
-            node["count"] += 1
-
-    def out(n: dict) -> list[dict]:
-        return [{"name": c["name"], "path": c["path"], "count": c["count"], "children": out(c)}
-                for c in sorted(n["children"].values(), key=lambda x: x["name"].lower())]
-    return out(root)
-
+# tree_from_paths — пути кейсов → дерево (backend/folder_tree.py, общий с деревом требований).
 
 def tree_from_foldertree(data: Any, parent: str = "") -> list[dict]:
     """Ответ внутреннего foldertree → то же дерево. Корень бывает объектом с children/folders или массивом."""

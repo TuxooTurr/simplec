@@ -4,10 +4,11 @@ import { useState, useEffect, useRef } from "react";
 import {
   BookOpen, Plus, RefreshCw, Trash2, ChevronDown,
   Loader2, Smartphone, Tag, X, Save, Paperclip, FileText,
-  Code2, Bug, FolderOpen, Upload, ClipboardList, Sparkles, AlertTriangle,
+  Code2, Bug, Folder, FolderOpen, Upload, ClipboardList, Sparkles, AlertTriangle,
 } from "lucide-react";
 import { Select } from "@/components/ui";
 import NotionRenderer, { looksLikeMarkdown } from "@/components/NotionRenderer";
+import FolderTree from "@/components/zephyr/FolderTree";
 import { useWorkspace } from "@/contexts/WorkspaceContext";
 import {
   listEtalons, addEtalon, deleteEtalon, getEtalonStats, parseFile,
@@ -15,8 +16,10 @@ import {
   listDefects, addDefect, deleteDefect,
   listContextDocs, addContextDoc, deleteContextDoc,
   listRequirements, addRequirement, deleteRequirement, generateRequirementDoc,
+  getRequirementTree, createRequirementFolder, moveRequirementFolder, deleteRequirementFolder, moveRequirements,
   type Etalon, type Autotest, type Defect, type ContextDoc, type Requirement,
 } from "@/lib/api";
+import { DRAG_CASES, type ZFolder } from "@/lib/zephyrApi";
 
 const INPUT_CLS =
   "w-full border border-border-main rounded-lg px-3 py-2 text-sm bg-[var(--color-input-bg)] text-text-main placeholder:text-text-muted/60 focus:outline-none focus:ring-2 focus:ring-primary/30 focus:border-primary/40 transition-shadow duration-150";
@@ -1199,6 +1202,10 @@ function RequirementsTab() {
   const [genLoadingId, setGenLoadingId] = useState<string | null>(null);
   const [genError, setGenError]         = useState<Record<string, string>>({});
 
+  // Дерево «блок → раздел → фича» слева; folder — выбранная папка ("" — все требования).
+  const [tree, setTree]                 = useState<{ folders: ZFolder[]; total: number } | null>(null);
+  const [folder, setFolder]             = useState("");
+
   const load = async (isRefresh = false) => {
     if (isRefresh) setRefreshing(true);
     else setLoading(true);
@@ -1210,7 +1217,36 @@ function RequirementsTab() {
     }
   };
 
+  const loadTree = async () => {
+    try { setTree(await getRequirementTree()); } catch { /* ignore */ }
+  };
+
   useEffect(() => { load(); }, [filterFeature]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { loadTree(); }, []);
+
+  /** Правка дерева: после неё — свежие дерево и список (счётчики и пути требований меняются вместе). */
+  const treeAction = async (act: () => Promise<unknown>) => {
+    try {
+      await act();
+      await Promise.all([loadTree(), load(true)]);
+    } catch (err) { alert("Ошибка: " + String(err)); }
+  };
+  const leaf = (p: string) => p.slice(p.lastIndexOf("/") + 1);
+  const parentOf = (p: string) => p.slice(0, Math.max(0, p.lastIndexOf("/")));
+  /** Папку переименовали или перенесли — выбор в дереве едет вместе с ней. */
+  const followMove = (src: string, dst: string) =>
+    setFolder(f => (f === src || f.startsWith(src + "/") ? dst + f.slice(src.length) : f));
+  const moveFolder = (src: string, dst: string) =>
+    treeAction(async () => { await moveRequirementFolder(src, dst); followMove(src, dst); });
+  const removeFolder = (path: string) => {
+    if (!confirm(`Удалить папку «${leaf(path)}» вместе с подпапками?`)) return;
+    treeAction(async () => {
+      await deleteRequirementFolder(path);
+      if (folder === path || folder.startsWith(path + "/")) setFolder("");
+    });
+  };
+  const inFolder = (r: Requirement) => !folder || r.folder === folder || (r.folder ?? "").startsWith(folder + "/");
+  const shown = items.filter(inFolder);
 
   // «/etalons?req=<id>» — открыть конкретное требование (так его открывает Jira tool в новой вкладке):
   // раскрываем и прокручиваем к нему, когда список загрузится. Один раз — дальше человек листает сам.
@@ -1244,10 +1280,11 @@ function RequirementsTab() {
     if (!addName.trim() || !addText.trim()) return;
     setAddLoading(true);
     try {
-      await addRequirement({ name: addName, feature: addFeature, text: addText });
+      // Фича по умолчанию — имя выбранной папки: в дереве последний уровень и есть фича.
+      await addRequirement({ name: addName, feature: addFeature.trim() || (folder ? leaf(folder) : ""), text: addText, folder });
       setAddName(""); setAddFeature(""); setAddText(""); setFileName("");
       setShowAdd(false);
-      await load();
+      await Promise.all([load(), loadTree()]);
     } catch (err) { alert("Ошибка: " + String(err)); }
     finally { setAddLoading(false); }
   };
@@ -1257,6 +1294,7 @@ function RequirementsTab() {
     try {
       await deleteRequirement(id);
       setItems((prev) => prev.filter((i) => i.id !== id));
+      loadTree();
     } catch (err) { alert("Ошибка: " + String(err)); }
   };
 
@@ -1282,11 +1320,33 @@ function RequirementsTab() {
         Исходник и переработанный документ хранятся вместе, локально в проекте — без ChromaDB и эмбеддингов.
       </div>
 
-      <div className="flex items-center justify-between mb-4">
-        <p className="text-sm text-text-muted">{items.length} требований</p>
+      <div className="flex gap-4 items-start">
+      <aside className="w-72 flex-shrink-0 sticky top-0 h-[calc(100vh-9rem)] bg-bg-card border border-border-main rounded-xl p-2"
+        aria-label="Дерево требований">
+        {tree ? (
+          <FolderTree folders={tree.folders} total={tree.total} selected={folder} onSelect={setFolder}
+            labels={{ all: "Все требования", tree: "Папки требований", newItem: "Новое требование здесь" }}
+            onCreateFolder={(parent, name) => treeAction(() => createRequirementFolder(`${parent}/${name}`))}
+            onRenameFolder={(path, name) => moveFolder(path, `${parentOf(path)}/${name}`)}
+            onMoveExisting={(src, target) => moveFolder(src, `${target}/${leaf(src)}`)}
+            onDeleteFolder={removeFolder}
+            onDropCases={(ids, to) => treeAction(() => moveRequirements(ids, to))}
+            onNewCase={(path) => { setFolder(path); setShowAdd(true); }} />
+        ) : (
+          <div className="flex items-center gap-2 p-3 text-sm text-text-muted">
+            <Loader2 className="w-4 h-4 animate-spin text-primary" /> Загрузка дерева...
+          </div>
+        )}
+      </aside>
+
+      <div className="flex-1 min-w-0">
+      <div className="flex items-center justify-between gap-3 mb-4">
+        <p className="text-sm text-text-muted min-w-0 truncate" title={folder ? folder.slice(1).replaceAll("/", " / ") : undefined}>
+          {shown.length} требований{folder && <> · <span className="text-text-main">{folder.slice(1).replaceAll("/", " / ")}</span></>}
+        </p>
         <button
           onClick={() => setShowAdd(true)}
-          className="flex items-center gap-2 px-4 py-2 bg-primary text-white rounded-lg text-sm font-semibold
+          className="flex-shrink-0 whitespace-nowrap flex items-center gap-2 px-4 py-2 bg-primary text-white rounded-lg text-sm font-semibold
             hover:bg-primary-dark transition-all duration-150 active:scale-[0.98] shadow-sm hover:shadow-md"
         >
           <Plus className="w-4 h-4" /> Добавить требование
@@ -1328,9 +1388,16 @@ function RequirementsTab() {
             <div>
               <label className={`block ${LABEL_CLS} mb-1.5`}>Фича</label>
               <input value={addFeature} onChange={(e) => setAddFeature(e.target.value)}
-                className={INPUT_CLS} placeholder="Оплата, каталог..." />
+                className={INPUT_CLS} placeholder={folder ? leaf(folder) : "Оплата, каталог..."} />
             </div>
           </div>
+
+          <p className="flex items-center gap-1.5 mb-3 text-xs text-text-muted">
+            <Folder className="w-3.5 h-3.5 text-amber-500 flex-shrink-0" />
+            {folder
+              ? <>Папка: <span className="text-text-main">{folder.slice(1).replaceAll("/", " / ")}</span></>
+              : "Без папки — выберите папку в дереве слева"}
+          </p>
 
           <div className="mb-4">
             <label className={`block ${LABEL_CLS} mb-1.5`}>
@@ -1367,25 +1434,32 @@ function RequirementsTab() {
         <div className="flex items-center gap-2 py-8 text-text-muted text-sm">
           <Loader2 className="w-4 h-4 animate-spin text-primary" /> Загрузка...
         </div>
-      ) : items.length === 0 ? (
+      ) : shown.length === 0 ? (
         <div className="bg-bg-card border border-border-main rounded-xl p-10 text-center animate-fade-in">
           <div className="w-12 h-12 rounded-xl bg-emerald-50 flex items-center justify-center mx-auto mb-3">
             <ClipboardList className="w-6 h-6 text-emerald-500" />
           </div>
-          <p className="text-sm font-medium text-text-main mb-1">Требований нет</p>
+          <p className="text-sm font-medium text-text-main mb-1">{folder ? "В этой папке требований нет" : "Требований нет"}</p>
           <p className="text-xs text-text-muted">Добавьте требование, чтобы переработать его в QA-документацию</p>
         </div>
       ) : (
         <div className="space-y-2">
-          {items.map((item, idx) => (
+          {shown.map((item, idx) => (
             <div key={item.id} id={`req-${item.id}`}
               className="bg-bg-card border border-border-main rounded-xl overflow-hidden hover:shadow-sm transition-shadow duration-200 animate-slide-up scroll-mt-4"
               style={{ animationDelay: `${Math.min(idx * 30, 300)}ms` }}>
-              <div className="flex items-center gap-3 px-4 py-3">
+              {/* Шапку можно перетащить на папку дерева — требование переедет туда */}
+              <div className="flex items-center gap-3 px-4 py-3" draggable title="Перетащите на папку дерева, чтобы перенести"
+                onDragStart={(e) => { e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData(DRAG_CASES, JSON.stringify([item.id])); }}>
                 <button onClick={() => setExpanded(expanded === item.id ? null : item.id)}
                   className="flex-1 text-left min-w-0">
                   <p className="text-sm font-medium text-text-main truncate">{item.name}</p>
                   <div className="flex items-center gap-3 mt-0.5">
+                    {item.folder && item.folder !== folder && (
+                      <span className="flex items-center gap-1 text-xs text-text-muted min-w-0 truncate">
+                        <Folder className="w-3 h-3 flex-shrink-0" />{item.folder.slice(1).replaceAll("/", " / ")}
+                      </span>
+                    )}
                     {item.feature && (
                       <span className="flex items-center gap-1 text-xs text-text-muted flex-shrink-0">
                         <Tag className="w-3 h-3" />{item.feature}
@@ -1456,6 +1530,8 @@ function RequirementsTab() {
           ))}
         </div>
       )}
+      </div>
+      </div>
     </div>
   );
 }
@@ -1477,7 +1553,7 @@ export default function EtalonsSection() {
 
   return (
     <div className="p-6 overflow-y-auto scrollbar-thin animate-slide-up">
-      <div className="max-w-5xl mx-auto">
+      <div className="max-w-6xl mx-auto">
         {/* Заголовок */}
         <div className="mb-5">
           <h1 className="text-xl font-bold text-text-main mb-1">Данные</h1>

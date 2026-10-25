@@ -3,6 +3,7 @@
  */
 
 import { authHeaders } from "./authApi";
+import type { ZFolder } from "./zephyrApi";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "";
 
@@ -1156,6 +1157,8 @@ export interface Requirement {
   id: string;
   name: string;
   feature: string;
+  /** Папка дерева «/Блок/Раздел/Фича»; нет или "" — без папки (требования до появления дерева). */
+  folder?: string;
   text: string;
   qa_doc: string;
   qa_doc_truncated: boolean;
@@ -1169,7 +1172,7 @@ export async function listRequirements(feature?: string): Promise<Requirement[]>
 }
 
 export async function addRequirement(data: {
-  name: string; feature?: string; text: string; qa_doc?: string; qa_doc_truncated?: boolean;
+  name: string; feature?: string; text: string; qa_doc?: string; qa_doc_truncated?: boolean; folder?: string;
 }): Promise<Requirement> {
   return fetchJson("/api/requirements", {
     method: "POST",
@@ -1180,6 +1183,40 @@ export async function addRequirement(data: {
 
 export async function deleteRequirement(id: string): Promise<{ status: string }> {
   return fetchJson(`/api/requirements/${id}`, { method: "DELETE" });
+}
+
+// Дерево папок требований: блок → раздел → фича. Формат узлов — как у дерева Zephyr Tool.
+export async function getRequirementTree(): Promise<{ folders: ZFolder[]; total: number }> {
+  return fetchJson("/api/requirements/tree");
+}
+
+export async function createRequirementFolder(path: string): Promise<{ path: string }> {
+  return fetchJson("/api/requirements/folders", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path }),
+  });
+}
+
+/** Переименовать или перенести папку: target — полный новый путь. */
+export async function moveRequirementFolder(source: string, target: string): Promise<{ path: string }> {
+  return fetchJson("/api/requirements/folders/move", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ source, target }),
+  });
+}
+
+export async function deleteRequirementFolder(path: string): Promise<{ status: string }> {
+  return fetchJson(`/api/requirements/folders?path=${encodeURIComponent(path)}`, { method: "DELETE" });
+}
+
+export async function moveRequirements(ids: string[], folder: string): Promise<{ moved: number }> {
+  return fetchJson("/api/requirements/move", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ids, folder }),
+  });
 }
 
 export async function generateRequirementDoc(id: string, provider: string): Promise<Requirement> {

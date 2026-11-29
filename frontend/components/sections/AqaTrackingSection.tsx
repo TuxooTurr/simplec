@@ -11,7 +11,7 @@ import JenkinsRunModal from "@/components/aqa/JenkinsRunModal";
 import LaunchesCard from "@/components/aqa/LaunchesCard";
 import LaunchModal from "@/components/aqa/LaunchModal";
 import RoadmapList from "@/components/aqa/RoadmapList";
-import RoadmapTimeline, { DONE_CLS, LATE_CLS, STATUS_COLORS, ZOOMS, peopleColors, type ColorBy } from "@/components/aqa/RoadmapTimeline";
+import RoadmapTimeline, { DONE_CLS, OVERRUN_BG, STATUS_COLORS, ZOOMS, peopleColors, type ColorBy } from "@/components/aqa/RoadmapTimeline";
 import { Problem, fmtWhen } from "@/components/aqa/widgets";
 import {
   getAqaCommits, getAqaRoadmap, getAqaSettings, getAqaTestops, saveAqaSettings,
@@ -253,8 +253,12 @@ export default function AqaTrackingSection() {
                 </>}
               <span className="inline-flex items-center gap-1"><span className={`h-2.5 w-4 rounded ${DONE_CLS}`} />
                 <span className="flex h-3.5 w-3.5 items-center justify-center rounded-full bg-emerald-500 text-[9px] text-white">✓</span> выполнена в срок</span>
-              <span className="inline-flex items-center gap-1"><span className={`h-2.5 w-4 rounded ${LATE_CLS}`} />
-                <span className="flex h-3.5 w-3.5 items-center justify-center rounded-full bg-red-600 text-[9px] font-bold text-white">!</span> нарушение срока</span>
+              <span className="inline-flex items-center gap-1">
+                <span className="relative h-2.5 w-7 overflow-hidden rounded">
+                  <span className={`absolute inset-y-0 left-0 w-3 ${DONE_CLS}`} />
+                  <span className="absolute inset-y-0 left-3 right-0" style={{ background: OVERRUN_BG }} />
+                </span>
+                <span className="flex h-3.5 w-3.5 items-center justify-center rounded-full bg-red-600 text-[9px] font-bold text-white">!</span> выполнена с нарушением срока</span>
               <span className="inline-flex items-center gap-1">
                 <span className="relative h-2.5 w-7 overflow-hidden rounded">
                   <span className="absolute inset-y-0 left-0 w-3 bg-blue-500/85" />

@@ -168,6 +168,11 @@ def _generate(key: str) -> dict:
     plan_start = (now() + timedelta(days=r.randint(-40, 20))).date()
     plan_end = plan_start + timedelta(days=r.randint(7, 60))
     done = _ST[status]["statusCategory"]["key"] == "done"
+    if done and itype in ("История", "Дефект") and r.random() < 0.4:
+        # Часть закрытых — с опозданием: плановое окончание на 1–5 дней раньше закрытия.
+        # Роадмап AQA показывает такие зелёной полосой до срока и красной рябью после.
+        plan_end = (updated - timedelta(days=r.randint(1, 5))).date()
+        plan_start = min(plan_start, plan_end - timedelta(days=7))
     fields: dict[str, Any] = {
         "summary": summary,
         "issuetype": TYPES[itype],

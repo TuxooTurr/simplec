@@ -26,17 +26,17 @@ const MONTHS = ["янв", "фев", "мар", "апр", "май", "июн", "и�
 
 const dayNum = (iso: string) => { const [y, m, d] = iso.split("-").map(Number); return Date.UTC(y, m - 1, d) / 86_400_000; };
 
-/** Открытые: в работе — синий, не начата — серый, дефект — оранжевый. Закрытые — зелёная (в срок) или красная
- *  (позже планового окончания): так при любой раскраске. Красный занят нарушением срока, поэтому дефект — оранжевый. */
+/** Открытые: в работе — синий, не начата — серый, дефект — оранжевый. Закрытые — зелёная, даже если закрыты позже срока:
+ *  полоса красится по статусу до планового окончания, нарушение срока — только красной рябью после точки и «!».
+ *  Красный занят нарушением срока, поэтому дефект — оранжевый. */
 export const STATUS_COLORS = [
   { id: "indeterminate", label: "в работе", cls: "bg-blue-500/85 text-white" },
   { id: "new", label: "не начата", cls: "bg-slate-400/80 text-white dark:bg-slate-500/80" },
   { id: "defect", label: "дефект", cls: "bg-orange-500/85 text-white" },
 ] as const;
 export const DONE_CLS = "bg-emerald-500/80 text-white";
-export const LATE_CLS = "bg-red-600/85 text-white";
 /** Отрезок после планового окончания: не закрыта вовремя. */
-const OVERRUN_BG = "repeating-linear-gradient(135deg, rgb(220 38 38 / .85) 0 5px, rgb(220 38 38 / .45) 5px 10px)";
+export const OVERRUN_BG = "repeating-linear-gradient(135deg, rgb(220 38 38 / .85) 0 5px, rgb(220 38 38 / .45) 5px 10px)";
 function statusCls(i: Pick<AqaIssue, "defect" | "statusCategory">): string {
   const id = i.defect ? "defect" : i.statusCategory === "indeterminate" ? "indeterminate" : "new";
   return STATUS_COLORS.find(c => c.id === id)!.cls;
@@ -116,7 +116,7 @@ export default function RoadmapTimeline({ epics, pinned: pinnedKeys, dayW: zoom,
   const [addErr, setAddErr] = useState("");
   const people = useMemo(() => peopleColors(epics), [epics]);
   const barCls = (i: AqaIssue, s: IssueSpan) =>
-    s.done ? (s.late ? LATE_CLS : DONE_CLS) : colorBy === "assignee" ? (i.assignee ? people.get(i.assignee)! : NOBODY) : statusCls(i);
+    s.done ? DONE_CLS : colorBy === "assignee" ? (i.assignee ? people.get(i.assignee)! : NOBODY) : statusCls(i);
 
   const sections = useMemo(() => {
     let y = HEAD;

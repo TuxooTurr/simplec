@@ -355,3 +355,29 @@ def test_counter_color_and_thresholds_are_validated_and_sorted():
     assert w.thresholds == [{'from': 3, 'color': '#ffaa00'}, {'from': 10, 'color': '#990000'}]
     for bad in ({'counterColor': 'red'}, {'thresholds': [{'from': 0, 'color': '#ff0000'}]}, {'thresholds': [{'from': 5, 'color': 'red'}]}):
         with pytest.raises(ValueError): api.Widget(title='Очередь', jql='project = QA', kind='counter', **bad)
+
+
+def test_auto_refresh_schedule_by_kind():
+    from datetime import timedelta
+    now = datetime.now(timezone.utc)
+    fresh = {'lastAttemptAt': (now - timedelta(minutes=14)).isoformat()}
+    assert not api._stale(fresh, 'counter')                     # счётчик — раз в 15 минут
+    hour_old = {'lastAttemptAt': (now - timedelta(hours=1)).isoformat()}
+    assert api._stale(hour_old, 'counter') and not api._stale(hour_old, 'view')   # счётчику мало 15 минут, списку хватает
+    assert api._stale({'lastAttemptAt': (now - timedelta(minutes=16)).isoformat()}, 'counter')
+    assert api._stale({}, 'counter') and api._stale({}, 'view')   # без данных обновляем сразу
+
+
+def test_refresh_all_forces_visible_widgets_of_one_board(dashboard, monkeypatch):
+    import asyncio
+    bob = {'login': 'bob'}
+    side = api.Widget(id='side', title='Личный стол', jql='project = QA', scope='personal', owner='bob', boardId='side').model_dump()
+    other = api.Widget(id='other', title='Чужое', jql='project = QA', scope='personal', owner='carol').model_dump()
+    store.layout([dashboard, side, other], store.read()['version'])
+    calls = []
+    monkeypatch.setattr(api, 'launch', lambda wid, force=False: calls.append((wid, force)))
+    assert asyncio.run(api.refresh_all(boardId='main', user=bob)) == {'running': 1}
+    assert calls == [('inbox', True)]                           # чужие личные виджеты не запускаются
+    calls.clear()
+    assert asyncio.run(api.refresh_all(user=bob)) == {'running': 2}
+    assert {wid for wid, _ in calls} == {'inbox', 'side'} and all(force for _, force in calls)

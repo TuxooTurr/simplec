@@ -333,6 +333,19 @@ def observed_issue(raw, base_url):
 # FULL_SYNC_EVERY и при смене набора полей виджета: страховка от правок, не меняющих updated.
 FULL_SYNC_EVERY = timedelta(minutes=15)
 LIGHT_FIELDS = 'status,updated'
+# Автообновление по расписанию: счётчики — раз в 15 минут, остальные виджеты — раз в 6 часов.
+# TTL от последней попытки (включая неуспешную), иначе недоступная Jira штурмуется повторами каждый цикл.
+COUNTER_REFRESH_EVERY = timedelta(minutes=15)
+WIDGET_REFRESH_EVERY = timedelta(hours=6)
+# Одновременно с Jira обновляется не более N виджетов: волна полных выборок не упирается в rate-limit.
+REFRESH_SLOTS = 4
+_slots = asyncio.Semaphore(REFRESH_SLOTS)
+
+
+def _stale(queue, kind):
+    last = store._time(queue.get('lastAttemptAt'))
+    ttl = COUNTER_REFRESH_EVERY if kind == 'counter' else WIDGET_REFRESH_EVERY
+    return last is None or datetime.now(timezone.utc) - last >= ttl
 
 
 def _full_due(queue, signature):
@@ -437,17 +450,30 @@ def widget_data(widget_id: str, user=Depends(require_user)):
     return {**{k: v for k, v in queue.items() if k not in ('entries', 'currentKeys')}, 'items': items,
             'running': widget_id in _busy or widget_id in _queued, 'pending': sum(not e.get('processedAt') for e in items)}
 
-@router.post('/widgets/{widget_id}/refresh', status_code=202)
-async def refresh_widget(widget_id: str, user=Depends(require_user)):
-    widget = _widget_or_404(store.read(), widget_id, user)
-    # The monitor and browser share the same single-flight worker.
-    previous = _queued.get(widget_id)
-    if widget['kind'] == 'employee' and previous is not None:
-        # A refresh started before the calendar was saved cannot publish into the new layout.
-        previous.add_done_callback(lambda _: launch(widget_id))
+def _force_launch(widget):
+    """Принудительное обновление одним single-flight-воркером с монитором и браузером."""
+    widget_id = widget['id']
+    # Обновление, начатое до сохранения календаря сотрудника, не публикует результат в новую раскладку.
+    if widget['kind'] == 'employee' and widget_id in _queued:
+        _queued[widget_id].add_done_callback(lambda _: launch(widget_id))
     else:
         launch(widget_id, force=True)
+
+@router.post('/widgets/{widget_id}/refresh', status_code=202)
+async def refresh_widget(widget_id: str, user=Depends(require_user)):
+    _force_launch(_widget_or_404(store.read(), widget_id, user))
     return {'running': True}
+
+@router.post('/refresh-all', status_code=202)
+async def refresh_all(boardId: str | None = None, user=Depends(require_user)):
+    """Принудительно обновить все видимые виджеты пользователя или одного рабочего стола (кнопка «Обновить»)."""
+    if boardId is not None and not re.fullmatch(r'[\w-]{1,64}', boardId):
+        raise HTTPException(422, 'Некорректный рабочий стол.')
+    data = store.read()
+    widgets = [w for w in _view(data['widgets'], user) if boardId is None or w.get('boardId', 'main') == boardId]
+    for widget in widgets:
+        _force_launch(widget)
+    return {'running': len(widgets)}
 
 @router.post('/widgets/{widget_id}/processed')
 def mark_processed(widget_id: str, body: Mark, user=Depends(require_user)):
@@ -571,7 +597,12 @@ def put_delivery(widget_id: str, body: delivery.Delivery, user=Depends(require_u
 
 def launch(widget_id, force=False):
     if widget_id in _queued: return _queued[widget_id]
-    task = asyncio.create_task(asyncio.to_thread(refresh, widget_id, force))
+
+    async def run():
+        async with _slots:
+            await asyncio.to_thread(refresh, widget_id, force)
+
+    task = asyncio.create_task(run())
     _queued[widget_id] = task
     _jobs.add(task)
     def finished(done):
@@ -583,8 +614,11 @@ def launch(widget_id, force=False):
 async def _watch():
     while True:
         try:
-            for widget in store.read()['widgets']:
-                await asyncio.shield(launch(widget['id']))
+            data = store.read()
+            for widget in data['widgets']:
+                queue = data.get('queues', {}).get(widget['id'], {})
+                if _stale(queue, widget.get('kind')):
+                    await asyncio.shield(launch(widget['id']))
         except Exception: pass
         await asyncio.sleep(30)
 

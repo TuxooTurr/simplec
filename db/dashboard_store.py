@@ -116,6 +116,7 @@ def observe_activity(widget_id, activity, signature, version, *, employee_name="
             return
         queue = data.setdefault("queues", {}).setdefault(widget_id, {"entries": {}})
         previous = queue.get("activity", {}) if queue.get("activitySignature") == signature else {}
+        when = stamp()
         for name, source in activity.items():
             if source.get("error") and name in previous:
                 activity[name] = {**previous[name], **source}
@@ -126,7 +127,8 @@ def observe_activity(widget_id, activity, signature, version, *, employee_name="
                 if metric.get("unavailable") and old.get("value") is not None:
                     metric.update({**old, **metric, "value": old["value"],
                                    "detail": f"Последнее полученное значение · {metric['detail']}"})
-        queue.update(activity=activity, activitySignature=signature, lastCheckedAt=stamp())
+        # lastAttemptAt нужен расписанию автообновления: TTL остальных виджетов считается от него.
+        queue.update(activity=activity, activitySignature=signature, lastCheckedAt=when, lastAttemptAt=when)
         if employee_name:
             queue["employeeName"] = employee_name
         write(data)

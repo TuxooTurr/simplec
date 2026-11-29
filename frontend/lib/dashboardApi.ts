@@ -113,6 +113,9 @@ export const getWidgetData = (id: string) =>
   );
 export const refreshWidget = (id: string) =>
   send(`/api/dashboard/widgets/${encodeURIComponent(id)}/refresh`, {});
+/** Обновить все видимые виджеты (или один рабочий стол) одним запросом — кнопка «Обновить» шапки. */
+export const refreshDashboard = (boardId?: string) =>
+  send<{ running: number }>(`/api/dashboard/refresh-all${boardId ? `?boardId=${encodeURIComponent(boardId)}` : ""}`, {});
 export const markWidget = (id: string, keys: string[], processed: boolean) =>
   send<WidgetData>(
     `/api/dashboard/widgets/${encodeURIComponent(id)}/processed`,

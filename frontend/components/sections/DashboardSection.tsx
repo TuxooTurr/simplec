@@ -4,7 +4,7 @@ import { useEffect, useRef, useState, type CSSProperties, type PointerEvent } fr
 import { Check, Grip, Grid2X2, MoveDiagonal2, Plus, X } from "lucide-react";
 import { Button, Modal } from "@/components/ui";
 import { ViewButtons } from "@/components/ui/ViewButtons";
-import { getDashboard, refreshWidget, saveDashboard, type Layout, type DashboardWidget as Widget } from "@/lib/dashboardApi";
+import { getDashboard, refreshDashboard, saveDashboard, type Layout, type DashboardWidget as Widget } from "@/lib/dashboardApi";
 import { addWidget, fitWidgets, placeWidget, rectOf, pixels, GRID_COLUMNS, GRID_GAP, GRID_ROW, type GridRect } from "@/lib/dashboardGrid";
 import DashboardWidget from "@/components/dashboard/DashboardWidget";
 import WidgetModal from "@/components/dashboard/WidgetModal";
@@ -74,7 +74,7 @@ export default function DashboardSection() {
     if (arranging) setError("Сохраните или отмените раскладку перед обновлением.");
     else void (async () => {
       setBusy(true);
-      try { await Promise.all(boardWidgets.map(widget => refreshWidget(widget.id))); await load(); }
+      try { await refreshDashboard(board); await load(); }
       catch (e) { setError((e as Error).message); }
       finally { setBusy(false); }
     })();

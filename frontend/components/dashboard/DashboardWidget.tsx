@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState, useCallback, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useRef, useState, useCallback, type CSSProperties, type ReactNode } from "react";
 import { ArrowUpRight, BarChart3, CalendarClock, Donut, List, Lock, Pencil, RefreshCw, Settings2, Trash2 } from "lucide-react";
 import { useAuth } from "@/contexts/AuthContext";
 import { Button } from "@/components/ui";
@@ -63,12 +63,24 @@ export default function DashboardWidget({ widget, canEdit, arranging, onPresenta
     widget.activityFrom, widget.activityTo, widget.activityTimezone, widget.activityMetrics, widget.defectRoles,
   ]) : "";
   useEffect(() => { if (activitySettings) setData(null); }, [activitySettings]);
+  /** Сохранённые данные рисуются сразу; force-пересбор — только при смене настроек виджета и после правок задач. */
+  const configKey = widget.kind === "employee" ? activitySettings
+    : [widget.kind, widget.jql, widget.period, widget.fromDate, widget.toDate,
+       widget.columns?.join("|"), widget.groupField, widget.valueField].join("§");
+  const prevConfig = useRef(configKey);
   useEffect(() => {
-    void refresh();
-    const timer = setInterval(load, 5000);
+    const changed = prevConfig.current !== configKey;
+    prevConfig.current = configKey;
+    if (changed) void refresh(); else void load();
     window.addEventListener(JIRA_ISSUES_CHANGED, refresh);
-    return () => { clearInterval(timer); window.removeEventListener(JIRA_ISSUES_CHANGED, refresh); };
-  }, [load, refresh, widget.kind, widget.jql, widget.period, widget.fromDate, widget.toDate, widget.columns, widget.groupField, widget.valueField, activitySettings]);
+    return () => window.removeEventListener(JIRA_ISSUES_CHANGED, refresh);
+  }, [configKey, load, refresh]);
+  /** Частый опрос — пока идёт обновление или данных ещё нет; в покое хватает раз в минуту. */
+  const fastPoll = !data || data.running;
+  useEffect(() => {
+    const timer = setInterval(() => void load(), fastPoll ? 3000 : 60000);
+    return () => clearInterval(timer);
+  }, [load, fastPoll]);
   const [deliveryOpen, setDeliveryOpen] = useState(false);
   const deliveryAction = canEdit && !arranging ? <Button variant="icon" title="Отправка в Эфир" aria-label={"Отправка в Эфир · " + widget.title}
     onClick={() => setDeliveryOpen(true)} icon={<CalendarClock className="w-3.5 h-3.5" />} /> : undefined;
@@ -86,9 +98,10 @@ export default function DashboardWidget({ widget, canEdit, arranging, onPresenta
         {dragHandle}
         {widget.scope === "personal" && <span title="Личный виджет: виден только вам"><Lock className="w-3 h-3 text-text-muted shrink-0" aria-label="Личный виджет" /></span>}
         <h2 className={`min-w-0 flex-1 text-sm font-semibold truncate ${problem ? "text-amber-600 dark:text-amber-400" : "text-text-main"}`} title={`${widget.title} · ${status}`}>{widget.title}</h2>
+        <Button variant="icon" title="Обновить виджет" disabled={data?.running} onClick={() => void refresh()}
+          icon={<RefreshCw className={`w-3.5 h-3.5 ${data?.running ? "animate-spin" : ""}`} />} />
         {deliveryAction}
         {canEdit && arranging && <>
-          <Button variant="icon" title="Обновить виджет" disabled={data?.running} onClick={() => void refresh()} icon={<RefreshCw className="w-3.5 h-3.5" />} />
           <Button variant="icon" title="Настроить виджет" onClick={onEdit} icon={<Settings2 className="w-3.5 h-3.5" />} />
           <Button variant="icon" title="Удалить виджет" onClick={onDelete} icon={<Trash2 className="w-3.5 h-3.5" />} />
         </>}

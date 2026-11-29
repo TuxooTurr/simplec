@@ -7,6 +7,10 @@ import re
 
 from agents.md_diff import diff
 
+# Пометка в конце страницы версии, которую модель не дописала из-за лимита токенов.
+# Страница сохраняется как есть, но не кэшируется и пересобирается при следующей обработке.
+PARTIAL_VERSION_MARK = "> ⚠️ Описание версии не уместилось в лимит токенов модели и может быть неполным."
+
 _HEAD = re.compile(r"^\s{0,3}(#{1,6})\s+(.*)$")
 _LIST = re.compile(r"^\s*(?:[-+*]\s+|\d+[.)]\s+)")
 _VERSION = re.compile(
@@ -246,7 +250,9 @@ async def build_release_pages(item: dict, build_markdown, render_markdown, *,
     for label, body in pending:
         fingerprint = hashlib.sha256(body.encode()).hexdigest()
         old = existing.get(label)
-        if old and old.get("fingerprint") == fingerprint and old.get("markdown"):
+        # Неполную страницу (обрыв по лимиту токенов) нельзя переиспользовать: она обязана
+        # пересобраться при следующей обработке, даже если исходник версии не менялся.
+        if old and old.get("fingerprint") == fingerprint and old.get("markdown") and not old.get("partial"):
             if repair and repair(old["markdown"], old.get("source") or ""):
                 source = old.get("source") or old["markdown"]
                 rendered = await asyncio.to_thread(render_markdown, source)
@@ -256,5 +262,6 @@ async def build_release_pages(item: dict, build_markdown, render_markdown, *,
         if not markdown.strip():
             raise ValueError(f"Модель вернула пустое описание {label}.")
         rendered = await asyncio.to_thread(render_markdown, markdown)
-        existing[label] = {"id": label, "fingerprint": fingerprint, "source": markdown, "markdown": rendered, "requirement": body}
+        existing[label] = {"id": label, "fingerprint": fingerprint, "source": markdown, "markdown": rendered,
+                           "partial": PARTIAL_VERSION_MARK in markdown, "requirement": body}
     return sorted(existing.values(), key=lambda p: version_order(p["id"]))

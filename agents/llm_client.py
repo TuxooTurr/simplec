@@ -150,6 +150,14 @@ def _always_thinking_fixed_sampling(model: str) -> bool:
     return model.strip().lower().startswith("kimi-k3")
 
 
+def _reasoning_eats_completion_budget(model: str) -> bool:
+    """Thinking-модели, у которых внутреннее рассуждение расходует тот же completion-бюджет, что и ответ:
+    фиксированный max_tokens из Shark заканчивается на рассуждении — finish_reason=length, content пустой
+    (Qwen3.6, проверено 27.11.2026 на разборе логов PVS). temperature такие модели принимают — снимаем
+    только лимит ответа, бюджет задаёт провайдер."""
+    return model.strip().lower().startswith("qwen3.6")
+
+
 def _load_custom_providers() -> list[dict]:
     """Custom LLM providers from CUSTOM_LLM_PROVIDERS JSON env."""
     if gigachat_only():
@@ -529,7 +537,12 @@ class LLMClient:
         cert = (client_cert, client_key) if client_cert and client_key else (client_cert or None)
         # Модели с обязательным рассуждением отвечают дольше: длинный документ QA не должен обрываться таймаутом.
         default_timeout = 600.0 if _always_thinking_fixed_sampling(self.model) else 180.0
-        self.client = httpx.Client(timeout=self._timeout_override or default_timeout, verify=verify, cert=cert)
+        # Локальный мост на 127.0.0.1 не должен уходить в прокси из переменных окружения,
+        # иначе проверки статуса и запросы к нему падают или висят до таймаута.
+        loopback = self.base_url.startswith(("http://127.0.0.1", "http://localhost",
+                                             "https://127.0.0.1", "https://localhost"))
+        self.client = httpx.Client(timeout=self._timeout_override or default_timeout, verify=verify, cert=cert,
+                                   trust_env=not loopback)
 
     def chat(self, messages: List[Message],
              temperature: float = 0.7,
@@ -581,9 +594,12 @@ class LLMClient:
             ]
             cont = self.chat(history, temperature=temperature, max_tokens=max_tokens, model=model)
             if not cont.content.strip():
-                # Пустое продолжение — деградация, а не обрыв; дальше не гонимся,
-                # last остаётся прежним (ещё truncated) — это увидит вызывающий код.
-                break
+                # Пусто при length — модель израсходовала лимит на рассуждение, невидимое клиенту
+                # (reasoning_content до нас не доходит). Это случайность, а не конец текста:
+                # один свежий повтор того же хода вместо немедленной сдачи.
+                cont = self.chat(history, temperature=temperature, max_tokens=max_tokens, model=model)
+                if not cont.content.strip():
+                    break
             text = text + cont.content
             last = cont
         return LLMResponse(content=text, model=last.model, usage=last.usage, finish_reason=last.finish_reason)
@@ -672,21 +688,39 @@ class LLMClient:
             # оставили бы ответ пустым — берём лимит провайдера по умолчанию (131 072).
             payload.pop("temperature")
             payload.pop("max_tokens")
-        response = self.client.post(
-            self.base_url + "/chat/completions",
-            json=payload,
-            headers=self._custom_headers(),
-        )
-        response.raise_for_status()
-        data = response.json()
-        choice = data["choices"][0]
-        content = choice.get("message", {}).get("content") or choice.get("text", "")
-        return LLMResponse(
-            content=content,
-            model=data.get("model", model_override or self.model),
-            usage=data.get("usage", {}),
-            finish_reason=str(choice.get("finish_reason") or "stop"),
-        )
+        elif _reasoning_eats_completion_budget(model):
+            payload.pop("max_tokens")
+        import time
+        # Ретраи как у GigaChat-пути: моргание шлюза (502/503/504) и обрывы соединения лечатся повтором.
+        transient = ("peer closed", "incomplete chunked", "remoteprotocol", "remote protocol",
+                     "connection reset", "server disconnected", "incomplete read", "chunked encoding")
+        last_err: Exception | None = None
+        for attempt in range(3):
+            try:
+                response = self.client.post(
+                    self.base_url + "/chat/completions",
+                    json=payload,
+                    headers=self._custom_headers(),
+                )
+                response.raise_for_status()
+                data = response.json()
+                choice = data["choices"][0]
+                content = choice.get("message", {}).get("content") or choice.get("text", "")
+                return LLMResponse(
+                    content=content,
+                    model=data.get("model", model_override or self.model),
+                    usage=data.get("usage", {}),
+                    finish_reason=str(choice.get("finish_reason") or "stop"),
+                )
+            except Exception as e:
+                emsg = str(e).lower()
+                if any(x in emsg for x in transient) or "server error '50" in emsg:
+                    last_err = e
+                    if attempt < 2:
+                        time.sleep(1.5 * (attempt + 1))
+                        continue
+                raise
+        raise last_err
 
     # ========================================================
     # ERROR CLASSIFIER — friendly messages for LLM errors

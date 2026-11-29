@@ -750,11 +750,16 @@ _KEEP_FIELDS = {"project", "issuetype", "summary"}
 def _create_skipping_offscreen(cfg: dict, fields: dict) -> tuple[dict, list[str]]:
     """Создать задачу; поля, которых нет на экране создания, Jira отвергает всем запросом — убираем их и пробуем ещё раз
     (до трёх повторов: обычно Jira перечисляет все такие поля сразу). Возвращает ответ Jira и убранные поля."""
+    # Создание на SBER911 замерялось в 5–25 c и при нагрузке уходило за дефолтные 30 c (27.11.2026:
+    # три подряд Read timed out на POST /issue). Ретрай на таймаут опасен — задача может создаться
+    # после обрыва, поэтому просто даём больше времени.
+    create_timeout = 90
     dropped: list[str] = []
     body = dict(fields)
     for _ in range(3):
         try:
-            return _jira_request(cfg, "POST", "/rest/api/2/issue", json_body={"fields": body}), dropped
+            return _jira_request(cfg, "POST", "/rest/api/2/issue", json_body={"fields": body},
+                                 timeout=create_timeout), dropped
         except HTTPException as e:
             if e.status_code != 400:
                 raise
@@ -766,7 +771,8 @@ def _create_skipping_offscreen(cfg: dict, fields: dict) -> tuple[dict, list[str]
                 body.pop(f, None)
                 dropped.append(f)
             logger.warning("Jira create: полей нет на экране создания — повтор без них: %s", bad)
-    return _jira_request(cfg, "POST", "/rest/api/2/issue", json_body={"fields": body}), dropped
+    return _jira_request(cfg, "POST", "/rest/api/2/issue", json_body={"fields": body},
+                         timeout=create_timeout), dropped
 
 
 @router.post("/api/jira/create")

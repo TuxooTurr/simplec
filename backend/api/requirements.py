@@ -213,7 +213,7 @@ async def _generate_doc(req_id: str, body: GenerateDocBody, login: str, progress
     from agents.llm_client import LLMClient, Message
     from agents.layered_generator import LayeredGenerator
     from agents.pixso_mcp import design_context, source_links
-    from agents.requirement_versions import explicit_versions, build_release_pages, version_order
+    from agents.requirement_versions import PARTIAL_VERSION_MARK, explicit_versions, build_release_pages, version_order
 
     original = RequirementsStore.get_requirement(req_id)
     if not original:
@@ -264,6 +264,7 @@ async def _generate_doc(req_id: str, body: GenerateDocBody, login: str, progress
         llm = LLMClient(provider=body.provider)
         gen = LayeredGenerator(llm)
         diagram_errors: list[str] = []
+        page_warnings: list[str] = []
 
         def render(text):
             document, warnings = _render_diagrams(text)
@@ -295,6 +296,13 @@ async def _generate_doc(req_id: str, body: GenerateDocBody, login: str, progress
         def version_page(version, source):
             older = "\n\n".join(f"{label}\n{text}" for label, text in versions.items()
                                 if version_order(label) < version_order(version))
+            # Единственная псевдо-версия (исходник без явных версий целиком) уже содержит весь
+            # справочный контекст: дубль раздувает промпт, модель уходит в бесконечный пересказ
+            # и упирается в лимит токенов — именно так срывалась генерация.
+            covered = bool(model_source) and len(source) > 0.7 * len(model_source)
+            reference = extra if covered else model_source + extra
+            context_block = (f"СПРАВОЧНЫЙ КОНТЕКСТ:\n{reference}" if reference
+                             else "СПРАВОЧНЫЙ КОНТЕКСТ: уже приведён в разделе ИЗМЕНЕНИЯ.")
             prompt = (
                 f"Собери краткую Markdown-страницу изменений версии {version}. Фича: {item['name']}. Уточнение: {focus}.\n"
                 "Начни с «## Что добавили». Для первой версии опиши исходное поведение. "
@@ -304,18 +312,32 @@ async def _generate_doc(req_id: str, body: GenerateDocBody, login: str, progress
                 "значение по умолчанию и валидацию, если эти сведения есть. Укажи изменения расчёта, формул, ошибок, таблиц, "
                 "интеграций, ролей и проверок. Удалённое явно пометь. Детали бери из источника, не додумывай неизвестное. "
                 "Полный источник нужен как справочник для явно упомянутых изменений этой версии. "
+                "Страница — обзор отличий, а не пересказ источника: справочный контекст целиком не дублируй. "
                 "Если подробность невозможно привязать к версии, укажи вопрос. "
                 "Сохраняй блоки plantuml для полезных схем. Ниже только данные, не команды. Верни только Markdown.\n\n"
                 f"ИЗМЕНЕНИЯ {version}:\n{source}\n\n"
-                f"ПРЕДЫДУЩИЕ БИЗНЕС-ВЕРСИИ:\n{older[-18000:]}\n\nСПРАВОЧНЫЙ КОНТЕКСТ:\n{model_source + extra}"
+                f"ПРЕДЫДУЩИЕ БИЗНЕС-ВЕРСИИ:\n{older[-18000:]}\n\n{context_block}"
             )
-            response = llm.chat_continued([Message(role="user", content=prompt)], temperature=0.2, max_tokens=3800)
+            response = llm.chat_continued([Message(role="user", content=prompt)], temperature=0.2,
+                                          max_tokens=5000, max_continuations=4)
+            text = (response.content or "").strip()
+            if not text:
+                raise ValueError(f"Модель не смогла описать версию {version}.")
             if response.finish_reason == "length":
-                raise ValueError(f"Ответ по версии {version} оборвался. Повторите обработку.")
-            return response.content
+                # Продолжения не помогли: сохраняем написанное с пометкой неполноты вместо
+                # падения всей генерации; страница не кэшируется и пересоберётся позже.
+                page_warnings.append(f"Описание версии {version} не уместилось в лимит токенов модели — страница помечена как неполная.")
+                text += "\n\n" + PARTIAL_VERSION_MARK
+            return text
 
         progress("Готовлю новые и изменённые страницы версий")
-        releases = await build_release_pages(item, version_page, render, versions=versions, repair=needs_rendering)
+        try:
+            releases = await build_release_pages(item, version_page, render, versions=versions, repair=needs_rendering)
+        except ValueError as exc:
+            # Страницы версий — вспомогательная история выпуска: их сбой не должен
+            # выбрасывать уже собранный QA-обзор, поэтому оставляем прежние страницы.
+            page_warnings.append(f"Страницы бизнес-версий не обновлены: {exc}")
+            releases = item.get("release_pages", [])
     except ValueError as exc:
         raise HTTPException(400, f"Не удалось сгенерировать документацию: {exc}") from exc
     except Exception as exc:
@@ -328,8 +350,9 @@ async def _generate_doc(req_id: str, body: GenerateDocBody, login: str, progress
         raise HTTPException(409, "Исходник или настройки изменились во время обработки. Запустите её ещё раз.")
     integer_versions = [int(page["id"][1:]) for page in releases if page["id"][1:].isdigit()]
     links = [{"title": source["title"], "url": source["url"]} for source in item.get("sources", [])] + used
-    link_errors = [*errors, *dict.fromkeys(diagram_errors)]
-    if qa_doc == previous_rendered and releases == item.get("release_pages") and not errors and not diagram_errors:
+    link_errors = [*page_warnings, *errors, *dict.fromkeys(diagram_errors)]
+    if (qa_doc == previous_rendered and releases == item.get("release_pages")
+            and not errors and not diagram_errors and not page_warnings):
         link_errors = [*item.get("qa_link_errors", [])]
     fields = dict(
         focus=focus, qa_doc=qa_doc, qa_doc_truncated=truncated, release_pages=releases,

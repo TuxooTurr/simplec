@@ -373,6 +373,123 @@ def test_QA_update_adds_new_business_version_and_patches_overview(confluence, mo
     assert calls[-2:] == ["patch", "V5"] and calls.count("patch") == 2
 
 
+def test_chat_continued_повторяет_пустое_продолжение():
+    from agents.llm_client import LLMClient, LLMResponse, Message
+
+    script = iter([
+        LLMResponse(content="Начало.", finish_reason="length"),
+        LLMResponse(content="", finish_reason="length"),            # рассуждение съело лимит
+        LLMResponse(content="продолжение.", finish_reason="stop"),  # свежий повтор того же хода
+    ])
+    calls = []
+
+    class Fake(LLMClient):
+        def __init__(self):
+            pass
+
+        def chat(self, messages, temperature=0.7, max_tokens=4000, model=""):
+            calls.append([m.content for m in messages])
+            return next(script)
+
+    out = Fake().chat_continued([Message(role="user", content="вопрос")], max_tokens=100)
+    assert out.content == "Начало.продолжение." and out.finish_reason == "stop" and len(calls) == 3
+    assert calls[1] == ["вопрос", "Начало.", llm_client_continuation_prompt()]
+    twice_empty = iter([LLMResponse(content="Начало.", finish_reason="length"),
+                        LLMResponse(content="", finish_reason="length"),
+                        LLMResponse(content="", finish_reason="length")])
+
+    class FakeTwice(Fake):
+        def chat(self, messages, temperature=0.7, max_tokens=4000, model=""):
+            return next(twice_empty)
+
+    out = FakeTwice().chat_continued([Message(role="user", content="вопрос")], max_tokens=100)
+    assert out.content == "Начало." and out.finish_reason == "length"
+
+
+def llm_client_continuation_prompt():
+    from agents.llm_client import LLMClient
+    return LLMClient.chat_continued.__kwdefaults__["continuation_instruction"]
+
+
+def test_неполная_страница_версии_пересобирается_и_не_кэшируется():
+    from agents.requirement_versions import PARTIAL_VERSION_MARK, build_release_pages
+
+    item = {"text": "## V1 — Поиск\nЕсть поиск по имени."}
+    calls = []
+
+    def build(label, requirement):
+        calls.append(label)
+        return requirement
+
+    first = asyncio.run(build_release_pages(item, lambda l, r: r + "\n\n" + PARTIAL_VERSION_MARK, str))
+    assert first[0]["partial"] is True
+    item.update(release_pages=first)
+    second = asyncio.run(build_release_pages(item, build, str))
+    assert calls == ["V1"] and second[0]["partial"] is False          # неполная пересобрана
+    assert PARTIAL_VERSION_MARK not in second[0]["markdown"]
+    item.update(release_pages=second)
+    full = asyncio.run(build_release_pages(item, build, str))
+    assert full == second and calls == ["V1"]                          # полная берётся из кэша
+
+
+def test_обрыв_страницы_версии_сохраняется_с_пометкой(monkeypatch):
+    import re
+    from types import SimpleNamespace
+
+    from agents import llm_client
+    from agents.requirement_versions import PARTIAL_VERSION_MARK
+
+    prompts = []
+
+    class FakeLLM:
+        def __init__(self, provider):
+            pass
+
+        def chat_continued(self, messages, **kw):
+            prompt = messages[0].content
+            prompts.append(prompt)
+            if prompt.startswith("Ты — старший тестировщик"):
+                return SimpleNamespace(content="## Доступ\nТолько оператор.", finish_reason="stop")
+            version = re.search(r"страницу изменений версии (V\d+)", prompt)[1]
+            return SimpleNamespace(content=f"## Что добавили\n{version}: метод GET /items.", finish_reason="length")
+
+    monkeypatch.setattr(llm_client, "LLMClient", FakeLLM)
+    d = S.add_requirement("Поиск", "", "Исходник без явных версий: метод GET /items.")
+    out = asyncio.run(api._generate_doc(d["id"], api.GenerateDocBody(provider="fake"), "qa"))
+    assert "Только оператор." in out["qa_doc"] and out["release_pages"][0]["partial"] is True
+    assert out["release_pages"][0]["markdown"].endswith(PARTIAL_VERSION_MARK)
+    assert any("не уместилось в лимит токенов" in e for e in out["qa_link_errors"])
+    version_prompt = prompts[-1]
+    assert "СПРАВОЧНЫЙ КОНТЕКСТ: уже приведён в разделе ИЗМЕНЕНИЯ." in version_prompt
+    assert version_prompt.count("метод GET /items") == 1               # исходник один раз, без дубля
+
+    again = asyncio.run(api._generate_doc(d["id"], api.GenerateDocBody(provider="fake"), "qa"))
+    assert again["release_pages"] == out["release_pages"]              # неполную не выдали за готовую
+    assert again["qa_link_errors"] == out["qa_link_errors"]
+
+
+def test_полный_сбой_страниц_версий_сохраняет_qa_обзор(monkeypatch):
+    from types import SimpleNamespace
+
+    from agents import llm_client
+
+    class FakeLLM:
+        def __init__(self, provider):
+            pass
+
+        def chat_continued(self, messages, **kw):
+            prompt = messages[0].content
+            if prompt.startswith("Ты — старший тестировщик"):
+                return SimpleNamespace(content="## Доступ\nТолько оператор.", finish_reason="stop")
+            return SimpleNamespace(content="", finish_reason="length")   # модель не пишет ничего
+
+    monkeypatch.setattr(llm_client, "LLMClient", FakeLLM)
+    d = S.add_requirement("Поиск", "", "Исходник без явных версий: метод GET /items.")
+    out = asyncio.run(api._generate_doc(d["id"], api.GenerateDocBody(provider="fake"), "qa"))
+    assert "Только оператор." in out["qa_doc"] and out["release_pages"] == []
+    assert any("Страницы бизнес-версий не обновлены" in e for e in out["qa_link_errors"])
+
+
 def test_plantuml_renders_qa_and_repairs_previously_processed_versions(tmp_path, monkeypatch):
     import re
     import shutil

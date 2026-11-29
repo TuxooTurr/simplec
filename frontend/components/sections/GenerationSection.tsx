@@ -549,7 +549,12 @@ export default function GenerationSection() {
           const docs = t.docs.map(d => {
             const release = d.releases?.find(v => v.id === t.contentVersions?.[d.id]);
             const snapshot = d.versions?.find(v => v.n === t.docVersions?.[d.id]);
-            return { ...d, text: release?.requirement ?? snapshot?.text ?? d.text };
+            const whole = snapshot?.text ?? d.text;
+            // Выбрана одна версия: её изменения — то, что покрываем; весь документ — справка, без кейсов по другим версиям.
+            return { ...d, text: release?.requirement
+              ? `=== ПОКРЫТЬ КЕЙСАМИ: изменения версии ${release.id} ===\n${release.requirement}\n\n`
+                + `=== СПРАВКА: документ целиком (кейсы по другим версиям не писать) ===\n${whole}`
+              : whole };
           });
           const focus = [t.versionHint, ...t.docs.flatMap(d => t.contentVersions?.[d.id]
             ? [d.name + " · " + t.contentVersions[d.id]] : [])].filter(Boolean).join(", ").slice(0, 300);

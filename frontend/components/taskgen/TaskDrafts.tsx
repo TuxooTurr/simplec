@@ -17,6 +17,10 @@ export default function TaskDrafts({ tasks, available, onChange }: { tasks: Task
       {tasks.map(t => {
         const on = open === t.key;
         const empty = !t.docs.some(d => d.text.trim());
+        // Версии содержания всех требований задачи одним списком: «Весь документ» либо одна версия одного требования.
+        const versioned = t.docs.filter(d => d.releases?.length);
+        const chosen = versioned.find(d => t.contentVersions?.[d.id]);
+        const coverage = chosen ? `${chosen.id}::${t.contentVersions![chosen.id]}` : "";
         return (
           <li key={t.key} className="text-sm">
             <div className="flex items-center gap-2 px-3 py-2">
@@ -26,6 +30,18 @@ export default function TaskDrafts({ tasks, available, onChange }: { tasks: Task
                 <span className="flex-shrink-0 font-mono text-xs text-primary">{t.key}</span>
                 <span className="truncate text-text-main">{t.summary}</span>
               </button>
+              {versioned.length > 0 && (
+                <Select sm className="w-32 flex-shrink-0" aria-label={`Что покрыть кейсами: ${t.key}`} title="Какие версии требований покрыть"
+                  value={coverage} onChange={value => {
+                    const [docId, release] = value.split("::");
+                    patch(t.key, { contentVersions: docId && release ? { [docId]: release } : {} });
+                  }}>
+                  <option value="">Весь документ</option>
+                  {versioned.flatMap(d => d.releases!.map(v => (
+                    <option key={d.id + v.id} value={`${d.id}::${v.id}`}>{versioned.length > 1 ? `${d.name} · ${v.id}` : `Только ${v.id}`}</option>
+                  )))}
+                </Select>
+              )}
               <span className={`flex-shrink-0 text-[11px] ${empty || !t.docs.length ? "text-amber-700 dark:text-amber-400" : "text-text-muted"}`}>
                 {empty ? "нет приложенных требований" : `требований: ${t.docs.length}`}
               </span>
@@ -68,14 +84,6 @@ export default function TaskDrafts({ tasks, available, onChange }: { tasks: Task
                     onChange={value => patch(t.key, { docVersions: { ...t.docVersions, [d.id]: Number(value) } })}>
                     <option value={d.version ?? 1}>Текущая · V{d.version ?? 1}</option>
                     {d.versions?.map(v => <option key={v.n} value={v.n}>V{v.n}</option>)}
-                  </Select>
-                </div>)}
-                {t.docs.filter(d => d.releases?.length).map(d => <div key={"release-" + d.id}>
-                  <p className="text-xs text-text-muted mb-1">{d.name} · версия содержания</p>
-                  <Select aria-label={"Версия содержания " + d.name} value={t.contentVersions?.[d.id] ?? ""}
-                    onChange={id => patch(t.key, { contentVersions: { ...t.contentVersions, [d.id]: id } })}>
-                    <option value="">Все версии</option>
-                    {d.releases?.map(v => <option key={v.id} value={v.id}>{v.id}</option>)}
                   </Select>
                 </div>)}
                 <label className="block text-xs text-text-muted">Версия или область проверок

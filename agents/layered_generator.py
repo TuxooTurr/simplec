@@ -19,6 +19,18 @@ def _xml_text(text) -> str:
     return escape(_XML_INVALID.sub("", str(text)), {'"': "&quot;"})
 
 
+_LAYER_PREFIX = re.compile(r"^\s*(?:UI|API|БД|DB)\s*:\s*", re.I)
+_EMPTY_LAYER = re.compile(r"^[\s\-—–.]*(?:нет|не применимо|не требуется|n/?a)?[\s\-—–.]*$", re.I)
+
+
+def _layer_value(text) -> str:
+    """Проверка слоя без своего префикса: модель часто пишет «UI: …» сама, а «—» или «нет» значит, что слоя нет."""
+    value = str(text or "").strip()
+    while _LAYER_PREFIX.match(value):
+        value = _LAYER_PREFIX.sub("", value, count=1).strip()
+    return "" if _EMPTY_LAYER.fullmatch(value) else value
+
+
 def _cdata_value(text) -> str:
     return _XML_INVALID.sub("", str(text)).replace("]]>", "]]]]><![CDATA[>")
 
@@ -636,8 +648,8 @@ class LayeredGenerator:
         for i, s in enumerate(case.steps):
             if tm:
                 # тестовая модель по этапам: только проверки по слоям UI → API → БД, неприменимый слой пропущен
-                exp = "<br/>".join(f"{k}: {self._html(s.get(f, ''))}" for k, f in (("UI", "ui"), ("API", "api"), ("БД", "db"))
-                                   if (s.get(f) or "").strip()) or "-"
+                exp = "<br/>".join(f"{k}: {self._html(_layer_value(s.get(f)))}" for k, f in (("UI", "ui"), ("API", "api"), ("БД", "db"))
+                                   if _layer_value(s.get(f))) or "-"
                 data = self._html(s.get("test_data", ""))
                 s = {**s, "action": self._html(s.get("action", ""))}
             else:

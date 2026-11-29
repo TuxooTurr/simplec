@@ -112,6 +112,7 @@ function PlanEditor({ s }: { s: TmSession }) {
           ? <p className="text-sm text-text-main">{s.place.join(" / ")} <span className="text-xs text-text-muted">· папка в «Данных»</span></p>
           : <PlaceEditor place={plan.place} onChange={p => setPlan(cur => ({ ...cur, place: p }))} />}
         {plan.place_note && <p className="flex items-start gap-1.5 text-xs text-text-muted"><AlertTriangle className="mt-0.5 h-3.5 w-3.5 flex-shrink-0" />{plan.place_note}</p>}
+        {plan.folder_warnings?.map(w => <p key={w} className="flex items-start gap-1.5 text-xs text-amber-600 dark:text-amber-400"><AlertTriangle className="mt-0.5 h-3.5 w-3.5 flex-shrink-0" />{w}</p>)}
         <p className="text-[11px] text-text-muted">Папки в XML: Новая ТМ / {place.join(" / ") || "…"} / Пользовательский сценарий / Тип сценария</p>
       </section>
 

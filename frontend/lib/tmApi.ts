@@ -28,6 +28,9 @@ export interface TmRow {
 export interface TmPlan {
   place: string[];
   place_note: string;
+  /** Папки сценариев набора по порядку и замечания к их названиям (не с глагола). */
+  folders?: string[];
+  folder_warnings?: string[];
   scenarios: TmRow[];
   coverage: { item: string; cases: string[] }[];
   questions: { id: string; unknown: string; where: string; question: string }[];

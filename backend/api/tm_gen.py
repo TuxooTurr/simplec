@@ -203,16 +203,13 @@ async def _do_review(sid: str):
     from agents import tm_pipeline as tm
     s = _get(sid)
     llm = _llm(s["provider"])
-    _upd(sid, status="reviewing", error=None, progress={"current": 1, "total": 2, "name": "Проверка набора"})
+    _upd(sid, status="reviewing", error=None, progress={"current": 1, "total": 1, "name": "Проверка набора"})
     rev = await _call(tm.review, llm, s["requirement"], s["feature"], s["plan"], s.get("cases") or [])
     prev = (s.get("review") or {}).get("remarks") or []
     rev["fixed"] = [r for r in prev if r.get("status") == "fixed"]
-    _upd(sid, review=rev)
-    if not s.get("qa_doc"):
-        _upd(sid, progress={"current": 2, "total": 2, "name": "Документ QA"})
-        doc = await _call(tm.qa_doc, llm, s["requirement"], s["feature"])
-        _upd(sid, qa_doc=doc)
-    _upd(sid, status="review_ready", progress=None)
+    # Документ QA при генерации кейсов больше не пишется (решение владельца 29.11.2026): он ведётся в «Данных»
+    # по требованиям и версиям, а отдельный вызов модели здесь только удлинял генерацию.
+    _upd(sid, review=rev, status="review_ready", progress=None)
 
 
 async def _do_fix(sid: str):
@@ -334,7 +331,8 @@ async def approve(sid: str, body: ApproveBody) -> dict:
     if s["status"] != "plan_ready":
         raise HTTPException(status_code=409, detail="План уже утверждён или ещё не готов")
     chosen_place = [str(p).strip() for p in body.plan.get("place", []) if str(p).strip()]
-    plan = tm.normalize_plan(body.plan, s.get("place") or chosen_place, s["feature"])
+    # Папки при утверждении — как их оставил человек: без привязки к списку folders, который предложила модель.
+    plan = tm.normalize_plan({**body.plan, "folders": []}, s.get("place") or chosen_place, s["feature"])
     if not plan["scenarios"]:
         raise HTTPException(status_code=422, detail="В карте нет ни одного кейса")
     s = _upd(sid, plan=plan, answers={str(k): str(v)[:2000] for k, v in body.answers.items()}, cases=[], qa_doc="",

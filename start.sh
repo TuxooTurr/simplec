@@ -11,18 +11,44 @@ err()  { echo -e "${RED}[✗] $1${NC}"; exit 1; }
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-WITH_GIGACODE=false
+# Мост GigaCode: auto — поднимается сам, если в окружении или SHARK_ENV_FILE задан
+# GIGACODE_BRIDGE_KEY; --with-gigacode — обязательно; --no-gigacode — не запускать.
+WITH_GIGACODE=auto
 OPEN_BROWSER=true
 FRESH_NEXT=false
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --with-gigacode) WITH_GIGACODE=true ;;
+        --no-gigacode) WITH_GIGACODE=false ;;
         --no-browser) OPEN_BROWSER=false ;;
         --fresh-next-cache) FRESH_NEXT=true ;;
-        *) err "Использование: bash start.sh [--with-gigacode] [--no-browser] [--fresh-next-cache]" ;;
+        *) err "Использование: bash start.sh [--with-gigacode|--no-gigacode] [--no-browser] [--fresh-next-cache]" ;;
     esac
     shift
 done
+
+# Локальные службы (мост :8001, API :8000) никогда не идут через корпоративный прокси.
+# Без этого httpx заворачивает запрос к 127.0.0.1 в HTTP(S)_PROXY и статус моста не рисуется.
+for proxy_var in NO_PROXY no_proxy; do
+    current="${!proxy_var:-}"
+    export "$proxy_var=${current:+$current,}127.0.0.1,localhost,::1"
+done
+
+# Conda-окружение Shark ищется само: GigaCode запускает команды без conda activate.
+find_conda_env() {
+    local name="${SHARK_CONDA_ENV:-simpletest}" base
+    local bases=("$HOME/miniconda3" "$HOME/anaconda3" "$HOME/miniforge3" "$HOME/mambaforge" /opt/miniconda3 /opt/anaconda3)
+    if [[ -n "${CONDA_EXE:-}" ]]; then
+        bases=("$(dirname "$(dirname "$CONDA_EXE")")" "${bases[@]}")
+    fi
+    for base in "${bases[@]}"; do
+        if [[ -x "$base/envs/$name/bin/python" ]]; then
+            echo "$base/envs/$name"
+            return 0
+        fi
+    done
+    return 1
+}
 
 wait_http() {
     "$PYTHON" - "$@" <<'PYWAIT'
@@ -62,7 +88,10 @@ for port in map(int, sys.argv[1:]):
             listener.bind(("127.0.0.1", port))
             listener.listen()
     except OSError:
-        raise SystemExit(f"Порт {port} занят. Остановите прежнюю службу Shark и повторите запуск.")
+        raise SystemExit(
+            f"Порт {port} занят: Shark уже запущен другим способом. "
+            "Остановите ту фоновую задачу (bash start.sh) и дальше запускайте только bash scripts/restart.sh."
+        )
 PYPORTS
 }
 
@@ -73,11 +102,21 @@ echo "  ╚═══════════════════════
 echo ""
 
 # ── Проверка Python 3.10+ ─────────────────────────────────────
-if [[ -n "${CONDA_PREFIX:-}" ]]; then
+if [[ "${CONDA_DEFAULT_ENV:-}" == "base" ]] && CONDA_FOUND="$(find_conda_env)"; then
+    # Активна base — берём окружение Shark, а не базовый Python conda.
+    export CONDA_PREFIX="$CONDA_FOUND" CONDA_DEFAULT_ENV="$(basename "$CONDA_FOUND")"
+    export PATH="$CONDA_PREFIX/bin:$PATH"
+    PYTHON="$CONDA_PREFIX/bin/python"
+elif [[ -n "${CONDA_PREFIX:-}" ]]; then
     PYTHON="$CONDA_PREFIX/bin/python"
 elif [[ -x ".venv/bin/python" ]]; then
     PYTHON="$SCRIPT_DIR/.venv/bin/python"
     source .venv/bin/activate
+elif CONDA_FOUND="$(find_conda_env)"; then
+    export CONDA_PREFIX="$CONDA_FOUND" CONDA_DEFAULT_ENV="$(basename "$CONDA_FOUND")"
+    export PATH="$CONDA_PREFIX/bin:$PATH"
+    PYTHON="$CONDA_PREFIX/bin/python"
+    info "Найдено conda-окружение $CONDA_DEFAULT_ENV"
 else
     PYTHON=""
     for cmd in python3.12 python3.11 python3.10 python3; do
@@ -86,7 +125,7 @@ else
             break
         fi
     done
-    [[ -n "$PYTHON" ]] || err "Python 3.10+ не найден. Активируйте окружение Shark."
+    [[ -n "$PYTHON" ]] || err "Python 3.10+ не найден. Активируйте окружение Shark или задайте SHARK_CONDA_ENV."
     "$PYTHON" -m venv .venv
     source .venv/bin/activate
     PYTHON="$SCRIPT_DIR/.venv/bin/python"
@@ -152,29 +191,49 @@ stop_children() {
 trap stop_children EXIT
 trap 'exit 0' INT TERM
 
-if "$WITH_GIGACODE"; then
-    SHARK_ENV_FILE="$("$PYTHON" - <<'PYENV'
+# ── Закрытая конфигурация контура ─────────────────────────────
+# Порядок: SHARK_ENV_FILE из окружения → из .env → ~/.simpletest/shark-corp.env, если он есть.
+# Отсюда же берутся PVS MCP (LOGS_MCP_*, OPENSEARCH_*) и ключ моста — бэкенд и мост читают тот же файл.
+# bash 3.2 на macOS: без mapfile, читаем три строки.
+{ read -r SHARK_ENV_FILE; read -r BRIDGE_PORT; read -r BRIDGE_KEY_SET; } < <("$PYTHON" - <<'PYENV'
 import os
 from pathlib import Path
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 
 load_dotenv(".env")
 settings = os.getenv("SHARK_ENV_FILE", "").strip()
-print(Path(settings).expanduser() if settings else "")
+path = Path(settings).expanduser() if settings else Path.home() / ".simpletest" / "shark-corp.env"
+if not settings and not path.is_file():
+    path = None
+values = dotenv_values(path) if path and path.is_file() else {}
+key = (os.getenv("GIGACODE_BRIDGE_KEY") or values.get("GIGACODE_BRIDGE_KEY") or "").strip()
+port = os.getenv("GIGACODE_BRIDGE_PORT") or values.get("GIGACODE_BRIDGE_PORT") or "8001"
+print(path or "")
+print(int(port))
+print("yes" if key else "no")
 PYENV
-)"
+) || err "Не удалось прочитать .env / SHARK_ENV_FILE (нужен python-dotenv в окружении Shark)."
+BRIDGE_PORT="${BRIDGE_PORT:-8001}"
+BRIDGE_KEY_SET="${BRIDGE_KEY_SET:-no}"
+if [[ -n "$SHARK_ENV_FILE" ]]; then
+    [[ -r "$SHARK_ENV_FILE" ]] || err "SHARK_ENV_FILE не найден или не читается: $SHARK_ENV_FILE"
     export SHARK_ENV_FILE
-    BRIDGE_PORT="$("$PYTHON" - <<'PYBRIDGE'
-import os
-from pathlib import Path
-from dotenv import load_dotenv
+    ok "Конфигурация контура: $SHARK_ENV_FILE"
+else
+    unset SHARK_ENV_FILE
+    warn "Внешний SHARK_ENV_FILE не найден: PVS MCP и мост работают только с переменными окружения."
+fi
+export GIGACODE_BRIDGE_PORT="$BRIDGE_PORT"
 
-settings = os.getenv("SHARK_ENV_FILE")
-if settings:
-    load_dotenv(Path(settings).expanduser(), override=True)
-print(int(os.getenv("GIGACODE_BRIDGE_PORT", "8001")))
-PYBRIDGE
-)"
+if [[ "$WITH_GIGACODE" == auto ]]; then
+    if [[ "$BRIDGE_KEY_SET" == yes ]]; then
+        WITH_GIGACODE=true
+    else
+        WITH_GIGACODE=false
+        warn "Мост GigaCode не запускается: нет GIGACODE_BRIDGE_KEY в окружении или SHARK_ENV_FILE."
+    fi
+fi
+if "$WITH_GIGACODE"; then
     check_ports "$BRIDGE_PORT"
 fi
 

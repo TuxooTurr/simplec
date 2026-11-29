@@ -290,8 +290,10 @@ function UnifiedLlmProviders({
       try {
         const r = await testLlmConnection(id);
         setTestResults(prev => ({ ...prev, [id]: r }));
-      } catch {
-        // silent fail for auto-refresh
+      } catch (e) {
+        // Раньше ошибка глоталась и бейдж просто исчезал — статус моста «не отображался».
+        const reason = e instanceof Error ? e.message : String(e);
+        setTestResults(prev => ({ ...prev, [id]: { status: "red", message: `Проверка не выполнена: ${reason}`.slice(0, 120) } }));
       }
     }
   }, []);

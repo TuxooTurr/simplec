@@ -68,12 +68,21 @@ def _finish_child(child: subprocess.Popen) -> None:
     child.wait()
 
 
-def _supervise(lease_fd: int, bridge: bool) -> int:
+def _check(*extra: str) -> int:
+    """Статусы моста, API, фронта, LLM-провайдера моста и PVS — тем же Python, без curl/ps."""
+    script = ROOT / "scripts" / "shark_check.py"
+    if not script.is_file():
+        print("Проверка статусов недоступна: нет scripts/shark_check.py.", file=sys.stderr)
+        return 1
+    return subprocess.call([sys.executable, str(script), *extra], cwd=ROOT)
+
+
+def _supervise(lease_fd: int, bridge: str) -> int:
     # The inherited lock is held only while the supervisor is alive.
     with os.fdopen(lease_fd, "a"):
         options = ["--no-browser", "--fresh-next-cache"]
         if bridge:
-            options.append("--with-gigacode")
+            options.append(bridge)
         env = dict(os.environ, SHARK_READY_FILE=str(READY))
         child = subprocess.Popen(["bash", "start.sh", *options], cwd=ROOT, env=env, start_new_session=True)
         try:
@@ -87,14 +96,14 @@ def _supervise(lease_fd: int, bridge: bool) -> int:
             READY.unlink(missing_ok=True)
 
 
-def _start(bridge: bool) -> int:
+def _start(bridge: str, check: bool) -> int:
     READY.unlink(missing_ok=True)
     STOP.unlink(missing_ok=True)
     LOG.touch(mode=0o600)
     lease = _lock("session.lock", blocking=False)
     if lease is None:
         return 1
-    options = ["--with-gigacode"] if bridge else []
+    options = [bridge] if bridge else []
     with lease, LOG.open("ab") as log:
         process = subprocess.Popen(
             [sys.executable, __file__, "--supervise", str(lease.fileno()), *options],
@@ -107,7 +116,10 @@ def _start(bridge: bool) -> int:
             print(f"Запуск завершился с ошибкой. Журнал: {LOG}", file=sys.stderr)
             return 1
         if READY.exists():
-            print("Shark готов: http://localhost:3000")
+            print("Shark готов: http://localhost:3000", flush=True)
+            if check:
+                print("Проверяю мост, LLM-провайдер и PVS MCP…", flush=True)
+                _check()
             return 0
         time.sleep(0.5)
     print(f"Запуск ещё идёт. Проверьте состояние командой status. Журнал: {LOG}", file=sys.stderr)
@@ -116,13 +128,19 @@ def _start(bridge: bool) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", nargs="?", choices=("restart", "stop", "status"), default="restart")
-    parser.add_argument("--with-gigacode", action="store_true")
+    parser.add_argument("action", nargs="?", choices=("restart", "stop", "status", "check"), default="restart")
+    bridge = parser.add_mutually_exclusive_group()
+    bridge.add_argument("--with-gigacode", action="store_const", const="--with-gigacode", dest="bridge",
+                        help="мост обязателен (по умолчанию стартует сам при GIGACODE_BRIDGE_KEY)")
+    bridge.add_argument("--no-gigacode", action="store_const", const="--no-gigacode", dest="bridge")
+    parser.add_argument("--no-check", action="store_true", help="не проверять статусы после запуска")
     parser.add_argument("--supervise", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     RUNTIME.mkdir(parents=True, exist_ok=True, mode=0o700)
     if args.supervise is not None:
-        return _supervise(args.supervise, args.with_gigacode)
+        return _supervise(args.supervise, args.bridge or "")
+    if args.action == "check":
+        return _check()
     with _lock("control.lock"):
         if args.action == "status":
             running = _running()
@@ -134,7 +152,7 @@ def main() -> int:
         if args.action == "stop":
             print("Сессия Shark остановлена.")
             return 0
-        return _start(args.with_gigacode)
+        return _start(args.bridge or "", not args.no_check)
 
 
 if __name__ == "__main__":

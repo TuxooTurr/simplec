@@ -21,6 +21,9 @@ _INLINE = re.compile(r"(?<!\w)(?:[vв]\.?\s*|версия\s+)(\d+(?:\.\d+)*)\s*[
 _FENCE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
 _VERSION_COLUMN = re.compile(r"\b(?:верси[яию]|version|редакция|релиз)\b", re.I)
 _SEPARATOR = re.compile(r":?-{2,}:?")
+# Маркер версии внутри ячейки таблицы атрибутов: «decision V1.1», «V7 closeDate», «V2 Контрольный срок».
+# Только заглавная латинская V отдельным словом: пути API вида /v1/list и /V1/ не считаются.
+_CELL_MARKER = re.compile(r"(?<![\w/.\-])V(\d+(?:\.\d+)*)(?![\w/\-]|\.\d)")
 
 
 def version_order(label: str) -> tuple[int, ...]:
@@ -38,7 +41,15 @@ def _label(text: str, *, numeric: bool = False) -> str:
         match = re.fullmatch(r"(\d+(?:\.\d+)*)", plain)
     if not match:
         return ""
-    return "V" + ".".join(part.lstrip("0") or "0" for part in match[1].split("."))
+    return _normalize(match[1])
+
+
+def _normalize(number: str) -> str:
+    return "V" + ".".join(part.lstrip("0") or "0" for part in number.split("."))
+
+
+def _cell_markers(row: list[str]) -> list[str]:
+    return list(dict.fromkeys(_normalize(m[1]) for cell in row for m in _CELL_MARKER.finditer(_plain(cell))))
 
 
 def _cells(line: str) -> list[str]:
@@ -81,17 +92,24 @@ def _version_table(lines: list[str]) -> dict[str, list[str]]:
     column = named_column
     if column is None:
         scores = [sum(bool(_label(row[i])) for row in data if i < len(row)) for i in range(len(header))]
-        if not scores or not max(scores):
+        column = scores.index(max(scores)) if scores and max(scores) else None
+        if column is None and not any(_cell_markers(row) for row in data):
             return {}
-        column = scores.index(max(scores))
+    # Пустая ячейка наследует версию строки выше только в ключевой первой колонке (таблица истории
+    # версий с объединёнными ячейками). В таблице атрибутов строка без пометки — исходная версия.
+    inherit = column == 0
     group = ""
     rows: dict[str, list[str]] = {}
     for row, line in zip(data, data_lines):
-        cell = row[column] if column < len(row) else ""
-        if cell:
-            group = _label(cell, numeric=named_column is not None)
-        if group:
-            rows.setdefault(group, []).append(line)
+        cell = row[column] if column is not None and column < len(row) else ""
+        if cell or not inherit:
+            group = _label(cell, numeric=named_column is not None) if cell else ""
+        labels = [group] if group else []
+        if named_column is None:
+            # Таблица атрибутов: версия может стоять в любой ячейке строки, не только в выбранной колонке.
+            labels += [label for label in _cell_markers(row) if label not in labels]
+        for label in labels:
+            rows.setdefault(label, []).append(line)
     return {label: ["\n".join([*(lines[:2] if has_header else []), *group_lines])]
             for label, group_lines in rows.items()}
 

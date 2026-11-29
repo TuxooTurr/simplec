@@ -154,13 +154,17 @@ class _Conv(HTMLParser):
             self._emit("`")
         elif tag == "table":
             self._flush()
-            self.tables.append({"rows": [], "row": None, "cell": None})
+            # carry: колонка → [сколько строк ещё занимает объединённая ячейка, её текст] (rowspan).
+            self.tables.append({"rows": [], "row": None, "cell": None, "carry": {}})
         elif tag == "tr" and self.tables:
             self.tables[-1]["row"] = []
         elif tag in ("td", "th") and self.tables:
             t = self.tables[-1]
+            if t["row"] is not None:
+                _fill_rowspan(t)
             t["cell"] = _Cell()
             t["span"] = int(a.get("colspan") or 1) if str(a.get("colspan") or "1").isdigit() else 1
+            t["rowspan"] = int(a.get("rowspan") or 1) if str(a.get("rowspan") or "1").isdigit() else 1
         elif tag == "a":
             self.links.append({"href": a.get("href") or "", "start": self._pos()})
         elif tag == "ac:link":
@@ -276,11 +280,19 @@ class _Conv(HTMLParser):
             if t["cell"] is not None and t["row"] is not None:
                 text = re.sub(r"\s*\n\s*", "; ", "".join(t["cell"].parts)).strip(" ;")
                 text = re.sub(r"[ \t ]+", " ", text).replace("|", "\\|")
+                start = len(t["row"])
                 t["row"].append(text)
                 t["row"].extend([""] * (t.get("span", 1) - 1))
+                if t.get("rowspan", 1) > 1:
+                    # Объединённая по вертикали ячейка повторяется в следующих строках: иначе их ячейки
+                    # сдвигаются влево и, например, описание версии попадает в колонку «Версия».
+                    for offset in range(t.get("span", 1)):
+                        t["carry"][start + offset] = [t["rowspan"] - 1, text if offset == 0 else ""]
             t["cell"] = None
         elif tag == "tr" and self.tables:
             t = self.tables[-1]
+            if t["row"] is not None:
+                _fill_rowspan(t, trailing=True)
             if t["row"]:
                 t["rows"].append(t["row"])
             t["row"] = None
@@ -359,6 +371,21 @@ def _task_status(xml: str) -> str:
     """<ac:task-status>complete</ac:task-status> → пометка внутри задачи (до разбора — иначе статус попадёт в текст)."""
     return re.sub(r"<ac:task-status>\s*(complete|incomplete)\s*</ac:task-status>",
                   lambda m: "<ac:task-done/>" if m.group(1) == "complete" else "", xml)
+
+
+def _fill_rowspan(table: dict, *, trailing: bool = False) -> None:
+    """Подставить ячейки, занятые объединением rowspan из строк выше, в текущую строку."""
+    row, carry = table["row"], table["carry"]
+    while True:
+        column = len(row)
+        pending = carry.get(column)
+        if not pending or pending[0] <= 0:
+            if not trailing or not any(col > column and left > 0 for col, (left, _) in carry.items()):
+                return
+            row.append("")
+            continue
+        row.append(pending[1])
+        pending[0] -= 1
 
 
 def storage_to_markdown(xml: str, base_url: str = "", space: str = "", page_id: str = "", jira_url: str = "") -> str:

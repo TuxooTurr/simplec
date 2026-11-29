@@ -36,6 +36,7 @@ import StageMappingModal from "@/components/jiratool/StageMappingModal";
 import ImportStructureModal, { type StructureImport } from "@/components/jiratool/ImportStructureModal";
 import DefectsModal from "@/components/jiratool/DefectsModal";
 import { ChatCopyControls, type ChatFieldsCfg } from "@/components/jiratool/ChatFieldsPicker";
+import { Select } from "@/components/ui/Select";
 import { downloadJiraViews, jiraViewSheet } from "@/lib/jiraExcelExport";
 import { addMs, getMsCatalog } from "@/lib/standsApi";
 import IssueModal from "@/components/jiratool/IssueModal";
@@ -47,7 +48,7 @@ import LoadRowView from "@/components/jiratool/LoadRowView";
 import { getPeople, savePeople, saveJiraPeopleFields, type JiraPeopleFields } from "@/lib/peopleApi";
 import { copyToClipboard } from "@/lib/clipboard";
 import {
-  BLOCK_COL, DEFAULT_COLUMNS, DEFAULT_PROJECT, DEFECTS_COL, addView, auditLists, applySourceCheck, composeRelease, deleteView, listViews, newId, renameView, switchView, releaseKeys, upsertSource, withoutMark, moveIssues, LOAD_COL, REQ_COL, MS_COL, msOverlaps, chatReport, chatFieldLines, CHAT_FIXED_COLS, checklistReport, folderSections, loadSkip,
+  BLOCK_COL, DEFAULT_COLUMNS, DEFAULT_PROJECT, DEFECTS_COL, addView, auditLists, applySourceCheck, composeRelease, deleteView, listViews, newId, renameView, switchView, releaseKeys, upsertSource, withoutMark, moveIssues, LOAD_COL, REQ_COL, MS_COL, msOverlaps, chartDateValue, chatReport, chatFieldLines, CHAT_FIXED_COLS, checklistReport, folderSections, loadSkip,
   type ReportSection, listFromTemplate, templateOf, ROLE_COLS, defaultLoadRange, fmtMinutes, getTimeFmt, setTimeFmt, setTimeDay, type TimeFmt, listLoad, FOLDER_COL, OWN_TYPE_LABEL, PARTICIPANT_COL, STAGE_COL, colLabel,
   NO_FOLDER, liveLists, setArchived, startList, applyGroupMove, categoryOf, colValues, setFolder, defectIndex, draftKey, emptyList, flattenStructure, listFields, loadState,
   epicLinkId, makeDefectsOf, moveItem, replaceDraft, fmtJiraDate, jiraDateKind, setCatalog,
@@ -618,8 +619,12 @@ export default function JiraToolSection() {
       const k = issue.key;
       const parent = issueLevel === "story" ? byKey.get(String(issue.fields[epicLinkId()] ?? "")) : undefined;
       const sharedPlan = parent && list.keys.includes(parent.key) ? hist[parent.key] : undefined;
+      // Даты плашки: выбранное поле списка («Даты графика»), иначе даты эпика (STORY), иначе плановые поля Jira задачи.
+      const cd = list.chartDates;
+      const start = chartDateValue(cd?.start, issue, list) || sharedPlan?.planStart || hist[k]?.planStart || "";
+      const end = chartDateValue(cd?.end, issue, list) || sharedPlan?.planEnd || hist[k]?.planEnd || "";
       out.set(k, taskTimeline({ issue, history: hist, mapping: state.mapping, log: state.stageLog, stories: byEpic.get(k) ?? [],
-        plan: sharedPlan ? { start: sharedPlan.planStart, end: sharedPlan.planEnd } : undefined }));
+        plan: { start, end } }));
     }
     return out;
   }, [view, issueLevel, list, byKey, byEpic, hist, state?.mapping, state?.stageLog, stageOf]);   // eslint-disable-line react-hooks/exhaustive-deps
@@ -674,8 +679,31 @@ export default function JiraToolSection() {
     selected: list.chatFields ?? [],
     onChange: next => updateList(l => ({ ...l, chatFields: next })),
     lines: i => chatFieldLines(list.chatFields ?? [], i, ctx),
+    numbered: !!list.chatNumbered,
+    onNumbered: next => updateList(l => ({ ...l, chatNumbered: next })),
   } : undefined;
   const linkCols = list ? list.ownFields.filter(f => f.type === "link").map(f => `own:${f.id}`) : [];
+  // «Даты графика»: любые поля-даты — Jira (срок, плановые, свои customfield) и свои поля списка с датой.
+  const ownDateCols = list ? list.ownFields.filter(f => f.type === "date" || f.type === "datetime").map(f => `own:${f.id}`) : [];
+  const dateOptions = fieldOptions.filter(o => jiraDateKind(o.value) !== null || ownDateCols.includes(o.value));
+  const setChartDate = (edge: "start" | "end", ref: string) =>
+    updateList(l => ({ ...l, chartDates: { ...l.chartDates, [edge]: ref || undefined } }));
+  const chartToolbar = list ? (
+    <div className="flex items-center gap-2 flex-wrap text-xs text-text-muted">
+      <span>Даты графика:</span>
+      {(["start", "end"] as const).map(edge => (
+        <label key={edge} className="flex items-center gap-1.5">
+          {edge === "start" ? "начало" : "окончание"}
+          <Select sm searchable className="w-56" value={list.chartDates?.[edge] ?? ""} onChange={v => setChartDate(edge, v)}
+            aria-label={edge === "start" ? "Поле начала плашки" : "Поле окончания плашки"}
+            title="Пустое у задачи поле — берутся плановые даты Jira, у стори — даты эпика">
+            <option value="">{edge === "start" ? "Плановое начало (Jira)" : "Плановое окончание (Jira)"}</option>
+            {dateOptions.map(o => <option key={o.value} value={o.value}>{`${o.label}${o.hint?.startsWith("st") ? " (st)" : ""}`}</option>)}
+          </Select>
+        </label>
+      ))}
+    </div>
+  ) : null;
   const groupOptions = fieldOptions.filter(o => ![
     "jira:summary", "jira:description", "jira:environment", DEFECTS_COL, FOLDER_COL, ...linkCols,
   ].includes(o.value));
@@ -989,7 +1017,7 @@ export default function JiraToolSection() {
     if (!ctx) return;
     const sections = reportSections();
     const n = sections.reduce((a, x) => a + x.issues.length, 0);
-    await deliver(chatReport(sections, ctx, chat?.lines), `Скопировано для чата: задач ${n}.`);
+    await deliver(chatReport(sections, ctx, chat?.lines, chat?.numbered), `Скопировано для чата: задач ${n}.`);
   };
 
   /**
@@ -1669,7 +1697,7 @@ export default function JiraToolSection() {
                   }))} timelines={timelines} stageOf={stageOf} teamOf={issue => teamOf(displayOwners.get(issue.key) ?? issue)}
                     dayW={tlZoom} onDayW={pickZoom} onOpenIssue={openIssueWin} onStageManual={setStageManual}
                     onPlanSaved={key => { histAsked.current.delete(key); delete historyCache.items[key]; setHist({ ...historyCache.items }); }}
-                    loading={histBusy} error={histErr} />
+                    loading={histBusy} error={histErr} toolbar={chartToolbar} />
                 ) : (
                   table
                 )}

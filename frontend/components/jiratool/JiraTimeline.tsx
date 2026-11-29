@@ -57,7 +57,7 @@ export interface TeamMember { dir: string; name: string; role: string; color?: s
  * планового окончания задача не «Готово к релизу» и дальше; плашка после неё красится по статусам как обычно.
  * Наведение — подробности и команда задачи (начиная с аналитика); щелчок по плашке — хронология (оттуда — окно задачи).
  */
-export default function JiraTimeline({ sections, timelines, stageOf, teamOf, dayW: zoom, onDayW, onOpenIssue, onStageManual, onPlanSaved, loading, error }: {
+export default function JiraTimeline({ sections, timelines, stageOf, teamOf, dayW: zoom, onDayW, onOpenIssue, onStageManual, onPlanSaved, loading, error, toolbar }: {
   sections: { name: string | null; issues: Issue[] }[];
   timelines: Map<string, TaskTimeline>;
   stageOf: (i: Issue) => StageInfo;
@@ -71,6 +71,8 @@ export default function JiraTimeline({ sections, timelines, stageOf, teamOf, day
   onPlanSaved: (key: string) => void;
   loading: boolean;
   error: string;
+  /** Настройки над графиком (поля дат). */
+  toolbar?: React.ReactNode;
 }) {
   const box = useRef<HTMLDivElement>(null);
   const dayW = Math.max(MIN_W, Math.min(MAX_W, zoom || 18));
@@ -177,11 +179,12 @@ export default function JiraTimeline({ sections, timelines, stageOf, teamOf, day
   const tip = (issue: Issue, e: React.MouseEvent) => setHover({ issue, x: e.clientX, y: e.clientY });
 
   if (!sectionsLaid.length) {
-    return <p className="text-sm text-text-muted p-4">В списке нет задач для графика.</p>;
+    return <div className="flex flex-col gap-1.5">{toolbar}<p className="text-sm text-text-muted p-4">В списке нет задач для графика.</p></div>;
   }
 
   return (
     <div className="flex-1 min-h-0 flex flex-col gap-1.5">
+      {toolbar}
       {(loading || error) && (
         <p className={`text-[11px] flex items-center gap-1.5 ${error ? "text-amber-700 dark:text-amber-300" : "text-text-muted"}`}>
           {loading && <Loader2 className="w-3 h-3 animate-spin" />}

@@ -122,3 +122,19 @@ def test_jira_defect_metrics_use_creator_assignee_tester_and_actual_history(monk
     assert [created["value"], active["value"], processed["value"]] == [3, 3, 1]
     assert processed["issueKeys"] == ["SBER911-1"]
     assert processed["partial"] is True
+
+
+def test_defect_type_follows_project_types_bug(monkeypatch):
+    monkeypatch.setattr(activity.aqa, "_cache", {})
+    monkeypatch.setattr(activity.jira, "_jira_request", lambda cfg, method, path, **kw: {"issueTypes": [
+        {"id": "3", "name": "Task"}, {"id": "1", "name": "Bug"}, {"id": "9", "name": "Sub-task", "subtask": True}]})
+    assert activity._defect_type({"base_url": "https://jira.example", "issuetype": "Дефект"}, "QA") == "1"
+
+
+def test_defect_type_falls_back_to_configured_name(monkeypatch):
+    monkeypatch.setattr(activity.aqa, "_cache", {})
+
+    def fail(*a, **kw):
+        raise activity.HTTPException(403, "нет доступа")
+    monkeypatch.setattr(activity.jira, "_jira_request", fail)
+    assert activity._defect_type({"base_url": "https://jira.example", "issuetype": "Дефект"}, "QA") == '"Дефект"'

@@ -10,6 +10,26 @@ export interface ChatFieldsCfg {
   selected: string[];
   onChange: (next: string[]) => void;
   lines: ChatFields;
+  /** Нумерация строк в чат («1 - », дефекты «1.1 - »); выбор общий для списка. */
+  numbered: boolean;
+  onNumbered: (next: boolean) => void;
+}
+
+/**
+ * Тогл нумерации рядом с «Поля в чат»: без подписи, только символы — «123» включена, зачёркнутое «123» выключена.
+ * Подпись — в подсказке и aria-label.
+ */
+export function ChatNumberToggle({ cfg }: { cfg: ChatFieldsCfg }) {
+  const label = cfg.numbered ? "Нумерация включена: 1 - задача, 1.1 - дефект" : "Без нумерации";
+  return (
+    <button type="button" onClick={() => cfg.onNumbered(!cfg.numbered)} aria-pressed={cfg.numbered} aria-label={label}
+      title={`${label}. Нажмите, чтобы ${cfg.numbered ? "выключить" : "включить"}`}
+      className={`flex items-center px-2 py-1.5 rounded-lg border text-xs font-semibold tabular-nums leading-4 ${cfg.numbered
+        ? "border-primary text-primary bg-primary/10"
+        : "border-border-main text-text-muted hover:bg-bg-subtle hover:text-text-main"}`}>
+      <span className={cfg.numbered ? "" : "line-through"}>123</span>
+    </button>
+  );
 }
 
 /**
@@ -40,6 +60,7 @@ export function ChatCopyControls({ cfg, onCopy, disabled, title, count }: {
         <MessageSquareShare className="w-4 h-4" />
       </button>
       {cfg && <ChatFieldsPicker cfg={cfg} up />}
+      {cfg && <ChatNumberToggle cfg={cfg} />}
     </span>
   );
 }

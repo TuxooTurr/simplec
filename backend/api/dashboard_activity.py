@@ -86,11 +86,32 @@ def _processed_defects(cfg, query, widget, window, profile):
             "detail": "Учтена доступная часть истории" if partial else "По изменениям в истории Jira"}
 
 
+def _defect_type(cfg, project):
+    """Тип дефекта в JQL виджета: id типа проекта по имени из настроек или синониму (Дефект ↔ Bug/Ошибка).
+
+    В проектах с английскими типами («Bug») JQL `issuetype = "Дефект"` Jira отклоняет как несуществующее значение —
+    поэтому тип берётся из типов самого проекта, а в запрос идёт id (не зависит от языка). Проект не прочитался —
+    прежнее имя из настроек.
+    """
+    from backend.api.jira_defects import _pick_issuetype
+    wanted = str(cfg.get("issuetype") or "Дефект")
+    try:
+        data = aqa._cached(f"dashboard:project-types:{cfg.get('base_url', '')}:{project}", False,
+                           lambda: jira._jira_request(cfg, "GET", f"/rest/api/2/project/{project}"))
+        types = (data or {}).get("issueTypes") or []
+        hit = _pick_issuetype(types, wanted) or _pick_issuetype(types, "Дефект")
+        if hit and str(hit.get("id") or "").isdigit():
+            return str(hit["id"])
+    except Exception:   # нет доступа к проекту или сети — не ломаем виджет, остаёмся на имени
+        pass
+    return _quote(wanted)
+
+
 def _issue_metrics(widget, window, profile):
     with SessionLocal() as db:
         cfg = jira._load_cfg(db)
         login = _quote(widget["employeeLogin"])
-        query = f"project = {_quote(widget['activityProject'])} AND issuetype = {_quote(cfg['issuetype'])}"
+        query = f"project = {_quote(widget['activityProject'])} AND issuetype = {_defect_type(cfg, widget['activityProject'])}"
         start, stop = map(date.isoformat, window)
 
         def count(jql, detail="", partial=False):

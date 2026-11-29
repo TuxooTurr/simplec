@@ -511,6 +511,17 @@ export function fmtJiraDate(value: string, withTime = true): string {
   return withTime && m[4] ? `${date} ${m[4]}:${m[5]}` : date;
 }
 
+/** Значение поля-даты задачи для графика («ГГГГ-ММ-ДД…» или ""): поле Jira или своё поле списка с датой. */
+export function chartDateValue(ref: ColRef | undefined, issue: Issue, list: TaskList): string {
+  if (!ref) return "";
+  const v = ref.startsWith("jira:") ? issue.fields[ref.slice(5)]
+    : ref.startsWith("own:") ? list.values[issue.key]?.[ref.slice(4)] : null;
+  const s = typeof v === "string" ? v.trim() : "";
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s;
+  const dmy = /^(\d{2})\.(\d{2})\.(\d{4})/.exec(s);   // текстовое поле «ДД.ММ.ГГГГ»
+  return dmy ? `${dmy[3]}-${dmy[2]}-${dmy[1]}` : "";
+}
+
 /** Поле Jira с датой: «date» — только дата, «datetime» — дата и время. */
 export function jiraDateKind(ref: ColRef): "date" | "datetime" | null {
   if (!ref.startsWith("jira:")) return null;
@@ -583,6 +594,14 @@ export interface TaskList {
   activeView?: string;
   /** «Поля в чат»: какие поля писать под задачей в «Скопировать в чат» (по порядку); по умолчанию — никаких. */
   chatFields?: ColRef[];
+  /** Нумерация в «Скопировать в чат»: задачи «1 - », дефекты под ними «1.1 - »; по умолчанию — без нумерации. */
+  chatNumbered?: boolean;
+  /**
+   * Поля дат для графика: начало и окончание плашки. Любое поле-дата Jira (`jira:duedate`, `jira:customfield_…`)
+   * или своё поле списка с типом «Дата». Нет или пусто у задачи — плановые даты Jira («Плановое начало/окончание»),
+   * а у стори в режиме STORY — даты её эпика.
+   */
+  chartDates?: { start?: ColRef; end?: ColRef };
   /** Когда список убран в архив; нет — в работе. Архивный не мешает в колонке, не открывается при входе и не обновляется фоном. */
   archivedAt?: string;
   /** откуда импортирована структура */
@@ -1319,17 +1338,24 @@ export function chatFieldLines(refs: ColRef[], issue: Issue, ctx: ColCtx): strin
 export type ChatFields = (issue: Issue) => string[];
 const NO_FIELDS: ChatFields = () => [];
 
+/** Маркер строки в чат: с нумерацией — «1 - » / «1.2 - », без неё — заданный маркер («• » или ничего). */
+const chatBullet = (numbered: boolean, num: string, plain: string) => (numbered ? `${num} - ` : plain);
+
 /** Задача в чат: сначала статус (st), потом номер, потом название; под ней — выбранные поля. */
 function chatIssue(out: string[], bullet: string, key: string, i: Issue, info: StageInfo, fields: ChatFields) {
   out.push(`${bullet}${stageDot(info)} ${stageText(info)} — ${key} ${String(i.fields.summary ?? "").trim()}`, ...fields(i));
 }
 
-/** Неустранённые дефекты под задачей: «Дефекты:», дальше каждый — без точки и скобок у номера. */
-function chatDefects(out: string[], defects: Issue[] | null, stageOf: (i: Issue) => StageInfo, fields: ChatFields) {
+/**
+ * Неустранённые дефекты под задачей: «Дефекты:», дальше каждый — без точки и скобок у номера.
+ * С нумерацией дефект получает номер задачи и свой: «1.1 - », «1.2 - ».
+ */
+function chatDefects(out: string[], defects: Issue[] | null, stageOf: (i: Issue) => StageInfo, fields: ChatFields,
+                     numbered = false, parent = "") {
   const open = defects?.filter(isOpenDefect) ?? [];
   if (!open.length) return;
   out.push("Дефекты:");
-  for (const d of open) chatIssue(out, "", d.key, d, stageOf(d), fields);
+  open.forEach((d, n) => chatIssue(out, chatBullet(numbered, `${parent}.${n + 1}`, ""), d.key, d, stageOf(d), fields));
 }
 
 /**
@@ -1339,20 +1365,26 @@ function chatDefects(out: string[], defects: Issue[] | null, stageOf: (i: Issue)
  *   Краткое: не перезагружен инцидент
  *   Дефекты:
  *   🔴 Исправление — SBER911-2 Тема дефекта
+ *
+ *   • 🔵 Разработка — [*SBER911-3*] Следующая тема
+ * Между задачами — пустая строка, дефекты идут сразу под своей задачей: так фича с дефектами читается одним блоком.
  * Жирным — только номер фичи; точка «•» — перечисление фич. Под фичей — только её неустранённые дефекты.
  * Под каждой задачей — выбранные поля («Поля в чат»), пустые не пишутся.
  */
-export function chatReport(sections: ReportSection[], ctx: ColCtx, fields: ChatFields = NO_FIELDS): string {
+export function chatReport(sections: ReportSection[], ctx: ColCtx, fields: ChatFields = NO_FIELDS, numbered = false): string {
   const name = ctx.list.name.trim();
   const out: string[] = [name ? `*Статус — ${name}*` : "*Статус*"];
+  let n = 0; // нумерация сквозная через папки: папка — заголовок, а не новый список
   for (const sec of sections) {
     if (!sec.issues.length) continue;
     out.push("");
     if (sec.folder !== null) out.push(`*${sec.folder}*`);
-    for (const i of sec.issues) {
-      chatIssue(out, "• ", `[*${i.key}*]`, i, ctx.stageOf(i), fields);
-      chatDefects(out, ctx.defectsOf(i), ctx.stageOf, fields);
-    }
+    sec.issues.forEach((i, idx) => {
+      if (idx) out.push("");
+      const num = String(++n);
+      chatIssue(out, chatBullet(numbered, num, "• "), `[*${i.key}*]`, i, ctx.stageOf(i), fields);
+      chatDefects(out, ctx.defectsOf(i), ctx.stageOf, fields, numbered, num);
+    });
   }
   return out.join("\n").trimEnd();
 }
@@ -1374,19 +1406,22 @@ export function ownStageInfo(info: StageInfo, ownDefects: Issue[] | undefined): 
  * дефекты. Заголовок — статус (st) эпика и сам эпик.
  */
 export function storiesChatReport(epic: Issue, stories: Issue[], epicStage: StageInfo, stageOf: (i: Issue) => StageInfo,
-                                  defectsOf: (i: Issue) => Issue[] | null, fields: ChatFields = NO_FIELDS): string {
+                                  defectsOf: (i: Issue) => Issue[] | null, fields: ChatFields = NO_FIELDS, numbered = false): string {
   const out = [`${stageDot(epicStage)} ${stageText(epicStage)} — *Стори эпика ${epic.key}* ${String(epic.fields.summary ?? "").trim()}`, ""];
-  for (const i of stories) {
-    chatIssue(out, "• ", `[*${i.key}*]`, i, stageOf(i), fields);
-    chatDefects(out, defectsOf(i), stageOf, fields);
-  }
+  stories.forEach((i, n) => {
+    if (n) out.push("");
+    const num = String(n + 1);
+    chatIssue(out, chatBullet(numbered, num, "• "), `[*${i.key}*]`, i, stageOf(i), fields);
+    chatDefects(out, defectsOf(i), stageOf, fields, numbered, num);
+  });
   return out.join("\n").trimEnd();
 }
 
 /** Дефекты задачи для чата: статус (st), номер и название каждого дефекта, под ним — выбранные поля. */
-export function defectsChatReport(issue: Issue, defects: Issue[], stageOf: (i: Issue) => StageInfo, fields: ChatFields = NO_FIELDS): string {
+export function defectsChatReport(issue: Issue, defects: Issue[], stageOf: (i: Issue) => StageInfo, fields: ChatFields = NO_FIELDS,
+                                  numbered = false): string {
   const out = [`*Дефекты ${issue.key}* ${String(issue.fields.summary ?? "").trim()}`];
-  for (const d of defects) chatIssue(out, "• ", `[*${d.key}*]`, d, stageOf(d), fields);
+  defects.forEach((d, n) => chatIssue(out, chatBullet(numbered, String(n + 1), "• "), `[*${d.key}*]`, d, stageOf(d), fields));
   return out.join("\n");
 }
 

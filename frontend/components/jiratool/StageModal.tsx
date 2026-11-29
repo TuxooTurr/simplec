@@ -61,7 +61,7 @@ export default function StageModal({ open, issue, stories, stageOf, ownStageOf, 
     const n = new Set(p); keys.forEach(k => (on ? n.add(k) : n.delete(k))); return n;
   });
   const copy = async () => {
-    const ok = await copyToClipboard(storiesChatReport(issue, toSend, info, ownStageOf, defectsOf, chat?.lines));
+    const ok = await copyToClipboard(storiesChatReport(issue, toSend, info, ownStageOf, defectsOf, chat?.lines, chat?.numbered));
     setNote(ok ? `Скопировано для чата: сторей ${toSend.length}` : "Браузер не дал скопировать — попробуйте ещё раз");
     setTimeout(() => setNote(""), 3000);
   };

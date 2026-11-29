@@ -244,8 +244,26 @@ _FIELDS_ERROR_TTL = 20   # провал резолва — почти не ке�
                          # хотя createmeta уже мог снова заработать через пару секунд.
 
 
+# Синонимы типов: в разных Jira (и у пользователей с английским интерфейсом) один тип зовётся по-разному.
+_TYPE_ALIASES: list[set[str]] = [
+    {"задача", "task"}, {"история", "story", "user story"}, {"дефект", "bug", "баг", "ошибка"}, {"эпик", "epic"},
+]
+
+
 def _pick_issuetype(issuetypes: list[dict], wanted: str) -> Optional[dict]:
-    return next((t for t in issuetypes if t.get("name", "").casefold() == wanted.casefold()), None)
+    """Тип задачи из createmeta: точное имя, иначе синоним (Задача ↔ Task и т.п.). Подзадачи не подходят."""
+    w = wanted.strip().casefold()
+    types = [t for t in issuetypes if not t.get("subtask")]
+    exact = next((t for t in types if str(t.get("name", "")).strip().casefold() == w), None)
+    if exact:
+        return exact
+    group = next((g for g in _TYPE_ALIASES if w in g), set())
+    return next((t for t in types if str(t.get("name", "")).strip().casefold() in group), None)
+
+
+def _type_list(issuetypes: list[dict]) -> list[dict]:
+    return [{"id": str(t.get("id", "")), "name": str(t.get("name", ""))} for t in issuetypes
+            if t.get("name") and not t.get("subtask")]
 
 
 def _match_fields(field_items: list[tuple[str, dict]], issuetype_name: str) -> dict:
@@ -318,6 +336,9 @@ def _resolve_fields(cfg: dict, project: str, issuetype: str) -> dict:
 
     errors: list[str] = []
     resolved: Optional[dict] = None
+    # Типы, которые эта учётка может создавать в проекте; пусто — createmeta не ответил (тогда тип уходит по имени).
+    types: list[dict] = []
+    picked: Optional[dict] = None
 
     # ── Вариант 1: классический createmeta ──
     try:
@@ -327,7 +348,9 @@ def _resolve_fields(cfg: dict, project: str, issuetype: str) -> dict:
         })
         projects = data.get("projects", [])
         if projects:
+            types = _type_list(projects[0].get("issuetypes", []))
             it = _pick_issuetype(projects[0].get("issuetypes", []), issuetype)
+            picked = it or picked
             if it and it.get("fields"):
                 resolved = _match_fields(list(it["fields"].items()), it.get("name", issuetype))
         if resolved is None:
@@ -340,7 +363,9 @@ def _resolve_fields(cfg: dict, project: str, issuetype: str) -> dict:
         try:
             its = _jira_request(cfg, "GET", f"/rest/api/2/issue/createmeta/{project}/issuetypes",
                                 params={"maxResults": 100})
+            types = _type_list(its.get("values", [])) or types
             it = _pick_issuetype(its.get("values", []), issuetype)
+            picked = it or picked
             if it is None:
                 raise HTTPException(404, "нет доступных типов задач")
             fdata = _jira_request(
@@ -354,7 +379,12 @@ def _resolve_fields(cfg: dict, project: str, issuetype: str) -> dict:
             errors.append(f"createmeta v2: {e.detail}")
 
     if resolved is None:
-        resolved = {"_issuetype": issuetype, "_available": [], "_error": "; ".join(errors)[:400]}
+        resolved = {"_issuetype": picked.get("name", issuetype) if picked else issuetype, "_available": [],
+                    "_error": "; ".join(errors)[:400]}
+    if picked and picked.get("id"):
+        resolved["_issuetype_id"] = str(picked["id"])
+    elif types:
+        resolved["_types"] = types
         logger.warning(
             "Jira createmeta недоступен для project=%s issuetype=%s: %s — "
             "поля КЭ/эпик/среда берутся из захардкоженных id в jira_constants.py "
@@ -792,6 +822,12 @@ def create_defect(body: CreateDefectBody, db: Session = Depends(get_db)) -> dict
         type_name not in ("задача", "task") and type_name == cfg["issuetype"].casefold()
     )
     resolved = _resolve_fields(cfg, body.project.strip(), issuetype)
+    if resolved.get("_types") and not resolved.get("_issuetype_id"):
+        # Jira ответила, какие типы можно создавать, и нужного среди них нет: не шлём заведомо отклоняемый запрос
+        # («Выбранный тип запроса недействителен»), а сразу называем доступные типы.
+        names = ", ".join(t["name"] for t in resolved["_types"])
+        raise HTTPException(400, f"Тип «{issuetype}» нельзя создать в проекте {body.project.strip()} этой учётной "
+                                 f"записью Jira. Доступные типы: {names}")
 
     description = body.description
     if body.description_is_markdown and description:
@@ -799,7 +835,9 @@ def create_defect(body: CreateDefectBody, db: Session = Depends(get_db)) -> dict
 
     fields: dict[str, Any] = {
         "project":     {"key": body.project.strip()},
-        "issuetype":   {"name": resolved.get("_issuetype", issuetype)},
+        # По id, если он известен из createmeta: имя зависит от языка интерфейса учётки, id — нет.
+        "issuetype":   ({"id": resolved["_issuetype_id"]} if resolved.get("_issuetype_id")
+                        else {"name": resolved.get("_issuetype", issuetype)}),
         "summary":     body.summary.strip()[:250],
         "description": description,
     }

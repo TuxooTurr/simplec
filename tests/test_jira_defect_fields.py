@@ -393,3 +393,32 @@ def test_явный_исполнитель_и_чужой_проект_не_ме�
     captured_payload.clear()
     JD.create_defect(JD.CreateDefectBody(project="OTHER", summary="Д", components=["Front-end"]), db=None)
     assert "assignee" not in captured_payload
+
+
+# ── Тип задачи при создании: по id из createmeta, синонимы, понятная ошибка ────
+
+def _types_jira(types):
+    def jira(cfg, method, path, **kw):
+        if path == "/rest/api/2/issue/createmeta":
+            return {"projects": [{"issuetypes": [{**t, "fields": {"summary": {"name": "Тема"}}} for t in types]}]}
+        raise JD.HTTPException(403, "v2 недоступен")
+    return jira
+
+
+def test_тип_задачи_находится_по_синониму_и_уходит_по_id(monkeypatch):
+    monkeypatch.setattr(JD, "_fields_cache", {})
+    monkeypatch.setattr(JD, "_jira_request", _types_jira([{"id": "3", "name": "Task"}, {"id": "1", "name": "Bug"}]))
+    resolved = JD._resolve_fields({"base_url": "https://jira.example"}, "SBER911", "Задача")
+    assert resolved["_issuetype_id"] == "3" and resolved["_issuetype"] == "Task"
+
+
+def test_недоступный_тип_не_уходит_в_jira_а_называет_доступные(monkeypatch):
+    monkeypatch.setattr(JD, "_fields_cache", {})
+    monkeypatch.setattr(JD, "_jira_request", _types_jira([{"id": "1", "name": "Дефект"}, {"id": "7", "name": "История"},
+                                                           {"id": "9", "name": "Подзадача", "subtask": True}]))
+    monkeypatch.setattr(JD, "_load_cfg", lambda db: {"base_url": "https://jira.example", "token": "t", "issuetype": "Дефект",
+                                                     "ssl_verify": False, "labels": []})
+    with pytest.raises(JD.HTTPException) as e:
+        JD.create_defect(JD.CreateDefectBody(project="SBER911", summary="x", issuetype="Задача"), db=None)
+    assert e.value.status_code == 400
+    assert "Доступные типы: Дефект, История" in e.value.detail and "Подзадача" not in e.value.detail

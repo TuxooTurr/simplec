@@ -66,7 +66,7 @@ export default function DefectsModal({ open, issue, defects, stageOf, chat, onCr
   });
 
   const copy = async () => {
-    const ok = await copyToClipboard(defectsChatReport(issue, toSend, stageOf, chat?.lines));
+    const ok = await copyToClipboard(defectsChatReport(issue, toSend, stageOf, chat?.lines, chat?.numbered));
     setNote(ok ? `Скопировано для чата: дефектов ${toSend.length}` : "Браузер не дал скопировать — попробуйте ещё раз");
     setTimeout(() => setNote(""), 3000);
   };

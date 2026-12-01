@@ -269,3 +269,35 @@ def test_пакет_отправка_и_история(monkeypatch):
     assert len(run["results"]) == 3 and run["preset"] == "Полный набор данных" and run["scenario"] == "full"
     assert "нет SQL-шаблона" in run["results"][0]["instruction_error"] and not run["results"][2]["hasInstruction"]
     assert ig.history()["history"][0]["id"] == run["id"]
+
+
+def test_предпросмотр_все_сообщения_и_отправка_поправленных(monkeypatch):
+    from agents.kafka_client import KafkaClient
+    FakeProducer.sent = []
+    monkeypatch.setattr(KafkaClient, "_build_producer", staticmethod(lambda cfg: FakeProducer()))
+    monkeypatch.setattr(ig, "kafka_cfg", lambda s: {})
+    pkg = ig.Package(scenario="full", items=[ig.PackageItem(ci="CI00233293", count=20)], extra_min=20, extra_max=20)
+    p = ig.preview_package(pkg)
+    assert p["total"] == 40 and len(p["items"]) == 40                 # без обрезки до 60 — всё, что уйдёт
+    items = p["items"][:2]
+    items[0]["message"]["title"] = "Поправлено руками"
+    items[0]["message"]["extraField"] = 1
+    body = ig.BuiltSend(scenario="full", items=[ig.BuiltItem(**{k: it[k] for k in ("ci", "main", "message", "instruction", "summary")})
+                                                for it in items])
+    run = asyncio.run(ig.send_built(body))
+    sent = [m for _, m, *_ in FakeProducer.sent]
+    assert [m["businessId"] for m in sent] == [it["message"]["businessId"] for it in items]   # те же номера, не заново
+    assert sent[0]["title"] == "Поправлено руками" and sent[0]["extraField"] == 1
+    assert run["preset"] == "Полный набор данных" and run["results"][0]["title"] == "Поправлено руками"
+    assert ig.history()["history"][0]["id"] == run["id"]
+
+
+def test_отправка_поправленных_без_номера_или_заголовка_отклоняется():
+    with pytest.raises(HTTPException) as e:
+        ig.check_built([ig.BuiltItem(ci="CI1", message={"title": "x"})])
+    assert "businessId" in e.value.detail
+    with pytest.raises(HTTPException) as e:
+        ig.check_built([ig.BuiltItem(ci="CI1", message={"businessId": "INC1", "title": " "})])
+    assert "title" in e.value.detail
+    other = ig.check_built([ig.BuiltItem(ci="CI1", main=False, message={"businessId": "INC1", "title": "t"}, instruction="x")])
+    assert other[0]["instruction"] == "" and other[0]["summary"] == "t"   # инструкция — только основным

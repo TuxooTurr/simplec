@@ -3,20 +3,20 @@
 import { useState, useRef, useEffect, useMemo } from "react";
 import {
   Bell, Plus, Trash2, Pencil, Loader2, X,
-  Upload, Code, AlignLeft, ChevronDown, ChevronUp, GripVertical,
+  Code, GripVertical,
   BookOpen, Settings2, Play, Square, Timer,
   CircleCheck, CircleX, Wifi, WifiOff, RefreshCw,
   RotateCcw, Eye, EyeOff,
   FolderOpen, FolderClosed, FolderPlus, ChevronRight,
-  Maximize2, Minimize2, Copy, Sparkles,
+  Maximize2, Minimize2, Copy, Sparkles, GitBranch,
 } from "lucide-react";
 import { Select } from "@/components/ui";
 import Modal from "@/components/ui/Modal";
 import {
-  saveAlertScript, saveAlertScriptBatch, aiGenerateScript, deleteAlertScript, parseNotebook, reorderAlertScripts,
+  saveAlertScript, saveAlertScriptBatch, deleteAlertScript, reorderAlertScripts,
   saveAlertFolder, deleteAlertFolder,
   kernelAllStatus,
-  type AlertScript, type AlertScriptDraft, type AlertFolder, type DynamicParam, type NotebookCell,
+  type AlertScript, type AlertScriptDraft, type AlertFolder, type DynamicParam, type NotebookCell, type ScriptBranch,
   type ParamFieldType, type KernelInfo,
 } from "@/lib/api";
 import { useAlertsScheduler, missingParams } from "@/contexts/AlertsSchedulerContext";
@@ -24,8 +24,9 @@ import KernelChat from "@/components/alerts/KernelChat";
 import KernelAuditModal from "@/components/alerts/KernelAuditModal";
 import { usePanelAudit, type PanelAudit } from "@/components/PanelAudit";
 import { useAuth } from "@/contexts/AuthContext";
-import { useWorkspace } from "@/contexts/WorkspaceContext";
-import RequirementsPicker, { CONFLUENCE_REF_RE, type RequirementsSource } from "@/components/jiratool/RequirementsPicker";
+import AiScriptModal, { type AiTarget } from "@/components/alerts/AiScriptModal";
+import { branchProblems, branchesOf, cloneParams, laneColor, newLaneId, runCells, runParams, stagesOf } from "@/lib/alertBranches";
+import ScriptFlowEditor, { RouteStrip, normType, type LaneStageRef } from "@/components/alerts/ScriptFlowEditor";
 
 const KERNEL_AUDIT: PanelAudit = { id: "alert-kernels", render: onClose => <KernelAuditModal onClose={onClose} /> };
 
@@ -49,14 +50,6 @@ const FREQS = [
   { label: "1 ч",   secs: 3600},
 ];
 
-const CELL_TYPES = {
-  markdown: { label: "Markdown", color: "bg-blue-100 text-blue-700 hover:bg-blue-200",   border: "border-blue-200" },
-  init:     { label: "Init",     color: "bg-green-100 text-green-700 hover:bg-green-200", border: "border-green-200" },
-  loop:     { label: "Loop",     color: "bg-amber-100 text-amber-700 hover:bg-amber-200", border: "border-amber-200" },
-} as const;
-
-type EditableCellType = "markdown" | "init" | "loop";
-
 const FIELD_TYPE_LABELS: Record<ParamFieldType, string> = {
   text:           "Свободный ввод",
   select:         "Выпадающий список",
@@ -71,16 +64,6 @@ const FIELD_TYPE_LABELS: Record<ParamFieldType, string> = {
 const isJsonParam = (p: DynamicParam) => p.field_type === "json";
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
-
-function normType(t: string): EditableCellType {
-  if (t === "loop") return "loop";
-  if (t === "markdown") return "markdown";
-  return "init";
-}
-
-function newCell(type: EditableCellType): NotebookCell {
-  return { id: `cell-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, type, source: "" };
-}
 
 function newParam(): DynamicParam {
   return {
@@ -116,210 +99,6 @@ function inputValueToDatetime(val: string): string {
   const d = new Date(val);
   if (isNaN(d.getTime())) return val;
   return formatDatetime(d);
-}
-
-// ── NotebookEditor ────────────────────────────────────────────────────────────
-
-function NotebookEditor({ cells, onChange }: { cells: NotebookCell[]; onChange: (c: NotebookCell[]) => void }) {
-  const fileRef = useRef<HTMLInputElement>(null);
-  const [tab,       setTab]       = useState<"editor" | "upload">("editor");
-  const [uploading, setUploading] = useState(false);
-  const [uploadErr, setUploadErr] = useState("");
-  // Код ячейки в поле на 5 строк читать невозможно — любую ячейку можно
-  // развернуть на весь экран, оставаясь в той же форме.
-  const [fullscreenId, setFullscreenId] = useState<string | null>(null);
-  const [cellRows, setCellRows] = useState(8);
-
-  const fullscreenCell = fullscreenId ? cells.find(c => c.id === fullscreenId) ?? null : null;
-
-  const addCell    = (type: EditableCellType) => onChange([...cells, newCell(type)]);
-  const removeCell = (id: string) => onChange(cells.filter(c => c.id !== id));
-  const updateSrc  = (id: string, source: string) => onChange(cells.map(c => c.id === id ? { ...c, source } : c));
-  const moveCell   = (id: string, dir: -1 | 1) => {
-    const idx = cells.findIndex(c => c.id === id);
-    const nxt = idx + dir;
-    if (idx < 0 || nxt < 0 || nxt >= cells.length) return;
-    const arr = [...cells]; [arr[idx], arr[nxt]] = [arr[nxt], arr[idx]]; onChange(arr);
-  };
-  const cycleType = (id: string) => {
-    const order: EditableCellType[] = ["markdown", "init", "loop"];
-    onChange(cells.map(c => {
-      if (c.id !== id) return c;
-      const cur = normType(c.type);
-      return { ...c, type: order[(order.indexOf(cur) + 1) % order.length] };
-    }));
-  };
-
-  const handleUpload = async (file: File) => {
-    setUploading(true); setUploadErr("");
-    try {
-      const res = await parseNotebook(file);
-      onChange(res.cells.map(c => ({ ...c, type: normType(c.type) })));
-      setTab("editor");
-    } catch (e) { setUploadErr(String(e)); }
-    finally { setUploading(false); }
-  };
-
-  return (
-    <div className="border border-border-main rounded-xl overflow-hidden">
-      <div className="flex items-center border-b border-border-main bg-bg-subtle">
-        {(["editor", "upload"] as const).map(t => (
-          <button key={t} onClick={() => setTab(t)}
-            className={`flex items-center gap-1.5 px-4 py-2 text-xs font-medium transition-colors ${
-              tab === t ? "text-primary border-b-2 border-primary bg-bg-card" : "text-text-muted hover:text-text-main"}`}>
-            {t === "editor" ? <><AlignLeft className="w-3.5 h-3.5" /> Редактор ячеек</> : <><Upload className="w-3.5 h-3.5" /> Загрузить .ipynb</>}
-          </button>
-        ))}
-        {cells.length > 0 && (
-          <div className="ml-auto mr-3 flex items-center gap-2">
-            {/* Высота всех полей кода разом — быстрее, чем тянуть каждое за угол */}
-            <span className="text-[10px] text-text-muted/70 hidden sm:inline">Высота полей</span>
-            <input
-              type="range" min={5} max={30} step={1}
-              value={cellRows}
-              onChange={e => setCellRows(Number(e.target.value))}
-              title={`${cellRows} строк`}
-              className="w-20 accent-[var(--color-primary)] cursor-pointer"
-            />
-            <span className="text-xs text-text-muted">{cells.length} яч.</span>
-          </div>
-        )}
-      </div>
-
-      {tab === "editor" && (
-        <div className="p-3 space-y-2">
-          {cells.length === 0 && (
-            <p className="text-xs text-text-muted text-center py-4">Добавьте ячейки или загрузите .ipynb файл</p>
-          )}
-          {cells.map((cell, idx) => {
-            const t = normType(cell.type);
-            const cfg = CELL_TYPES[t];
-            return (
-              <div key={cell.id} className={`border rounded-lg overflow-hidden ${cfg.border}`}>
-                <div className={`flex items-center gap-1.5 px-2 py-1 border-b ${cfg.border} bg-bg-card/60`}>
-                  <GripVertical className="w-3 h-3 text-text-muted/40 flex-shrink-0" />
-                  <button onClick={() => cycleType(cell.id)} title="Сменить тип (Markdown → Init → Loop)"
-                    className={`flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-semibold transition-colors ${cfg.color}`}>
-                    {t === "markdown" ? <AlignLeft className="w-2.5 h-2.5" /> : <Code className="w-2.5 h-2.5" />}
-                    {cfg.label}
-                  </button>
-                  {t === "init" && <span className="text-[9px] text-green-600 bg-green-50 px-1.5 py-0.5 rounded-full">однократно</span>}
-                  {t === "loop" && <span className="text-[9px] text-amber-600 bg-amber-50 px-1.5 py-0.5 rounded-full">циклично</span>}
-                  <span className="text-[10px] text-text-muted/50 ml-auto">#{idx + 1}</span>
-                  <button onClick={() => setFullscreenId(cell.id)} title="Развернуть на весь экран"
-                    className="p-0.5 text-text-muted hover:text-primary transition-colors"><Maximize2 className="w-3 h-3" /></button>
-                  <button onClick={() => moveCell(cell.id, -1)} disabled={idx === 0}
-                    className="p-0.5 text-text-muted hover:text-text-main disabled:opacity-20"><ChevronUp className="w-3 h-3" /></button>
-                  <button onClick={() => moveCell(cell.id, 1)} disabled={idx === cells.length - 1}
-                    className="p-0.5 text-text-muted hover:text-text-main disabled:opacity-20"><ChevronDown className="w-3 h-3" /></button>
-                  <button onClick={() => removeCell(cell.id)} className="p-0.5 text-text-muted hover:text-red-500 transition-colors">
-                    <X className="w-3 h-3" />
-                  </button>
-                </div>
-                <textarea value={cell.source} onChange={e => updateSrc(cell.id, e.target.value)}
-                  rows={t === "markdown" ? Math.max(3, Math.round(cellRows / 2)) : cellRows}
-                  placeholder={
-                    t === "markdown" ? "# Заголовок\n\nТекст описания..." :
-                    t === "init"     ? "# Инициализация (один раз)\nfrom kafka import KafkaProducer\nproducer = KafkaProducer(...)" :
-                                       "# Отправка в Kafka (каждый тик)\nproducer.send('topic', value=b'...')"
-                  }
-                  className="w-full px-3 py-2 text-xs font-mono resize-y focus:outline-none focus:bg-bg-card/80 transition-colors" />
-              </div>
-            );
-          })}
-          <div className="flex gap-2 pt-1">
-            <button onClick={() => addCell("markdown")}
-              className="flex items-center gap-1 px-3 py-1.5 text-xs border border-dashed border-blue-300 text-blue-600 rounded-lg hover:bg-blue-50 transition-colors">
-              <Plus className="w-3 h-3" /> Markdown
-            </button>
-            <button onClick={() => addCell("init")}
-              className="flex items-center gap-1 px-3 py-1.5 text-xs border border-dashed border-green-300 text-green-700 rounded-lg hover:bg-green-50 transition-colors">
-              <Plus className="w-3 h-3" /> Init
-            </button>
-            <button onClick={() => addCell("loop")}
-              className="flex items-center gap-1 px-3 py-1.5 text-xs border border-dashed border-amber-300 text-amber-600 rounded-lg hover:bg-amber-50 transition-colors">
-              <Plus className="w-3 h-3" /> Loop
-            </button>
-          </div>
-        </div>
-      )}
-
-      {tab === "upload" && (
-        <div className="p-4">
-          <input ref={fileRef} type="file" accept=".ipynb" className="hidden"
-            onChange={e => { const f = e.target.files?.[0]; if (f) handleUpload(f); if (fileRef.current) fileRef.current.value = ""; }} />
-          <button onClick={() => fileRef.current?.click()} disabled={uploading}
-            className="w-full flex flex-col items-center gap-2 py-8 border-2 border-dashed border-border-main rounded-xl
-              text-text-muted hover:border-primary/50 hover:text-primary hover:bg-[var(--color-active-bg)]/30 disabled:opacity-50 transition-all">
-            {uploading
-              ? <><Loader2 className="w-6 h-6 animate-spin" /><span className="text-sm">Парсим ноутбук...</span></>
-              : <><Upload className="w-6 h-6" /><span className="text-sm font-medium">Нажмите чтобы выбрать .ipynb файл</span><span className="text-xs">Ячейки code → Init</span></>}
-          </button>
-          {uploadErr && <p className="mt-2 text-xs text-red-600 bg-red-50 rounded-lg px-3 py-2">{uploadErr}</p>}
-          {cells.length > 0 && (
-            <p className="mt-2 text-xs text-green-700 bg-green-50 rounded-lg px-3 py-2">
-              Загружено {cells.length} ячеек
-            </p>
-          )}
-        </div>
-      )}
-
-      {fullscreenCell && (
-        <CellFullscreen
-          cell={fullscreenCell}
-          index={cells.findIndex(c => c.id === fullscreenCell.id) + 1}
-          onChange={src => updateSrc(fullscreenCell.id, src)}
-          onClose={() => setFullscreenId(null)}
-        />
-      )}
-    </div>
-  );
-}
-
-/** Одна ячейка на весь экран — поверх модалки редактора (z выше, чем у неё). */
-function CellFullscreen({ cell, index, onChange, onClose }: {
-  cell:     NotebookCell;
-  index:    number;
-  onChange: (source: string) => void;
-  onClose:  () => void;
-}) {
-  const t = normType(cell.type);
-  const cfg = CELL_TYPES[t];
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { e.stopPropagation(); onClose(); } };
-    document.addEventListener("keydown", onKey, true);
-    return () => document.removeEventListener("keydown", onKey, true);
-  }, [onClose]);
-
-  return (
-    <div className="fixed inset-0 z-[60] bg-black/60 p-4 sm:p-8 animate-fade-in flex">
-      <div className="bg-bg-card rounded-2xl shadow-2xl flex flex-col flex-1 min-h-0 overflow-hidden">
-        <div className={`flex items-center gap-2 px-4 py-2.5 border-b ${cfg.border} bg-bg-subtle flex-shrink-0`}>
-          <span className={`flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-semibold ${cfg.color}`}>
-            {t === "markdown" ? <AlignLeft className="w-2.5 h-2.5" /> : <Code className="w-2.5 h-2.5" />}
-            {cfg.label}
-          </span>
-          <span className="text-xs text-text-muted">Ячейка #{index}</span>
-          {t === "init" && <span className="text-[9px] text-green-600 bg-green-50 px-1.5 py-0.5 rounded-full">однократно</span>}
-          {t === "loop" && <span className="text-[9px] text-amber-600 bg-amber-50 px-1.5 py-0.5 rounded-full">циклично</span>}
-          <span className="ml-auto text-[10px] text-text-muted/60 hidden sm:inline">Esc — свернуть</span>
-          <button onClick={onClose} title="Свернуть"
-            className="p-1.5 rounded-lg text-text-muted hover:text-text-main hover:bg-bg-muted transition-colors">
-            <Minimize2 className="w-4 h-4" />
-          </button>
-        </div>
-        <textarea
-          value={cell.source}
-          onChange={e => onChange(e.target.value)}
-          autoFocus
-          spellCheck={false}
-          className="flex-1 min-h-0 w-full px-4 py-3 text-sm font-mono leading-relaxed resize-none
-            bg-bg-card text-text-main focus:outline-none scrollbar-thin"
-        />
-      </div>
-    </div>
-  );
 }
 
 /** Вертикальный разделитель колонок — тонкая полоса, подсвечивается при наведении. */
@@ -559,59 +338,115 @@ function ScriptModal({ initial, folders, defaultFolderId, onSave, onClose }: {
   const editing = !!initial?.id;
   const [name,     setName]     = useState(initial?.name  ?? "");
   const [folderId, setFolderId] = useState<string>(initial ? (initial.folder_id ?? "") : (defaultFolderId ?? ""));
-  const [cells,    setCells]    = useState<NotebookCell[]>(
+  const [cells,    setCellsRaw] = useState<NotebookCell[]>(
     (initial?.notebook ?? []).map(c => ({ ...c, type: normType(c.type) }))
   );
-  const [params, setParams] = useState<DynamicParam[]>(
-    (initial?.dynamic_params ?? []).map(p => ({
-      ...p,
-      field_type: p.field_type || "text",
-      options: p.options ?? [],
-    }))
-  );
+  // Ветки-линии мультискрипта: имя, порядок и цвет — одни на весь скрипт; блок ветки помечен lane.
+  const [lanes, setLanes] = useState<ScriptBranch[]>(initial?.branches ?? []);
+  const normParams = (ps: DynamicParam[] | undefined) => (ps ?? []).map(p => ({ ...p, field_type: p.field_type || "text", options: p.options ?? [] }));
+  // Поля запуска: без веток — одни на скрипт, с ветками — свои у каждой ветки (id ветки → поля).
+  const [plainParams, setPlainParams] = useState<DynamicParam[]>(normParams(initial?.dynamic_params));
+  const [branchParams, setBranchParams] = useState<Record<string, DynamicParam[]>>(
+    Object.fromEntries(Object.entries(initial?.branch_params ?? {}).map(([k, v]) => [k, normParams(v)])));
+  const [paramBranch, setParamBranch] = useState<string | null>(null);
+  const editBranch = lanes.find(b => b.id === paramBranch)?.id ?? lanes[0]?.id ?? null;
+  const params = editBranch ? (branchParams[editBranch] ?? []) : plainParams;
+  const editLaneIdx = lanes.findIndex(l => l.id === editBranch);
+  const setParams = (fn: (ps: DynamicParam[]) => DynamicParam[]) => {
+    if (editBranch) setBranchParams(prev => ({ ...prev, [editBranch]: fn(prev[editBranch] ?? []) }));
+    else setPlainParams(fn);
+  };
+
+  /** Схема поменялась. У новой ветки — копия полей открытой ветки (первая ветка забирает поля скрипта как есть);
+   *  ветки пропали все — поля первой из них снова становятся полями скрипта. */
+  const setFlow = (next: NotebookCell[], nextLanes: ScriptBranch[]) => {
+    const had = lanes;
+    const added = nextLanes.filter(l => !had.some(h => h.id === l.id));
+    if (added.length) {
+      setBranchParams(prev => {
+        const out = { ...prev };
+        const source = (editBranch && prev[editBranch]) || plainParams;
+        added.forEach((l, i) => { out[l.id] = !had.length && i === 0 ? source : cloneParams(source); });
+        return out;
+      });
+      setParamBranch(added[0].id);
+    }
+    if (had.length && !nextLanes.length) setPlainParams(branchParams[had[0].id] ?? plainParams);
+    setLanes(nextLanes);
+    setCellsRaw(next);
+  };
   const [visibleToMon, setVisibleToMon] = useState(initial?.visible_to_monitoring ?? false);
   const [saving, setSaving] = useState(false);
   const [err,    setErr]    = useState("");
-  const [wide,   setWide]   = useState(false);
+  // Ветки идут колонками и листаются вбок — скрипт с ветками сразу открывается во всю ширину.
+  const [wide,   setWide]   = useState(() => (initial?.branches ?? []).length > 0);
 
   const [editTab, setEditTab] = useState<"fields" | "json">("fields");
 
-  /* ── ИИ-помощник (только новый скрипт): требования → блокнот и параметры запуска; результат правится здесь же ── */
-  const { provider } = useWorkspace();
-  const { scripts: examples } = useAlertsScheduler();
-  const [aiOpen, setAiOpen] = useState(!editing);
-  const [aiReqs, setAiReqs] = useState<RequirementsSource>({ ref: "", ids: [] });
-  const [aiExample, setAiExample] = useState("");
-  const [aiNotes, setAiNotes] = useState("");
-  const [aiBusy, setAiBusy] = useState(false);
+  /* ── ИИ-генератор — окном: для всего скрипта (веток нет) или для участка ветки. Черновики правятся здесь же ── */
+  const [aiTarget, setAiTarget] = useState<AiTarget | null>(null);
+  const [aiStage, setAiStage] = useState<LaneStageRef | null>(null);
   const [aiMsg, setAiMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [aiNotes, setAiNotesList] = useState<string[]>([]);
   const [drafts, setDrafts] = useState<AlertScriptDraft[]>([]);
   const [draftIndex, setDraftIndex] = useState(0);
-  const currentDraft = drafts[draftIndex];
-  const aiReady = CONFLUENCE_REF_RE.test(aiReqs.ref.trim()) || aiReqs.ids.length > 0;
   const draftEdits = () => drafts.map((draft, index) => index === draftIndex
-    ? { ...draft, name, notebook: cells, dynamic_params: params } : draft);
+    ? { ...draft, name, notebook: cells, dynamic_params: plainParams } : draft);
   function showDraft(draft: AlertScriptDraft, index: number) {
     setDraftIndex(index);
     setName(draft.name);
-    setCells(draft.notebook.map(c => ({ ...c, type: normType(c.type) })));
-    setParams(draft.dynamic_params.map(p => ({ ...p, options: p.options ?? [] })));
+    setCellsRaw(draft.notebook.map(c => ({ ...c, type: normType(c.type) })));
+    setLanes([]);
+    setPlainParams(normParams(draft.dynamic_params));
+    setBranchParams({});
     setEditTab("fields");
   }
-  const generate = async () => {
-    setAiBusy(true); setAiMsg(null);
-    try {
-      const d = await aiGenerateScript({ provider, confluence_ref: CONFLUENCE_REF_RE.test(aiReqs.ref.trim()) ? aiReqs.ref.trim() : "",
-        requirement_ids: aiReqs.ids, example_id: aiExample, notes: aiNotes });
-      const generated = d.drafts ?? [d];
-      if (!generated.length) throw new Error("Модель не вернула ни одного черновика.");
+  const draftCells = (d: AlertScriptDraft, lane: string) => d.notebook.map(c => ({ ...c, type: normType(c.type), lane }));
+  /** Участок ветки по умолчанию (✨ в шапке): последний участок, где ветка есть; нет — в конец блокнота. */
+  const defaultStage = (laneId: string): LaneStageRef => {
+    const st = [...stagesOf(cells, lanes)].reverse().find(s => s.kind === "branch");
+    if (!st || st.kind !== "branch") return { ids: [], beforeId: null };
+    return { ids: (st.byLane[laneId] ?? []).map(i => cells[i].id), beforeId: cells[st.end]?.id ?? null };
+  };
+  const openAi = (laneId: string | null, stage?: LaneStageRef) => {
+    if (!laneId) { setAiStage(null); setAiTarget({ branchId: null, branchName: "", commonCode: "" }); return; }
+    const ref = stage ?? defaultStage(laneId);
+    const skip = new Set(ref.ids);
+    const code = runCells(cells, laneId).filter(c => c.type !== "markdown" && !skip.has(c.id)).map(c => c.source).join("\n\n");
+    setAiStage(ref);
+    setAiTarget({ branchId: laneId, branchName: lanes.find(l => l.id === laneId)?.name ?? "", commonCode: code });
+  };
+  /** Ответ ИИ: весь скрипт — как раньше (несколько вариантов — отдельные скрипты). Участок ветки — её блоки там
+   *  заменяются первым черновиком, остальные варианты становятся новыми ветками с блоками на этом же участке. */
+  const applyDrafts = (generated: AlertScriptDraft[], laneId: string | null) => {
+    setAiNotesList(generated.flatMap(d => d.notes ?? []));
+    if (!laneId) {
       const first = generated.length === 1 && !drafts.length && name.trim() ? { ...generated[0], name } : generated[0];
       setDrafts([first, ...generated.slice(1)]);
       showDraft(first, 0);
-      setAiMsg({ ok: true, text: `Черновиков: ${generated.length}. Проверьте код и параметры перед сохранением.` });
-      setAiOpen(false);
-    } catch (e) { setAiMsg({ ok: false, text: (e as Error).message }); }
-    finally { setAiBusy(false); }
+      setAiMsg({ ok: true, text: `Черновиков: ${generated.length}. Проверьте код и поля перед сохранением.` });
+      return;
+    }
+    const ref = aiStage ?? { ids: [], beforeId: null };
+    const drop = new Set(ref.ids);
+    const firstOld = cells.findIndex(c => drop.has(c.id));
+    const kept = cells.filter(c => !drop.has(c.id));
+    let at = firstOld >= 0 ? cells.slice(0, firstOld).filter(c => !drop.has(c.id)).length
+      : ref.beforeId ? kept.findIndex(c => c.id === ref.beforeId) : kept.length;
+    if (at < 0) at = kept.length;
+    const extra = generated.slice(1).map(d => ({ lane: { id: newLaneId(), name: d.name.slice(0, 80) }, draft: d }));
+    const added = [...draftCells(generated[0], laneId), ...extra.flatMap(x => draftCells(x.draft, x.lane.id))];
+    setBranchParams(prev => {
+      const out = { ...prev, [laneId]: normParams(generated[0].dynamic_params) };
+      for (const x of extra) out[x.lane.id] = normParams(x.draft.dynamic_params);
+      return out;
+    });
+    setLanes([...lanes, ...extra.map(x => x.lane)]);
+    setCellsRaw([...kept.slice(0, at), ...added, ...kept.slice(at)]);
+    setParamBranch(laneId);
+    setAiMsg({ ok: true, text: extra.length
+      ? `Ветка обновлена, добавлено новых веток: ${extra.length}. Проверьте имена, код и поля.`
+      : "Ветка обновлена. Проверьте код и поля перед сохранением." });
   };
   const jsonParams  = params.filter(isJsonParam);
   const fieldParams = params.filter(p => !isJsonParam(p));
@@ -629,7 +464,7 @@ function ScriptModal({ initial, folders, defaultFolderId, onSave, onClose }: {
   // несколько раз (заменятся все), или два параметра делят один образец
   // (сработает только первый). Раньше ничего из этого не проверялось.
   const paramIssues = useMemo(() => {
-    const code = cells.map(c => c.source ?? "").join("\n");
+    const code = runCells(cells, editBranch).map(c => c.source ?? "").join("\n");
     const issues: { id: string; text: string; hard: boolean }[] = [];
     const seen = new Map<string, string>();
 
@@ -660,12 +495,14 @@ function ScriptModal({ initial, folders, defaultFolderId, onSave, onClose }: {
       }
     }
     return issues;
-  }, [cells, params]);
+  }, [cells, params, editBranch]);
 
   const hardIssues = paramIssues.filter(i => i.hard);
 
   const handleSave = async () => {
     if (!name.trim()) { setErr("Название обязательно"); return; }
+    const problems = branchProblems(lanes, cells);
+    if (problems.length) { setErr(problems.join("; ")); return; }
     setSaving(true); setErr("");
     try {
       const options = { visible_to_monitoring: visibleToMon, folder_id: folderId || null };
@@ -679,12 +516,15 @@ function ScriptModal({ initial, folders, defaultFolderId, onSave, onClose }: {
         onSave(saved.scripts, saved.scripts[draftIndex]);
         return;
       }
+      const ids = lanes.map(b => b.id);
       const saved = await saveAlertScript({
         id: initial?.id,
         name: name.trim(),
         topic: initial?.topic ?? "",
         notebook: cells,
-        dynamic_params: params,
+        branches: lanes.map(l => ({ ...l, name: l.name.trim() })),
+        dynamic_params: ids.length ? (branchParams[ids[0]] ?? []) : plainParams,
+        branch_params: Object.fromEntries(ids.map(id => [id, branchParams[id] ?? []])),
         ...options,
       });
       onSave([saved], saved);
@@ -694,43 +534,27 @@ function ScriptModal({ initial, folders, defaultFolderId, onSave, onClose }: {
   return (
     // Ширина переключается: обычная — для названия и папки, широкая — когда пишешь код (в max-w-4xl редактор ячеек едва помещается).
     <Modal open onClose={() => { if (!saving) onClose(); }} title={editing ? "Редактировать алерт" : "Новый алерт"} size={wide ? "max-w-none" : "max-w-4xl"}
-      headerExtra={(
+      headerExtra={(<>
+        <button type="button" onClick={() => openAi(lanes.length ? editBranch : null)} disabled={saving}
+          title={lanes.length ? "ИИ-генератор для ветки, чьи поля открыты (её последний участок)" : "ИИ-генератор скрипта"} aria-label="ИИ-генератор"
+          className="p-1 rounded-lg text-primary hover:bg-primary/10 transition-colors"><Sparkles className="w-4 h-4" /></button>
         <button onClick={() => setWide(w => !w)} title={wide ? "Обычная ширина" : "Во всю ширину"} aria-label={wide ? "Обычная ширина" : "Во всю ширину"}
           className="p-1 rounded-lg text-text-muted hover:text-text-main hover:bg-bg-subtle transition-colors">
           {wide ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
         </button>
-      )}
+      </>)}
       footer={<div className="flex items-center justify-end gap-3">
         <button onClick={onClose} disabled={saving} className="px-4 py-2 text-sm text-text-muted border border-border-main rounded-lg">Отмена</button>
-        <button onClick={handleSave} disabled={saving || aiBusy} className="flex items-center gap-2 px-5 py-2 text-sm font-semibold bg-primary text-white rounded-lg hover:bg-primary-dark disabled:opacity-40">
+        <button onClick={handleSave} disabled={saving} className="flex items-center gap-2 px-5 py-2 text-sm font-semibold bg-primary text-white rounded-lg hover:bg-primary-dark disabled:opacity-40">
           {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : null} {drafts.length > 1 ? `Сохранить скрипты (${drafts.length})` : "Сохранить"}
         </button>
       </div>}>
       <div className="space-y-5">
-        {!editing && <section aria-label="ИИ-помощник" className="rounded-xl border border-primary/25 bg-primary/5 p-3 space-y-3">
-          <button type="button" onClick={() => setAiOpen(o => !o)} aria-expanded={aiOpen} className="flex items-center gap-2 text-sm font-semibold text-primary">
-            <Sparkles className="w-4 h-4" /> ИИ-помощник: скрипт по требованиям</button>
-          {aiOpen && <>
-            <p className="text-xs text-text-muted">Для каждого варианта сценария ИИ подготовит отдельный блокнот и параметры запуска.</p>
-            <RequirementsPicker value={aiReqs} onChange={setAiReqs} disabled={aiBusy} />
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-              <label className="block"><span className="block mb-1 text-text-muted">Пример — существующий скрипт (необязательно)</span>
-                <Select value={aiExample} onChange={setAiExample} aria-label="Скрипт-пример" disabled={aiBusy}>
-                  <option value="">Без примера — ИИ напишет сам</option>
-                  {examples.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
-                </Select></label>
-              <label className="block"><span className="block mb-1 text-text-muted">Пожелания (необязательно)</span>
-                <input value={aiNotes} onChange={e => setAiNotes(e.target.value)} maxLength={4000} disabled={aiBusy} placeholder="топик, формат, количество событий…" className={INPUT_CLS} /></label>
-            </div>
-            <button type="button" onClick={() => void generate()} disabled={aiBusy || !aiReady}
-              title={aiReady ? "Сгенерировать блокнот и параметры" : "Укажите ссылку на Confluence или документы «Данных»"}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 text-sm font-semibold text-white disabled:opacity-40">
-              {aiBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}{aiBusy ? "Пишу скрипт…" : "Сгенерировать"}</button>
-          </>}
+        {(aiMsg || drafts.length > 1 || aiNotes.length > 0) && <section aria-label="Результат ИИ-генератора" className="rounded-xl border border-primary/25 bg-primary/5 p-3 space-y-2">
           {aiMsg && <p role={aiMsg.ok ? "status" : "alert"} className={`text-xs ${aiMsg.ok ? "tone-success-text" : "tone-danger"}`}>{aiMsg.text}</p>}
           {drafts.length > 1 && <div>
             <p className="mb-1 text-xs text-text-muted">Вариант сценария</p>
-            <Select aria-label="Вариант сценария" value={String(draftIndex)} disabled={saving || aiBusy} onChange={value => {
+            <Select aria-label="Вариант сценария" value={String(draftIndex)} disabled={saving} onChange={value => {
               const changed = draftEdits();
               setDrafts(changed);
               showDraft(changed[Number(value)], Number(value));
@@ -738,8 +562,13 @@ function ScriptModal({ initial, folders, defaultFolderId, onSave, onClose }: {
               {drafts.map((draft, index) => <option key={draft.id} value={String(index)}>{index === draftIndex ? name : draft.name}</option>)}
             </Select>
           </div>}
-          {!!currentDraft?.notes?.length && <ul className="list-disc pl-4 text-xs text-text-muted">{currentDraft.notes.map(n => <li key={n}>{n}</li>)}</ul>}
+          {aiNotes.length > 0 && <ul className="list-disc pl-4 text-xs text-text-muted">{aiNotes.map(n => <li key={n}>{n}</li>)}</ul>}
         </section>}
+        {!editing && !drafts.length && !cells.length && (
+          <button type="button" onClick={() => openAi(null)}
+            className="w-full flex items-center justify-center gap-2 rounded-xl border border-dashed border-primary/40 bg-primary/5 px-3 py-2.5 text-sm font-medium text-primary hover:bg-primary/10">
+            <Sparkles className="w-4 h-4" /> Сгенерировать скрипт по требованиям (ИИ)</button>
+        )}
         {/* Name */}
         <div>
           <label className={LABEL_CLS}>Название *</label>
@@ -789,6 +618,9 @@ function ScriptModal({ initial, folders, defaultFolderId, onSave, onClose }: {
           <span className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-50 text-amber-700 border border-amber-200">
             <RefreshCw className="w-3 h-3" /> <b>Loop</b> — каждый тик планировщика
           </span>
+          <span className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-violet-50 text-violet-700 border border-violet-200 dark:bg-violet-950/30 dark:text-violet-300 dark:border-violet-800">
+            <GitBranch className="w-3 h-3" /> <b>Ветвление</b> — значок справа от блока; у каждой ветки свои блоки и поля
+          </span>
         </div>
 
         {/* Notebook */}
@@ -796,7 +628,9 @@ function ScriptModal({ initial, folders, defaultFolderId, onSave, onClose }: {
           <label className={`${LABEL_CLS} flex items-center gap-1.5 mb-2`}>
             <BookOpen className="w-3.5 h-3.5" /> Ноутбук{cells.length > 0 ? ` (${cells.length})` : ""}
           </label>
-          <NotebookEditor cells={cells} onChange={setCells} />
+          <ScriptFlowEditor cells={cells} lanes={lanes} onChange={setFlow}
+            activeLane={editBranch} onSelectLane={setParamBranch}
+            onAi={drafts.length ? undefined : (id, stage) => openAi(id, stage)} onLaneAdded={() => setWide(true)} />
         </div>
 
         {/* Dynamic params */}
@@ -805,6 +639,15 @@ function ScriptModal({ initial, folders, defaultFolderId, onSave, onClose }: {
             <label className={`${LABEL_CLS} flex items-center gap-1.5`} style={{ marginBottom: 0 }}>
               <Settings2 className="w-3.5 h-3.5" /> Динамические параметры{params.length > 0 ? ` (${params.length})` : ""}
             </label>
+            {/* Чьи поля: ветка выбирается на схеме (клик по колонке или по карточке в «Маршрутах») */}
+            {editLaneIdx >= 0 && (
+              <span className="ml-3 mr-auto inline-flex items-center gap-1.5 rounded-full border px-1 py-0.5 pr-2.5 text-xs font-semibold"
+                style={{ borderColor: laneColor(editLaneIdx), color: laneColor(editLaneIdx) }} aria-live="polite">
+                <span className="w-5 h-5 rounded-full text-white text-[10px] flex items-center justify-center" style={{ background: laneColor(editLaneIdx) }}>{editLaneIdx + 1}</span>
+                Поля ветки «{lanes[editLaneIdx].name || "без имени"}»
+                <span className="font-normal text-text-muted">· выберите ветку на схеме</span>
+              </span>
+            )}
             <button onClick={() => addParam(editTab === "json" ? "json" : "text")}
               className="flex items-center gap-1 text-xs text-primary font-medium">
               <Plus className="w-3.5 h-3.5" /> Добавить
@@ -909,6 +752,8 @@ function ScriptModal({ initial, folders, defaultFolderId, onSave, onClose }: {
 
         {err && <p className="text-sm text-red-600 bg-red-50 rounded-lg px-3 py-2">{err}</p>}
       </div>
+      {aiTarget && <AiScriptModal target={aiTarget} onClose={() => setAiTarget(null)}
+        onResult={generated => applyDrafts(generated, aiTarget.branchId)} />}
     </Modal>
   );
 }
@@ -951,6 +796,7 @@ export default function AlertsSection({ folderId, onFolderDeleted }: {
     schedActive, schedCount,
     doExecuteCore, startSchedule, stopSchedule, stopScheduleFor,
     runFolderScripts,
+    branchId, setBranch,
   } = useAlertsScheduler();
 
   const [showModal,  setShowModal]  = useState(false);
@@ -1082,9 +928,11 @@ export default function AlertsSection({ folderId, onFolderDeleted }: {
   // Обычные поля и JSON-тела разведены по вкладкам: JSON-поле высокое и
   // вытесняло бы остальные параметры за пределы экрана.
   const [paramTab, setParamTab] = useState<"fields" | "json">("fields");
-  const runParams     = selected?.dynamic_params ?? [];
-  const runJsonParams = runParams.filter(isJsonParam);
-  const runFieldParams = runParams.filter(p => !isJsonParam(p));
+  // Мультискрипт: поля и блоки выбранной ветки.
+  const selBranches    = selected ? branchesOf(selected) : [];
+  const branchFields   = selected ? runParams(selected, branchId) : [];
+  const runJsonParams  = branchFields.filter(isJsonParam);
+  const runFieldParams = branchFields.filter(p => !isJsonParam(p));
   // Если у скрипта только JSON-параметры — показываем их, вкладок не будет.
   const visibleRunParams =
     runFieldParams.length === 0 ? runJsonParams :
@@ -1093,7 +941,7 @@ export default function AlertsSection({ folderId, onFolderDeleted }: {
 
   // Незаполненные параметры блокируют запуск: пустое поле больше не подменяется
   // образцом из шаблона, поэтому скрипт с пустым параметром просто не поедет.
-  const missing = selected ? missingParams(selected.dynamic_params, values) : [];
+  const missing = selected ? missingParams(branchFields, values) : [];
 
   // ── Ручной порядок скриптов (перетаскивание) ──
   // Порядок — это порядок в общем файле скриптов на сервере: одинаковый у всей
@@ -1161,7 +1009,7 @@ export default function AlertsSection({ folderId, onFolderDeleted }: {
     setSelectedId(selected.id);
     setValues(prev => {
       const v: Record<string, string> = {};
-      for (const p of selected.dynamic_params) v[p.id] = prev[p.id] ?? p.placeholder;
+      for (const p of runParams(selected, branchId)) v[p.id] = prev[p.id] ?? "";
       return v;
     });
   };
@@ -1175,6 +1023,8 @@ export default function AlertsSection({ folderId, onFolderDeleted }: {
         topic:                 s.topic,
         notebook:              s.notebook.map(c => ({ ...c })),
         dynamic_params:        s.dynamic_params.map(p => ({ ...p, options: [...(p.options ?? [])] })),
+        branches:              (s.branches ?? []).map(b => ({ ...b })),
+        branch_params:         Object.fromEntries(Object.entries(s.branch_params ?? {}).map(([k, ps]) => [k, ps.map(p => ({ ...p, options: [...(p.options ?? [])] }))])),
         visible_to_monitoring: s.visible_to_monitoring,
         folder_id:             s.folder_id ?? null,
       });
@@ -1202,8 +1052,9 @@ export default function AlertsSection({ folderId, onFolderDeleted }: {
   };
 
   const freqLabel = FREQS.find(f => f.secs === schedFreq)?.label ?? `${schedFreq}с`;
-  const initCount = (selected?.notebook ?? []).filter(c => normType(c.type) === "init").length;
-  const loopCount = (selected?.notebook ?? []).filter(c => normType(c.type) === "loop").length;
+  const branchRun = runCells(selected?.notebook ?? [], branchId);
+  const initCount = branchRun.filter(c => c.type === "init" || c.type === "code").length;
+  const loopCount = branchRun.filter(c => c.type === "loop").length;
 
   const getKernelForScript = (scriptId: string) => allKernels.find(k => k.script_id === scriptId && k.alive);
 
@@ -1532,6 +1383,23 @@ export default function AlertsSection({ folderId, onFolderDeleted }: {
                     </button>
                   )}
                 </div>
+
+                {/* Мультискрипт: переключатель веток. Смена ветки перезапускает ядро — переменные веток не смешиваются */}
+                {selBranches.length > 0 && (
+                  <div>
+                    <p className={`${LABEL_CLS} flex items-center gap-1.5`}>
+                      <GitBranch className="w-3.5 h-3.5" /> Ветка скрипта
+                      <span className="normal-case font-normal text-text-muted/70">· {selBranches.length}</span>
+                    </p>
+                    {/* Выпадающий список: веток бывает и десяток — кнопки в ряд не помещаются */}
+                    <Select aria-label="Ветка скрипта" value={branchId ?? ""} disabled={executing || kernelConnecting}
+                      onChange={v => void setBranch(v)}>
+                      {selBranches.map(b => <option key={b.id} value={b.id}>{b.name || "без имени"}</option>)}
+                    </Select>
+                    <RouteStrip cells={selected?.notebook ?? []} lanes={selBranches} laneId={branchId} />
+                    {kernelAlive && <p className="mt-1 text-[11px] text-text-muted">Смена ветки перезапустит ядро.</p>}
+                  </div>
+                )}
 
                 {/* Переключатель показывается только когда у скрипта есть оба вида
                     параметров — иначе он был бы лишним элементом. */}

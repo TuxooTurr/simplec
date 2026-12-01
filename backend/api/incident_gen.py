@@ -236,12 +236,12 @@ def instruction_params(built: dict, settings: dict) -> dict[str, Any]:
         "incident_id": None,
         "incident_sm_id": msg["businessId"],
         "incident_short_description": msg["title"],
-        "incident_technical_description": msg["description"],
+        "incident_technical_description": msg.get("description"),
         "incident_summarization": built.get("summary") or msg["title"],
         "incident_instruction": built["instruction"],
         "system_cis": [built["ci"]],
-        "sberesm_uuid": msg["id"],
-        "monitoring_system_ci": msg["systemCreatedBy"],
+        "sberesm_uuid": msg.get("id"),
+        "monitoring_system_ci": msg.get("systemCreatedBy"),
         "monitoring_system_name": settings.get("monitoring_system_name") or None,
         "incident_it_npi_update_seq": None,
         "user_id": int(uid) if uid.isdigit() else (uid or None),
@@ -650,8 +650,9 @@ def get_catalog() -> dict:
 
 @router.post("/api/incident-gen/package/preview")
 def preview_package(pkg: Package) -> dict:
+    """Предпросмотр: все сообщения пакета (их не больше MAX_TOTAL) — их правят и отправляют как есть (package/send-built)."""
     built = build_package(pkg, store.read()["settings"])
-    return {"total": len(built), "main": sum(1 for b in built if b["main"]), "items": built[:60]}
+    return {"total": len(built), "main": sum(1 for b in built if b["main"]), "items": built}
 
 
 @router.post("/api/incident-gen/package/send")
@@ -659,7 +660,53 @@ async def send_package(pkg: Package) -> dict:
     from backend.api import incident_catalog as cat
     settings = store.read()["settings"]
     built = build_package(pkg, settings)
+    return await _send_built(built, settings, cat.scenario(pkg.scenario)["name"], pkg.scenario)
 
+
+class BuiltItem(BaseModel):
+    """Сообщение из предпросмотра (возможно, поправленное руками) — уходит в Kafka без пересборки."""
+    ci: str = Field(..., min_length=1, max_length=64)
+    main: bool = True
+    message: dict[str, Any]
+    instruction: str = Field("", max_length=50_000)
+    summary: str = Field("", max_length=2000)
+
+
+class BuiltSend(BaseModel):
+    scenario: str = ""
+    items: list[BuiltItem] = Field(..., min_length=1, max_length=MAX_TOTAL)
+
+
+def check_built(items: list[BuiltItem]) -> list[dict]:
+    """Поправленные сообщения: номер (businessId) и заголовок обязательны — по ним строятся результат и инструкция."""
+    out: list[dict] = []
+    for i, it in enumerate(items, 1):
+        msg = it.message
+        inc, title = msg.get("businessId"), msg.get("title")
+        if not isinstance(inc, str) or not inc.strip():
+            raise HTTPException(422, f"Сообщение {i}: нет номера инцидента (businessId)")
+        if not isinstance(title, str) or not title.strip():
+            raise HTTPException(422, f"Сообщение {i} ({inc}): нет заголовка (title)")
+        out.append({"ci": it.ci.strip(), "main": it.main, "message": msg, "instruction": it.instruction if it.main else "",
+                    "summary": it.summary or title})
+    return out
+
+
+@router.post("/api/incident-gen/package/send-built")
+async def send_built(body: BuiltSend) -> dict:
+    """Отправить ровно те сообщения, что показал (и дал поправить) предпросмотр — тексты и время не выбираются заново."""
+    from backend.api import incident_catalog as cat
+    built = check_built(body.items)
+    name = ""
+    if body.scenario:
+        try:
+            name = cat.scenario(body.scenario)["name"]
+        except KeyError:
+            name = ""
+    return await _send_built(built, store.read()["settings"], name or "Предпросмотр", body.scenario)
+
+
+async def _send_built(built: list[dict], settings: dict, preset: str, scenario: str) -> dict:
     def work() -> list[dict]:
         done = send_all(built, settings)
         if any(b["instruction"] for b in built):
@@ -670,7 +717,7 @@ async def send_package(pkg: Package) -> dict:
     results = [{k: d.get(k) for k in ("ci", "main", "inc", "title", "offset", "partition", "error",
                                        "instruction_id", "instruction_error")} | {"hasInstruction": bool(d["instruction"])}
                for d in done]
-    run = {"id": store.new_id(), "at": store.stamp(), "preset": cat.scenario(pkg.scenario)["name"], "scenario": pkg.scenario,
+    run = {"id": store.new_id(), "at": store.stamp(), "preset": preset, "scenario": scenario,
            "topic": settings["topic"], "cis": sorted({b["ci"] for b in built}), "results": results}
     store.update(lambda d: d.update(history=([run] + d["history"])[:store.HISTORY_MAX]))
     return run

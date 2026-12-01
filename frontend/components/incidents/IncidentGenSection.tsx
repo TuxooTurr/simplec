@@ -4,14 +4,15 @@ import { useSplitView } from "@/contexts/WorkspaceContext";
 import { useCallback, useEffect, useState } from "react";
 import { AlertTriangle, Check, ChevronRight, Copy, Eye, History, Loader2, Pencil, Plus, Send, Settings2, Trash2 } from "lucide-react";
 import Modal from "@/components/ui/Modal";
-import NotionRenderer from "@/components/NotionRenderer";
+import IncidentPreview from "@/components/incidents/IncidentPreview";
 import IncidentGenSettings from "@/components/incidents/IncidentGenSettings";
 import ScenarioIcon from "@/components/incidents/ScenarioIcon";
 import ServiceDialog from "@/components/incidents/ServiceDialog";
 import { BTN, BTN_PRIMARY, INPUT } from "@/components/incidents/ui";
+import { openForm } from "@/lib/backgroundForms";
 import {
   clearIncHistory, deleteIncService, getIncCatalog, getIncHistory, getIncState, previewIncPackage, sendIncPackage,
-  type IncCatalog, type IncPackage, type IncPreviewItem, type IncPriority, type IncResult, type IncRun, type IncService, type IncState,
+  type IncCatalog, type IncPackage, type IncPriority, type IncResult, type IncRun, type IncService, type IncState,
 } from "@/lib/incidentGenApi";
 
 const PRIORITY: Record<IncPriority, string> = { LOW: "Низкий", MEDIUM: "Средний", HIGH: "Высокий", CRITICAL: "Критический" };
@@ -56,32 +57,6 @@ function ResultTable({ results }: { results: IncResult[] }) {
           </tbody>
         </table>
       </div>
-    </div>
-  );
-}
-
-/** Что уйдёт: заголовок, текст описания, инструкция и JSON сообщения. */
-function PreviewList({ items }: { items: IncPreviewItem[] }) {
-  return (
-    <div className="max-h-[70vh] overflow-y-auto scrollbar-thin space-y-3 pr-1">
-      <p className="text-xs text-text-muted">Пример: при отправке тексты выберутся заново из событий сценария, время — момент отправки.
-        Основные инциденты — первыми, за ними другие инциденты по той же АС.</p>
-      {items.map((it, i) => (
-        <details key={i} className="rounded-lg border border-border-main" open={items.length === 1 || i === 0}>
-          <summary className="cursor-pointer px-3 py-2 text-sm">
-            <span className={`mr-1.5 rounded px-1.5 py-0.5 text-[10px] font-medium ${it.main ? "bg-primary/10 text-primary" : "bg-bg-subtle text-text-muted"}`}>
-              {it.main ? "основной" : "другой на АС"}</span>
-            <span className="font-mono text-xs text-primary">{it.ci}</span> · {String(it.message.title)}
-            <span className="text-text-muted"> · {String(it.message.priorityCode)}</span>
-          </summary>
-          <pre className="mx-3 mb-2 whitespace-pre-wrap rounded-lg bg-bg-subtle p-3 text-xs leading-relaxed font-sans">{String(it.message.description)}</pre>
-          {it.instruction && <div className="border-t border-border-main px-3 py-2"><p className="text-xs font-semibold text-text-muted mb-1">Инструкция</p><NotionRenderer text={it.instruction} /></div>}
-          <details className="border-t border-border-main px-3 py-2">
-            <summary className="cursor-pointer text-xs text-text-muted">Сообщение Sber ESM (JSON)</summary>
-            <pre className="mt-2 text-[11px] leading-relaxed overflow-x-auto">{JSON.stringify(it.message, null, 2)}</pre>
-          </details>
-        </details>
-      ))}
     </div>
   );
 }
@@ -131,7 +106,6 @@ export default function IncidentGenSection() {
   const [form, setFormState] = useState<Form | null>(null);
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState<"" | "preview" | "send">("");
-  const [preview, setPreview] = useState<IncPreviewItem[] | null>(null);
   const [run, setRun] = useState<IncRun | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -187,7 +161,11 @@ export default function IncidentGenSection() {
 
   const doPreview = async () => {
     setBusy("preview"); setErr("");
-    try { setPreview((await previewIncPackage(pkg)).items); } catch (e) { setErr((e as Error).message); }
+    try {
+      const { items } = await previewIncPackage(pkg);
+      openForm(control => <IncidentPreview control={control} items={items} scenario={sc.id} scenarioName={sc.name}
+        topic={st.settings.topic} onSent={setRun} />);
+    } catch (e) { setErr((e as Error).message); }
     setBusy("");
   };
   const doSend = async () => {
@@ -251,7 +229,7 @@ export default function IncidentGenSection() {
             {sc.potential_vpi && <span className="rounded bg-amber-50 px-1.5 py-0.5 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300">потенциальный ВПИ</span>}
             <button type="button" onClick={() => void doPreview()} disabled={!active.length || !!busy}
               className="ml-1 inline-flex items-center gap-1 text-primary hover:underline disabled:opacity-50">
-              <Eye className="h-3.5 w-3.5" /> пример текста</button>
+              <Eye className="h-3.5 w-3.5" /> предпросмотр</button>
           </div>
         </section>
 
@@ -342,7 +320,7 @@ export default function IncidentGenSection() {
             )}
           </div>
           <button type="button" className={BTN} disabled={!active.length || !!busy} onClick={() => void doPreview()}>
-            {busy === "preview" ? <Loader2 className="w-4 h-4 animate-spin" /> : <Eye className="w-4 h-4" />} Пример</button>
+            {busy === "preview" ? <Loader2 className="w-4 h-4 animate-spin" /> : <Eye className="w-4 h-4" />} Предпросмотр</button>
           <button type="button" className={BTN_PRIMARY} disabled={!active.length || !!busy} onClick={() => void doSend()}>
             {busy === "send" ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
             {busy === "send" ? "Отправляю…" : "Отправить"}</button>
@@ -358,9 +336,6 @@ export default function IncidentGenSection() {
         </div>
       </div>
 
-      <Modal open={!!preview} onClose={() => setPreview(null)} title={`Пример · ${preview?.length ?? 0}`} size="max-w-4xl">
-        {preview && <PreviewList items={preview} />}
-      </Modal>
       <ServiceDialog open={!!svcDialog} editing={svcDialog?.editing ?? null} crits={cat.crits} onClose={() => setSvcDialog(null)}
         onSaved={(services, ci) => {
           const was = svcDialog?.editing?.ci;

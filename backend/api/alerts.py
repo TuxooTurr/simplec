@@ -49,9 +49,61 @@ class AlertScript(BaseModel):
     topic:                 str                 = ""
     notebook:              list[dict]          = []
     dynamic_params:        list[DynamicParam]  = []
+    # Мультискрипт: ветки-линии [{"id", "name"}] и поля запуска каждой ветки (id ветки → параметры). Пусто — веток нет.
+    branches:              list[dict]          = Field(default_factory=list)
+    branch_params:         dict[str, list[DynamicParam]] = Field(default_factory=dict)
     visible_to_monitoring: bool                = False
     folder_id:             Optional[str]       = None
     created_at:            Optional[str]       = None
+
+
+# ── Мультискрипт: ветки-«линии» ──────────────────────────────────────────────
+#
+# Ветки — постоянные линии маршрута: script.branches = [{"id", "name"}]. Блок блокнота без поля lane — общий (выполняется
+# в каждой ветке), с lane — только в этой ветке. Блокнот по-прежнему плоский и читается сверху вниз, поэтому участки
+# чередуются сколько угодно: общий → ветки → общий шаг → снова ветки → … Ветка внутри себя не ветвится.
+# Запуск ветки = все общие блоки + блоки этой ветки, в порядке блокнота. Старые скрипты (без branches и lane) не меняются.
+
+def run_cells(cells: list[dict], lane: Optional[str]) -> list[dict]:
+    """Блоки, которые выполняет ветка: общие и её собственные, в порядке блокнота."""
+    return [c for c in cells if not c.get("lane") or c.get("lane") == lane]
+
+
+def branch_problems(branches: list[dict], cells: list[dict]) -> list[str]:
+    """Почему ветки нельзя сохранить: пустые или повторные имена, блок ссылается на несуществующую ветку."""
+    problems: list[str] = []
+    names: set[str] = set()
+    ids = set()
+    for b in branches:
+        name = str(b.get("name") or "").strip()
+        if not name:
+            problems.append("У каждой ветки должно быть имя")
+        elif name.casefold() in names:
+            problems.append(f"Имя ветки «{name}» повторяется")
+        names.add(name.casefold())
+        ids.add(b.get("id"))
+    if any(c.get("lane") and c.get("lane") not in ids for c in cells):
+        problems.append("Блок относится к удалённой ветке — сохраните ветку или уберите блок")
+    return list(dict.fromkeys(problems))
+
+
+def _normalize_branches(data: dict) -> dict:
+    """Проверить ветки и привести поля: параметры только у существующих веток; dynamic_params — первой ветки
+    (для старых клиентов, которые о ветках не знают)."""
+    branches = [{"id": str(b.get("id") or ""), "name": str(b.get("name") or "").strip()} for b in data.get("branches") or []]
+    if any(not b["id"] for b in branches) or len({b["id"] for b in branches}) != len(branches):
+        raise HTTPException(422, "У веток должны быть уникальные идентификаторы")
+    problems = branch_problems(branches, data.get("notebook") or [])
+    if problems:
+        raise HTTPException(422, "; ".join(problems))
+    data["branches"] = branches
+    if not branches:
+        data["branch_params"] = {}
+        return data
+    params = data.get("branch_params") or {}
+    data["branch_params"] = {b["id"]: params.get(b["id"], []) for b in branches}
+    data["dynamic_params"] = data["branch_params"][branches[0]["id"]]
+    return data
 
 
 class AlertFolder(BaseModel):
@@ -131,8 +183,7 @@ def list_scripts(request: Request) -> list[dict]:
 
 @router.post("/api/alerts/scripts")
 def upsert_script(script: AlertScript) -> dict:
-    data = script.model_dump(exclude_none=False)
-    data["dynamic_params"] = [p.model_dump() for p in script.dynamic_params]
+    data = _normalize_branches(script.model_dump(exclude_none=False))
     if not data.get("created_at"):
         data["created_at"] = datetime.now(timezone.utc).isoformat()
     return AlertsStore.save_script(data)
@@ -150,7 +201,7 @@ def upsert_script_batch(body: ScriptBatch, request: Request) -> dict:
         raise HTTPException(422, "У черновиков должны быть уникальные идентификаторы.")
     if any(not script.name.strip() for script in body.scripts):
         raise HTTPException(422, "Укажите название каждого скрипта.")
-    return {"scripts": AlertsStore.save_scripts([script.model_dump() for script in body.scripts])}
+    return {"scripts": AlertsStore.save_scripts([_normalize_branches(script.model_dump()) for script in body.scripts])}
 
 
 class ReorderBody(BaseModel):
@@ -179,7 +230,7 @@ def remove_script(script_id: str) -> dict:
 
 # ── ИИ-помощник: новый скрипт (Jupyter Notebook) по требованиям ──────────────
 #
-# Требования — страница Confluence и/или документы «Данных»; пример — существующий скрипт (необязательно).
+# Требования — страница Confluence, документы «Данных» или текст; пример — существующий скрипт (необязательно).
 # ИИ пишет ячейки блокнота с конкретными значениями-образцами и объявляет параметры запуска: образец
 # (placeholder) должен дословно встречаться в коде — при запуске он заменяется введённым значением.
 # Результат — черновик: не сохраняется, открывается в окне «Новый алерт» для проверки и правки руками.
@@ -194,8 +245,12 @@ class AiScriptBody(BaseModel):
     provider: str = Field(..., min_length=1)
     confluence_ref: str = ""
     requirement_ids: list[str] = Field(default_factory=list, max_length=20)
+    requirements_text: str = Field(default="", max_length=AI_MAX_REQ_CHARS)   # требования текстом
     example_id: str = ""
     notes: str = Field(default="", max_length=4000)
+    # Генерация одной ветки мультискрипта: имя ветки и уже готовые общие блоки (их ИИ не повторяет).
+    branch_name: str = Field(default="", max_length=200)
+    common_code: str = Field(default="", max_length=30000)
 
 
 def _ai_requirements(body: AiScriptBody) -> str:
@@ -211,19 +266,28 @@ def _ai_requirements(body: AiScriptBody) -> str:
             versions = "\n\n".join(f"## {page['id']}\n{page.get('requirement') or page.get('markdown', '')}"
                                    for page in item.get("release_pages", []))
             parts.append(f"# {item.get('name', '')}\n{versions}\n\n{item.get('text', '')}\n{item.get('qa_doc', '')}")
+    if body.requirements_text.strip():
+        parts.append(body.requirements_text)
     text = "\n\n---\n\n".join(p.strip() for p in parts if p.strip())
     if not text:
-        raise HTTPException(422, "Укажите требования: ссылку на Confluence или документы «Данных».")
+        raise HTTPException(422, "Укажите требования: документы «Данных», ссылку на Confluence или текст.")
     return text[:AI_MAX_REQ_CHARS]
 
 
-def _ai_prompt(requirements: str, example: Optional[dict], notes: str) -> str:
+def _ai_prompt(requirements: str, example: Optional[dict], notes: str, branch_name: str = "", common_code: str = "") -> str:
     ex = ""
     if example:
-        cells = "\n\n".join(f"[{c.get('type', 'code')}]\n{c.get('source', '')}" for c in example.get("notebook", []))[:15000]
+        cells = "\n\n".join(f"[{c.get('type', 'code')}]\n{c.get('source', '')}" for c in example.get("notebook", [])
+                            if not c.get("lane"))[:15000]
         params = json.dumps(example.get("dynamic_params", []), ensure_ascii=False)[:4000]
         ex = (f"\n\nПРИМЕР существующего скрипта «{example.get('name', '')}» (повтори стиль, подключение к Kafka, структуру ячеек):\n"
               f"{cells}\n\nПараметры примера: {params}")
+    branch = ""
+    if branch_name.strip() or common_code.strip():
+        branch = (f"\n\nЭто участок ветки «{branch_name.strip()}» мультискрипта. Его ячейки выполняются в одном ядре вместе с общими "
+                  "блоками и другими участками этой ветки. Остальной код уже написан: НЕ повторяй его импорты и подключения, "
+                  "пользуйся их переменными. Параметры запуска объявляй только для значений из ячеек этой ветки.\n"
+                  f"УЖЕ НАПИСАННЫЙ КОД ВЕТКИ (общие блоки и другие участки, по порядку):\n{common_code.strip()[:15000] or '(нет)'}")
     return f"""Ты пишешь скрипт-генератор событий для Jupyter Notebook (Python). Скрипт готовит и отправляет тестовые события по требованиям.
 Сначала определи применимые комбинации сценария, версии, сервера и инструмента. Для каждой комбинации
 напиши самостоятельный скрипт со своим блокнотом и параметрами. Пример: V1 + сервер A + list_links и V2 + сервер A +
@@ -243,7 +307,7 @@ filter_links — два скрипта. Разделяй и разные инс�
 Если тип значения неизвестен — field_type text.
 Ответ — ТОЛЬКО JSON без пояснений:
 {{"scripts": [{{"name": "…", "version": "…", "server": "…", "tool": "…", "business": "…", "topic": "…",
-"cells": [{{"type": "markdown"|"code", "source": "…"}}], "params": [{{"label": "…", "code_key": "…", "placeholder": "…", "field_type": "…", "options": []}}]}}]}}{ex}
+"cells": [{{"type": "markdown"|"code", "source": "…"}}], "params": [{{"label": "…", "code_key": "…", "placeholder": "…", "field_type": "…", "options": []}}]}}]}}{ex}{branch}
 
 {('ПОЖЕЛАНИЯ ПОЛЬЗОВАТЕЛЯ: ' + notes.strip()) if notes.strip() else ''}
 
@@ -338,7 +402,7 @@ async def ai_generate(body: AiScriptBody, request: Request) -> dict:
 
     def run() -> str:
         llm = LLMClient(provider=body.provider)
-        return llm.chat_continued([Message(role="user", content=_ai_prompt(requirements, example, body.notes))],
+        return llm.chat_continued([Message(role="user", content=_ai_prompt(requirements, example, body.notes, body.branch_name, body.common_code))],
                                   temperature=0.2, max_tokens=8000).content
     try:
         raw = await asyncio.to_thread(run)

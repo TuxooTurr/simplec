@@ -74,7 +74,12 @@ export interface NotebookCell {
   /** markdown — текст; init — однократный код; loop — цикличный код; code — legacy alias init */
   type:   "markdown" | "init" | "loop" | "code";
   source: string;
+  /** Мультискрипт: id ветки, если блок принадлежит ветке; нет — общий блок (см. lib/alertBranches). */
+  lane?:  string;
 }
+
+/** Ветка мультискрипта — «линия маршрута». */
+export interface ScriptBranch { id: string; name: string }
 
 export type ParamFieldType = "text" | "select" | "multiselect" | "dropdown" | "dropdown_multi" | "datetime" | "json";
 
@@ -98,6 +103,9 @@ export interface AlertScript {
   topic:                 string;
   notebook:              NotebookCell[];
   dynamic_params:        DynamicParam[];
+  /** Мультискрипт: ветки-линии и поля запуска каждой ветки (id ветки → параметры). Пусто — веток нет. */
+  branches?:             ScriptBranch[];
+  branch_params?:        Record<string, DynamicParam[]>;
   visible_to_monitoring: boolean;
   folder_id?:            string | null;
   created_at?:           string;
@@ -112,7 +120,8 @@ export interface AlertScriptDraft extends Pick<AlertScript, "id" | "name" | "top
   notes: string[];
 }
 
-export function aiGenerateScript(body: { provider: string; confluence_ref: string; requirement_ids: string[]; example_id: string; notes: string }) {
+export function aiGenerateScript(body: { provider: string; confluence_ref: string; requirement_ids: string[]; requirements_text?: string; example_id: string; notes: string;
+  branch_name?: string; common_code?: string }) {
   return fetchJson<AlertScriptDraft & { drafts?: AlertScriptDraft[] }>(
     "/api/alerts/ai-generate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 }

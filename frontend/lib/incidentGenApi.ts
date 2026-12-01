@@ -98,7 +98,7 @@ export interface IncResult {
 
 export interface IncRun { id: string; at: string; preset: string; scenario?: string; topic: string; cis: string[]; results: IncResult[] }
 
-export interface IncPreviewItem { ci: string; main: boolean; message: Record<string, unknown>; instruction: string }
+export interface IncPreviewItem { ci: string; main: boolean; message: Record<string, unknown>; instruction: string; summary?: string }
 
 export const getIncState = () => call<IncState>("/api/incident-gen/state");
 export const saveIncSettings = (s: IncSettings) => call<{ settings: IncSettings; instructionsBlocked: string }>("/api/incident-gen/settings", "PUT", s);
@@ -163,6 +163,9 @@ export interface IncPackage {
 export const getIncCatalog = () => call<IncCatalog>("/api/incident-gen/catalog");
 export const previewIncPackage = (p: IncPackage) => call<{ total: number; main: number; items: IncPreviewItem[] }>("/api/incident-gen/package/preview", "POST", p);
 export const sendIncPackage = (p: IncPackage) => call<IncRun>("/api/incident-gen/package/send", "POST", p);
+/** Отправить сообщения предпросмотра как есть (с правками) — без пересборки текстов и времени. */
+export const sendIncBuilt = (scenario: string, items: IncPreviewItem[]) =>
+  call<IncRun>("/api/incident-gen/package/send-built", "POST", { scenario, items });
 export const addIncService = (s: IncServiceBody) => call<{ services: IncService[] }>("/api/incident-gen/services", "POST", s);
 export const editIncService = (ci: string, s: IncServiceBody) => call<{ services: IncService[] }>(`/api/incident-gen/services/${encodeURIComponent(ci)}`, "PUT", s);
 export const deleteIncService = (ci: string) => call<{ services: IncService[] }>(`/api/incident-gen/services/${encodeURIComponent(ci)}`, "DELETE");

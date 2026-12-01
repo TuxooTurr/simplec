@@ -16,6 +16,7 @@ import {
   type AlertScript, type AlertFolder, type NotebookCell, type DynamicParam,
 } from "@/lib/api";
 import { MCP_REPLY_TIMEOUT, extractMcpReplyIds, mcpReplyCode } from "@/lib/mcpReply";
+import { branchesOf, resolveBranch, runCells, runParams } from "@/lib/alertBranches";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -41,6 +42,8 @@ export interface ScriptSession {
   schedStartedAt?: number;
   schedCount:       number;
   values:           Record<string, string>;
+  /** Мультискрипт: выбранная ветка (id ветки); null — у скрипта нет веток или выбрана первая. */
+  branchId?:        string | null;
 }
 
 interface AlertsSchedulerCtx {
@@ -82,6 +85,9 @@ interface AlertsSchedulerCtx {
   stopScheduleFor:  (scriptId: string) => void;
   /** Запустить все скрипты в папке: подключить ядра + выполнить параллельно */
   runFolderScripts: (folderId: string) => Promise<void>;
+  /** Ветка выбранного скрипта (уже проверенная: есть в блокноте) и её смена — с перезапуском ядра. */
+  branchId:         string | null;
+  setBranch:        (branchId: string) => Promise<void>;
 }
 
 const EMPTY: ScriptSession = {
@@ -107,6 +113,7 @@ const Ctx = createContext<AlertsSchedulerCtx>({
   doExecuteCore: async () => {}, startSchedule: () => {}, stopSchedule: () => {},
   stopScheduleFor: () => {},
   runFolderScripts: async () => {},
+  branchId: null, setBranch: async () => {},
 });
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -163,11 +170,14 @@ export function missingParams(params: DynamicParam[], values: Record<string, str
     p.placeholder && p.field_type !== "json" && !(values[p.id] ?? "").trim());
 }
 
-function defaultValues(params: DynamicParam[]): Record<string, string> {
+function defaultValues(params: DynamicParam[], prev: Record<string, string> = {}): Record<string, string> {
   const v: Record<string, string> = {};
-  for (const p of params) v[p.id] = "";
+  for (const p of params) v[p.id] = prev[p.id] ?? "";
   return v;
 }
+
+/** Поля запуска скрипта в его текущей ветке. */
+const paramsOf = (script: AlertScript, session?: ScriptSession) => runParams(script, session?.branchId ?? null);
 
 // ── Provider ──────────────────────────────────────────────────────────────────
 
@@ -239,7 +249,7 @@ export function AlertsSchedulerProvider({ children }: { children: ReactNode }) {
       selectedIdRef.current = id;
       if (id && !sessionsRef.current[id]) {
         const script = scriptsRef.current.find(s => s.id === id);
-        if (script) patchSession(id, { values: defaultValues(script.dynamic_params) });
+        if (script) patchSession(id, { values: defaultValues(paramsOf(script)) });
       }
     },
     [patchSession],
@@ -266,7 +276,7 @@ export function AlertsSchedulerProvider({ children }: { children: ReactNode }) {
         const batch: Record<string, ScriptSession> = {};
         for (const s of data) {
           if (!sessionsRef.current[s.id]) {
-            batch[s.id] = { ...EMPTY, values: defaultValues(s.dynamic_params) };
+            batch[s.id] = { ...EMPTY, values: defaultValues(paramsOf(s)) };
           }
         }
         if (Object.keys(batch).length > 0) setSessions(prev => ({ ...prev, ...batch }));
@@ -358,8 +368,10 @@ export function AlertsSchedulerProvider({ children }: { children: ReactNode }) {
     const s      = sessionsRef.current[sid] || { ...EMPTY };
     const int    = getInternal(sid);
     const vals   = s.values;
-    const params = sel.dynamic_params;
-    const cells  = sel.notebook ?? [];
+    // Мультискрипт: общие блоки до ветки + блоки ветки + общие после, поля — свои у ветки.
+    const branch = resolveBranch(sel, s.branchId);
+    const params = runParams(sel, branch);
+    const cells  = runCells(sel.notebook ?? [], branch);
 
     // Пустое поле больше не подменяется образцом из шаблона — скрипт с
     // незаполненным параметром не должен уходить в Kafka вообще.
@@ -513,6 +525,30 @@ export function AlertsSchedulerProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  // ── Мультискрипт: смена ветки ───────────────────────────────────────────────
+  // Переменные веток изолированы: работающее ядро перезапускается само (и планировщик останавливается), Init
+  // выполнится заново при следующем запуске. Значения полей сохраняются за своими полями — у каждой ветки свой набор.
+  const setBranch = useCallback(async (branchId: string) => {
+    const sid = selectedIdRef.current;
+    const script = scriptsRef.current.find(x => x.id === sid);
+    if (!sid || !script) return;
+    const cur = sessionsRef.current[sid] || { ...EMPTY };
+    if (resolveBranch(script, cur.branchId) === branchId || cur.executing) return;
+    const name = branchesOf(script).find(b => b.id === branchId)?.name ?? "";
+    // Значения хранятся за id полей, у каждой ветки поля свои — значения всех веток остаются, вернулся — всё на месте.
+    patchSession(sid, { branchId, values: { ...cur.values, ...defaultValues(runParams(script, branchId), cur.values) } });
+    const int = getInternal(sid);
+    int.initDone = false;
+    if (cur.schedActive) stopScheduleFor(sid);
+    if (cur.kernelAlive) {
+      pushOutput(sid, "system", `Ветка «${name}»: перезапускаю ядро — переменные прошлой ветки не переносятся…`);
+      await disconnectKernelFor(sid);
+      await connectKernelFor(sid);
+    } else {
+      pushOutput(sid, "system", `Ветка «${name}».`);
+    }
+  }, [patchSession, pushOutput, stopScheduleFor, disconnectKernelFor, connectKernelFor]);
+
   // ── Selected session convenience ────────────────────────────────────────────
 
   const sel = sessions[selectedIdState ?? ""] || EMPTY;
@@ -591,6 +627,8 @@ export function AlertsSchedulerProvider({ children }: { children: ReactNode }) {
       schedActive: sel.schedActive, schedCount: sel.schedCount,
       doExecuteCore, startSchedule, stopSchedule, stopScheduleFor,
       runFolderScripts,
+      branchId: (() => { const sc = scripts.find(x => x.id === selectedIdState); return sc ? resolveBranch(sc, sel.branchId) : null; })(),
+      setBranch,
     }}>
       {children}
     </Ctx.Provider>

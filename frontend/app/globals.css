@@ -303,6 +303,17 @@ html.theme-transition *::after {
   .dark .tone-info-text    { color: #60a5fa; }
 }
 
+/* ── Мультискрипт: схема веток (ScriptFlowEditor) ──
+   Линии рисуются при появлении (pathLength=1), станции «выпрыгивают», ток по линии выбранного маршрута бежит. */
+@keyframes flowDraw { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
+@keyframes flowStation { 0% { transform: scale(0); } 70% { transform: scale(1.25); } 100% { transform: scale(1); } }
+@keyframes flowCurrent { to { stroke-dashoffset: -20; } }
+@keyframes flowRise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+.flow-draw    { stroke-dasharray: 1; stroke-dashoffset: 1; animation: flowDraw .7s cubic-bezier(.22,1,.36,1) forwards; }
+.flow-station { transform-box: fill-box; transform-origin: center; animation: flowStation .45s cubic-bezier(.34,1.56,.64,1) both; }
+.flow-current { stroke-dasharray: 4 6; animation: flowCurrent 1.2s linear infinite; }
+.flow-rise    { animation: flowRise .35s cubic-bezier(.22,1,.36,1) both; }
+
 /* ── Reduced motion — disable non-essential animation ── */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {

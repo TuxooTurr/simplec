@@ -63,3 +63,11 @@ def test_batch_save_retry_preserves_order_and_reuses_ids(monkeypatch, tmp_path):
     again = alerts.AlertsStore.save_scripts([{"id": "qa-v1", "name": "V1 после правки"}, batch[1]])
     assert again[0]["created_at"] == saved[0]["created_at"]
     assert [script["name"] for script in alerts.AlertsStore.get_scripts()] == ["Существующий", "V1 после правки", "V2"]
+
+
+def test_requirements_as_plain_text():
+    body = alerts.AiScriptBody(provider="giga", requirements_text="  Сценарий: отправить событие МПР  ")
+    assert "Сценарий: отправить событие МПР" in alerts._ai_requirements(body)
+    with pytest.raises(HTTPException) as e:
+        alerts._ai_requirements(alerts.AiScriptBody(provider="giga", requirements_text="   "))
+    assert "текст" in e.value.detail

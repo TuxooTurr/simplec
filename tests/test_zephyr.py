@@ -1268,3 +1268,70 @@ def test_массовая_правка_отклоняет_чужие_поля_и
         z.edit_cases_each(z.CasesEditEach(project="SBER911", items=[{"key": "ICON-T1", "fields": {"folder": "/X"}}]), db=None)
     with pytest.raises(HTTPException):
         z.edit_cases_each(z.CasesEditEach(project="SBER911", items=[{"key": "ICON-T1", "fields": {"name": "  "}}]), db=None)
+
+
+# ── Новые тесты в Zephyr: мультивыбор строкой, заглушки «⚠» не отправляются (03.12.2026) ────────────────────────────
+
+XML_MULTI = XML.replace(
+    '<customField name="Команда" type="SINGLE_CHOICE_SELECT_LIST"><value><![CDATA[QA]]></value></customField>',
+    '<customField name="Команда" type="SINGLE_CHOICE_SELECT_LIST"><value><![CDATA[QA]]></value></customField>'
+    '<customField name="Домен" type="MULTI_CHOICE_SELECT_LIST"><value><![CDATA[Sigma, Omega]]></value></customField>'
+    '<customField name="АС" type="SINGLE_CHOICE_SELECT_LIST"><value><![CDATA[⚠ нужен контракт: mcp_mpr]]></value></customField>')
+
+
+def test_заглушка_ас_из_xml_не_попадает_в_поля():
+    cf = z.parse_zephyr_xml(XML_MULTI)["cases"][0]["customFields"]
+    assert "АС" not in cf and cf["Домен"] == ["Sigma", "Omega"]
+
+
+def test_метки_из_xml_без_заглушек_и_пробелов():
+    xml = XML.replace("<labels/>", "<labels><label><![CDATA[mcp]]></label><label><![CDATA[⚠ нужен контракт: БД]]></label>"
+                                   "<label><![CDATA[work group]]></label></labels>")
+    assert z.parse_zephyr_xml(xml)["cases"][0]["labels"] == ["mcp", "work_group"]
+
+
+def test_мультивыбор_уходит_в_zephyr_строкой(monkeypatch):
+    sent = []
+
+    def req(cfg, method, path, params=None, json_body=None, timeout=30, **kw):
+        sent.append(json_body)
+        # Как Zephyr Server: массив в customFields — 500 разбора TestCaseDTO.
+        if path.endswith("/testcase") and any(isinstance(v, list) for v in (json_body.get("customFields") or {}).values()):
+            raise HTTPException(500, 'Jira: Can not deserialize instance of java.lang.String out of START_ARRAY token '
+                                     '(through reference chain: TestCaseDTO["customFields"])')
+        return {"key": "SBER911-T901"} if path.endswith("/testcase") else {"id": 1}
+    monkeypatch.setattr(z, "_jira_request", req)
+    monkeypatch.setattr(z, "_load_cfg", lambda db: CFG)
+    monkeypatch.setattr(z, "_index_put", lambda *a, **k: None)
+    case = z.parse_zephyr_xml(XML_MULTI)["cases"][0]
+    r = z.apply_model(z.ApplyBody(project="SBER911", skipFolders=True, cases=[z.StagedCase(**case)]), db=None)
+    assert r["created"] == 1 and "warning" not in r["results"][0]
+    assert sent[-1]["customFields"] == {"Крит. регресс": True, "Команда": "QA", "Домен": "Sigma, Omega"}
+
+
+def test_500_по_customfields_создаёт_кейс_без_полей(monkeypatch):
+    def req(cfg, method, path, params=None, json_body=None, timeout=30, **kw):
+        if path.endswith("/testcase") and "customFields" in json_body:
+            raise HTTPException(500, 'Jira: {"message":"... TestCaseDTO[\\"customFields\\"])","status-code":500}')
+        return {"key": "SBER911-T902"}
+    monkeypatch.setattr(z, "_jira_request", req)
+    monkeypatch.setattr(z, "_load_cfg", lambda db: CFG)
+    monkeypatch.setattr(z, "_index_put", lambda *a, **k: None)
+    r = z.apply_model(z.ApplyBody(project="SBER911", skipFolders=True, cases=[
+        z.StagedCase(id="x0", name="Кейс", folder="/Новая", customFields={"Команда": "QA"})]), db=None)
+    assert r["results"][0]["key"] == "SBER911-T902" and "без пользовательских полей" in r["results"][0]["warning"]
+
+
+def test_другая_500_не_прячется(monkeypatch):
+    def req(cfg, method, path, params=None, json_body=None, timeout=30, **kw):
+        raise HTTPException(500, "Jira: NullPointerException")
+    monkeypatch.setattr(z, "_jira_request", req)
+    monkeypatch.setattr(z, "_load_cfg", lambda db: CFG)
+    r = z.apply_model(z.ApplyBody(project="SBER911", skipFolders=True, cases=[
+        z.StagedCase(id="x0", name="Кейс", folder="/Новая", customFields={"Команда": "QA"})]), db=None)
+    assert r["failed"] == 1 and "NullPointer" in r["results"][0]["error"]
+
+
+def test_мультивыбор_для_создания_строкой():
+    assert z.cf_out({"Домен": ["Sigma", {"name": "Omega"}], "Крит. регресс": False, "АС": ""}) == \
+        {"Домен": "Sigma, Omega", "Крит. регресс": False, "АС": ""}

@@ -82,6 +82,18 @@ SPEECH_SECTION = (
 )
 
 
+def is_field_value(v) -> bool:
+    """Значение пользовательского поля, которое можно отдать Zephyr: не пустое и не заглушка «⚠ …» (нужен контракт,
+    сверить) — такие значения не входят в списки выбора проекта."""
+    t = str(v or "").strip()
+    return bool(t) and "⚠" not in t
+
+
+def zephyr_label(label: str) -> str:
+    """Метка без пробелов, как требуют Jira и Zephyr."""
+    return "_".join(str(label).split())
+
+
 class LayeredGenerator:
     """3-layer generator: единый режим максимального покрытия.
 
@@ -673,7 +685,8 @@ class LayeredGenerator:
 
     @staticmethod
     def _labels_xml(case) -> str:
-        labels = [l for l in (getattr(case, "labels", None) or []) if l]
+        # Метка Zephyr — одно слово: заглушку «⚠ нужен контракт: …» не пишем, пробелы внутри — «_».
+        labels = list(dict.fromkeys(zephyr_label(l) for l in (getattr(case, "labels", None) or []) if is_field_value(l)))
         if not labels:
             return '    <labels/>\n'
         return '    <labels>' + "".join('<label><![CDATA[' + _cdata_value(l) + ']]></label>' for l in labels) + '</labels>\n'
@@ -684,14 +697,20 @@ class LayeredGenerator:
         author_name = author_name or self._DEFAULT_AUTHOR_NAME
         author_tab_num = author_tab_num or self._DEFAULT_AUTHOR_TAB_NUM
 
+        # Списки выбора Zephyr принимают только свои значения: заглушка «⚠ нужен контракт…» или пустое значение
+        # ломает импорт XML и создание кейса через API — такое поле не пишем, его заполнят в Zephyr после сверки.
+        fields = [
+            ("Команда", "SINGLE_CHOICE_SELECT_LIST", team),
+            ("Вид тестирования", "SINGLE_CHOICE_SELECT_LIST", "Новый функционал"),
+            ("АС", "SINGLE_CHOICE_SELECT_LIST", system),
+            ("Автоматизирован", "SINGLE_CHOICE_SELECT_LIST", "Нет"),
+            ("Крит. регресс", "CHECKBOX", critical),
+            ("Домен", "MULTI_CHOICE_SELECT_LIST", domain),
+        ]
         custom_fields = (
             '    <customFields>\n'
-            + self._CUSTOM_FIELD_TPL.format(name="Команда", ftype="SINGLE_CHOICE_SELECT_LIST", value=_cdata_value(team))
-            + self._CUSTOM_FIELD_TPL.format(name="Вид тестирования", ftype="SINGLE_CHOICE_SELECT_LIST", value="Новый функционал")
-            + self._CUSTOM_FIELD_TPL.format(name="АС", ftype="SINGLE_CHOICE_SELECT_LIST", value=_cdata_value(system))
-            + self._CUSTOM_FIELD_TPL.format(name="Автоматизирован", ftype="SINGLE_CHOICE_SELECT_LIST", value="Нет")
-            + self._CUSTOM_FIELD_TPL.format(name="Крит. регресс", ftype="CHECKBOX", value=_cdata_value(critical))
-            + self._CUSTOM_FIELD_TPL.format(name="Домен", ftype="MULTI_CHOICE_SELECT_LIST", value=_cdata_value(domain))
+            + "".join(self._CUSTOM_FIELD_TPL.format(name=n, ftype=t, value=_cdata_value(v))
+                      for n, t, v in fields if is_field_value(v))
             + '    </customFields>\n'
         )
 

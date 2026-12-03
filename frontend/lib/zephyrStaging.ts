@@ -169,6 +169,23 @@ export async function applyStaging(project: string, s: Staging, onChunk: (r: App
   return total;
 }
 
+/** Имя папки Zephyr: «/» — разделитель пути, внутри имени его быть не может. */
+export const folderName = (name: string) => name.replace(/\//g, " ").replace(/\s+/g, " ").trim();
+
+/**
+ * Новая папка черновика: в корне модели, внутри новой папки или внутри папки дерева. В Zephyr она появится при
+ * «Применить», если в неё (или во вложенные) положили кейсы. Папка с тем же именем у того же родителя уже есть —
+ * черновик не меняется (две одноимённые папки Zephyr всё равно склеит в одну).
+ */
+export function addStagedFolder(s: Staging, parent: Parent, name: string): Staging {
+  const n = folderName(name);
+  if (!n) return s;
+  const same = (p: Parent) => p.kind === parent.kind
+    && (p.kind === "root" || (p.kind === "existing" ? p.path === (parent as { path: string }).path : p.id === (parent as { id: string }).id));
+  if (s.folders.some(f => same(f.parent) && f.name.toLowerCase() === n.toLowerCase())) return s;
+  return { ...s, folders: [...s.folders, { id: nid(), name: n, parent }] };
+}
+
 /** Убрать из черновика новую папку со всеми вложенными новыми папками и их кейсами. */
 export function dropStagedFolder(s: Staging, id: string): Staging {
   const gone = new Set(s.folders.filter(f => f.id === id || isInside(s, f.id, id)).map(f => f.id));

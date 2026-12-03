@@ -29,12 +29,13 @@ function match(nodes: ZFolder[], s: string): { keep: Set<string>; open: Set<stri
 }
 
 /** Поле ввода имени папки прямо в дереве: Enter — сохранить, Esc или уход фокуса — отмена. */
-function NameInput({ initial, depth, onDone }: { initial: string; depth: number; onDone: (name: string | null) => void }) {
+function NameInput({ initial, depth, onDone, staged }: { initial: string; depth: number; onDone: (name: string | null) => void; staged?: boolean }) {
   const [v, setV] = useState(initial);
   return (
     <div className="flex items-center gap-1 py-0.5 pr-2" style={{ paddingLeft: 4 + depth * STEP + 18 }}>
-      <Folder className="w-4 h-4 flex-shrink-0 text-amber-500" />
-      <input autoFocus value={v} onChange={e => setV(e.target.value)} aria-label="Имя папки" placeholder="Имя папки, Enter"
+      {staged ? <FolderPlus className="w-4 h-4 flex-shrink-0 text-violet-500" /> : <Folder className="w-4 h-4 flex-shrink-0 text-amber-500" />}
+      <input autoFocus value={v} onChange={e => setV(e.target.value)} aria-label={staged ? "Имя новой папки модели" : "Имя папки"}
+        placeholder={staged ? "Новая папка модели, Enter" : "Имя папки, Enter"}
         onKeyDown={e => { if (e.key === "Enter") onDone(v.trim() || null); if (e.key === "Escape") onDone(null); }}
         onBlur={() => onDone(null)}
         className="min-w-0 flex-1 text-sm px-1.5 py-0.5 rounded border border-primary/50 bg-[var(--color-input-bg)] text-text-main focus:outline-none" />
@@ -53,7 +54,7 @@ function NameInput({ initial, depth, onDone }: { initial: string; depth: number;
 export default function FolderTree({
   folders, selected, onSelect, total, staging, pickedCase, onPickCase, onMoveCase, onMoveFolder,
   onCreateFolder, onRenameFolder, onMoveExisting, onDropCases, onNewCase,
-  withChildren, onWithChildren, onExportFolder, onDeleteFolder, onDeleteStagedFolder, rootLabel = "Все кейсы",
+  withChildren, onWithChildren, onExportFolder, onDeleteFolder, onDeleteStagedFolder, onAddStagedFolder, rootLabel = "Все кейсы",
 }: {
   folders: ZFolder[];
   /** Путь выбранной папки; "" — все кейсы. */
@@ -82,6 +83,8 @@ export default function FolderTree({
   onDeleteFolder?: (path: string) => void;
   /** Убрать новую папку из черновика (подтверждение — в разделе). */
   onDeleteStagedFolder?: (id: string) => void;
+  /** Новая папка черновика: в корне модели, в новой папке или в папке дерева — создастся в Zephyr при «Применить». */
+  onAddStagedFolder?: (parent: Parent, name: string) => void;
   /** Подпись корня дерева: «Все кейсы» или, у дерева прогонов, «Все прогоны». */
   rootLabel?: string;
 }) {
@@ -91,6 +94,12 @@ export default function FolderTree({
   const [over, setOver] = useState<DropKey | null>(null);
   const [menu, setMenu] = useState<string | null>(null);
   const [edit, setEdit] = useState<{ mode: "new" | "rename"; path: string } | null>(null);
+  /** Где сейчас вводят имя новой папки черновика: "root", n:<id> или e:<путь>. */
+  const [stagedNew, setStagedNew] = useState<DropKey | null>(null);
+  const canAddStaged = !!staging && !!onAddStagedFolder;
+  const stagedInput = (key: DropKey, depth: number) => stagedNew === key && (
+    <li><NameInput staged initial="" depth={depth} onDone={n => { setStagedNew(null); if (n) onAddStagedFolder?.(parentOf(key), n); }} /></li>
+  );
   const menuBtn = useRef<HTMLButtonElement | null>(null);
   const hoverTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const s = q.trim().toLowerCase();
@@ -178,7 +187,7 @@ export default function FolderTree({
     const k = `n:${f.id}`;
     const kids = newIn({ kind: "new", id: f.id });
     const cs = casesIn({ kind: "new", id: f.id });
-    const has = kids.length + cs.length > 0;
+    const has = kids.length + cs.length > 0 || stagedNew === k;
     return (
       <li key={f.id} role="treeitem" aria-expanded={has ? isOpen(k) : undefined}>
         <div {...dragProps({ kind: "folder", id: f.id })} {...dropProps(k, k)} onClick={() => toggle(k)}
@@ -188,14 +197,21 @@ export default function FolderTree({
           <FolderPlus className="w-4 h-4 flex-shrink-0 text-violet-500" />
           <span className="min-w-0 flex-1 truncate">{f.name}</span>
           <span className="text-[10px] px-1 rounded bg-violet-500/15 text-violet-600 dark:text-violet-300">новая</span>
+          {canAddStaged && (
+            <button type="button" onClick={e => { e.stopPropagation(); setOpen(o => new Set(o).add(k)); setStagedNew(k); }} aria-label={`Новая папка внутри ${f.name}`}
+              title="Новая папка внутри — создастся в Zephyr при «Применить», если в ней будут кейсы"
+              className="p-0.5 rounded text-text-muted hover:text-violet-500 opacity-0 group-hover:opacity-100 focus-visible:opacity-100">
+              <FolderPlus className="w-3.5 h-3.5" /></button>
+          )}
           {onDeleteStagedFolder && (
             <button type="button" onClick={e => { e.stopPropagation(); onDeleteStagedFolder(f.id); }} aria-label={`Убрать новую папку ${f.name}`}
               title="Убрать из черновика вместе с кейсами" className="p-0.5 rounded text-text-muted hover:text-red-500 opacity-0 group-hover:opacity-100 focus-visible:opacity-100">
               <Trash2 className="w-3.5 h-3.5" /></button>
           )}
         </div>
-        {has && isOpen(k) && (
+        {has && (isOpen(k) || stagedNew === k) && (
           <ul role="group">
+            {stagedInput(k, depth + 1)}
             {kids.map(x => newNode(x, depth + 1))}
             {cs.map(c => caseNode(c, depth + 1))}
           </ul>
@@ -217,7 +233,7 @@ export default function FolderTree({
     const on = selected === f.path;
     const nf = newIn({ kind: "existing", path: f.path });
     const cs = casesIn({ kind: "existing", path: f.path });
-    const adding = edit?.mode === "new" && edit.path === f.path;
+    const adding = (edit?.mode === "new" && edit.path === f.path) || stagedNew === k;
     const has = f.children.length + nf.length + cs.length > 0 || adding;
     const expanded = isOpen(f.path) || adding;
     if (edit?.mode === "rename" && edit.path === f.path) {
@@ -248,6 +264,7 @@ export default function FolderTree({
         {menu === f.path && menuBtn.current && (
           <Floating anchor={menuBtn} onClose={() => setMenu(null)} width={200} role="menu" ariaLabel={`Папка ${f.name}`} className="p-1">
             {menuItem(FolderPlus, "Новая подпапка", () => { setOpen(o => new Set(o).add(f.path)); setEdit({ mode: "new", path: f.path }); })}
+            {canAddStaged && menuItem(Sparkles, "Новая папка модели", () => { setOpen(o => new Set(o).add(f.path)); setStagedNew(k); })}
             {menuItem(Pencil, "Переименовать", () => setEdit({ mode: "rename", path: f.path }))}
             {onNewCase && menuItem(FilePlus2, "Новый кейс здесь", () => onNewCase(f.path))}
             {onExportFolder && menuItem(Download, "Выгрузить в XML", () => onExportFolder(f.path))}
@@ -260,7 +277,8 @@ export default function FolderTree({
         )}
         {has && expanded && (
           <ul role="group">
-            {adding && <li><NameInput initial="" depth={depth + 1} onDone={n => { setEdit(null); if (n) onCreateFolder?.(f.path, n); }} /></li>}
+            {edit?.mode === "new" && edit.path === f.path && <li><NameInput initial="" depth={depth + 1} onDone={n => { setEdit(null); if (n) onCreateFolder?.(f.path, n); }} /></li>}
+            {stagedInput(k, depth + 1)}
             {nf.map(x => newNode(x, depth + 1))}
             {cs.map(c => caseNode(c, depth + 1))}
             {f.children.map(c => node(c, depth + 1))}
@@ -295,11 +313,16 @@ export default function FolderTree({
           <div className="mb-2 rounded-lg border border-violet-400/50 bg-violet-500/5 p-1.5">
             <div {...dropProps("root")} className={`flex items-center gap-1.5 px-1.5 py-1 rounded-md text-xs font-semibold text-violet-700 dark:text-violet-300
               ${over === "root" ? "ring-2 ring-primary bg-primary/10" : ""}`} title="Бросьте сюда новую папку — она останется в корне проекта">
-              <Sparkles className="w-3.5 h-3.5" /> Новая модель · в корне
+              <Sparkles className="w-3.5 h-3.5" /> <span className="flex-1">Новая модель · в корне</span>
+              {canAddStaged && (
+                <button type="button" onClick={() => setStagedNew("root")} title="Новая папка модели в корне проекта — создастся при «Применить», если в ней будут кейсы"
+                  className="flex items-center gap-0.5 px-1.5 py-0.5 rounded font-normal text-violet-700 dark:text-violet-300 hover:bg-violet-500/10">
+                  <FolderPlus className="w-3.5 h-3.5" /> папка</button>
+              )}
             </div>
-            {rootNew.length === 0
+            {rootNew.length === 0 && stagedNew !== "root"
               ? <p className="px-2 py-1 text-[11px] text-text-muted">Все новые папки разложены по дереву.</p>
-              : <ul role="tree" aria-label="Новая модель">{rootNew.map(f => newNode(f, 0))}</ul>}
+              : <ul role="tree" aria-label="Новая модель">{stagedInput("root", -1)}{rootNew.map(f => newNode(f, 0))}</ul>}
           </div>
         )}
         <div {...dropProps("e:")} className={`group flex items-center gap-1.5 px-2 py-1 rounded-md cursor-pointer text-sm

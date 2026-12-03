@@ -15,7 +15,7 @@ import { CaseCard, NewCaseCard } from "@/components/zephyr/parts";
 import Modal from "@/components/ui/Modal";
 import { ApplyDialog, StagedCaseCard } from "@/components/zephyr/StagingParts";
 import { DeleteFolderModal, DeleteStagedFolderModal, ExportFolderModal } from "@/components/zephyr/FolderOps";
-import { dropStagedFolder, loadStaging, saveStaging, stagedFolderSize, stagingFromXml, takeHandoff, usedFolders, type ApplyResult, type Parent, type Staging } from "@/lib/zephyrStaging";
+import { addStagedFolder, dropStagedFolder, loadStaging, saveStaging, stagedFolderSize, stagingFromXml, takeHandoff, usedFolders, type ApplyResult, type Parent, type Staging } from "@/lib/zephyrStaging";
 import { getJiraSettings } from "@/lib/jiraApi";
 import { createFolder, getCases, getIndex, getTree, moveCases, moveFolder as moveFolderApi, refreshFolder, type ZCase, type ZFolder } from "@/lib/zephyrApi";
 import { RefreshIcon, usePanelRefresh } from "@/components/ui/RefreshButton";
@@ -301,7 +301,8 @@ export default function ZephyrSection() {
                     onNewCase={f => { setNewCaseIn(f); setCaseKey(null); setStagedPick(null); }}
                     onMoveCase={moveCase} onMoveFolder={moveFolder}
                     withChildren={withChildren} onWithChildren={setWithChildren}
-                    onExportFolder={setExportFor} onDeleteFolder={setDeleteFor} onDeleteStagedFolder={setStagedDel} />}
+                    onExportFolder={setExportFor} onDeleteFolder={setDeleteFor} onDeleteStagedFolder={setStagedDel}
+                    onAddStagedFolder={(parent, name) => staging && setStaging(addStagedFolder(staging, parent, name))} />}
               </div>
             </div>
             <Resizer pane={treePane} label="Ширина дерева папок" />

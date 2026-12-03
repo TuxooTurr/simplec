@@ -81,3 +81,21 @@ def test_case_xml_step_has_single_prefix_and_no_empty_layers():
     xml = LayeredGenerator.__new__(LayeredGenerator)._fallback_script_xml(case)
     expected = ET.fromstring(xml).findtext(".//expectedResult")
     assert expected == "UI: Кнопка доступна"
+
+
+def _xml_case(system):
+    from agents.layered_generator import TestCaseMarkdown
+    return TestCaseMarkdown(name="[W][MCP] Сохранение. Позитив", steps=[{"action": "Вызвать", "api": "API: 200", "test_data": ""}],
+                            folder="AI/MCP/Сохранить/Позитивные сценарии", system=system, domain="Sigma, Omega",
+                            labels=["mcp", "⚠ нужен контракт: БД mpr_pkap", "work group"])
+
+
+def test_xml_без_заглушки_ас_поле_не_пишется():
+    gen = LayeredGenerator.__new__(LayeredGenerator)
+    xml = gen.cases_to_xml([_xml_case("⚠ нужен контракт: mcp_mpr"), _xml_case("МПР [CI12919193]")], team="Базовые сервисы (00G10021)")
+    cases = ET.fromstring(xml).findall("./testCases/testCase")
+    names = [[cf.get("name") for cf in c.findall("./customFields/customField")] for c in cases]
+    assert "АС" not in names[0] and "Команда" in names[0] and "Домен" in names[0]
+    assert cases[1].find("./customFields/customField[@name='АС']/value").text == "МПР [CI12919193]"
+    assert "⚠" not in "".join(cf.findtext("value") or "" for c in cases for cf in c.findall("./customFields/customField"))
+    assert [l.text for l in cases[0].findall("./labels/label")] == ["mcp", "work_group"]

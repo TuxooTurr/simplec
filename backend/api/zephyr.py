@@ -2058,6 +2058,20 @@ def _cf_value(ftype: str, val: str) -> Any:
     return val
 
 
+def cf_out(cf: dict[str, Any]) -> dict[str, Any]:
+    """Пользовательские поля для создания кейса в Zephyr Server (POST /testcase): значения — строки
+    (TestCaseDTO.customFields), массив Zephyr отвергает 500 «String out of START_ARRAY» (SBER911, 03.12.2026).
+    Правку (PUT) не трогаем: там массивы не проверены на корп. стенде с этой ошибкой. Несколько значений
+    (MULTI_CHOICE) — через «, », как в XML-выгрузке; остальное (флажок, число, строка, пусто) — как есть."""
+    return {name: ", ".join(t for t in (_name(x) if isinstance(x, dict) else str(x).strip() for x in v) if t)
+            if isinstance(v, list) else v for name, v in (cf or {}).items()}
+
+
+def _custom_rejected(e: HTTPException) -> bool:
+    """Zephyr не принял пользовательские поля или связи: 400 по значению или 500 разбора customFields."""
+    return e.status_code == 400 or (e.status_code == 500 and "customfields" in str(e.detail).lower())
+
+
 def _x(el: Any, tag: str) -> str:
     """Текст дочернего тега (CDATA — тот же текст), без пробелов по краям."""
     node = el.find(tag) if el is not None else None
@@ -2085,7 +2099,8 @@ def parse_zephyr_xml(text: str) -> dict:
         for cf in tc.findall("./customFields/customField"):
             name, ftype = cf.get("name", ""), (cf.get("type") or "").upper()
             val = _x(cf, "value")
-            if not name or val == "":
+            # «⚠ нужен контракт…» — заглушка генерации, а не значение списка Zephyr: не отправляем.
+            if not name or val == "" or "⚠" in val:
                 continue
             custom[name] = _cf_value(ftype, val)
         steps = [{"description": _x(s, "description"), "testData": _x(s, "testData"), "expectedResult": _x(s, "expectedResult")}
@@ -2099,7 +2114,9 @@ def parse_zephyr_xml(text: str) -> dict:
             "id": f"x{i}", "name": _x(tc, "name"), "folder": folder if folder.startswith("/") or not folder else "/" + folder,
             "objective": _x(tc, "objective"), "precondition": _x(tc, "precondition"),
             "priority": _x(tc, "priority"), "status": _x(tc, "status"),
-            "labels": [(l.text or "").strip() for l in tc.findall("./labels/label") if (l.text or "").strip()],
+            # Метка — одно слово; «⚠ нужен контракт: …» — заглушка генерации, не метка.
+            "labels": list(dict.fromkeys("_".join((l.text or "").split()) for l in tc.findall("./labels/label")
+                                         if (l.text or "").strip() and "⚠" not in (l.text or ""))),
             "issueLinks": [k for k in (_x(x, "key") for x in tc.findall("./issues/issue")) if k],
             "estimatedTime": int(est) if est.isdigit() else None,
             "customFields": custom, "steps": steps,
@@ -2167,7 +2184,7 @@ def _case_payload(project: str, c: StagedCase, with_custom: bool) -> dict:
     if c.estimatedTime:
         p["estimatedTime"] = c.estimatedTime
     if with_custom and c.customFields:
-        p["customFields"] = c.customFields
+        p["customFields"] = cf_out(c.customFields)
     if c.steps:
         p["testScript"] = {"type": "STEP_BY_STEP", "steps": [s.model_dump() for s in c.steps]}
     return p
@@ -2207,7 +2224,7 @@ def apply_model(body: ApplyBody, db: Session = Depends(get_db)) -> dict:
         except HTTPException as e:
             if e.status_code == 401:
                 raise
-            if e.status_code == 400 and (c.customFields or c.issueLinks):
+            if _custom_rejected(e) and (c.customFields or c.issueLinks):
                 # Пользовательские поля и связи из XML могут не совпасть с проектом (другой проект, нет задачи) —
                 # кейс важнее: создаём без них и говорим, что не встало.
                 try:
@@ -2404,6 +2421,8 @@ def create_case(body: CaseNew, db: Session = Depends(get_db)) -> dict:
     cfg = _load_cfg(db)
     project = body.project.strip().upper()
     payload = {"projectKey": project, **_edit_payload(body)}
+    if payload.get("customFields"):
+        payload["customFields"] = cf_out(payload["customFields"])     # создание: значения — строки (см. cf_out)
     if payload.get("folder"):
         errors = _create_folders(cfg, project, [payload["folder"]])
         if errors:

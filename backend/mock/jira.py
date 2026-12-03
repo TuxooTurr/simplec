@@ -653,8 +653,21 @@ def handle(method: str, path: str, params: dict, body: Any) -> Optional[Reply]:
     return None
 
 
+def _cf_array(body: Any) -> Optional[Reply]:
+    """Как Zephyr Server: значения customFields кейса — строки; массив → 500 разбора TestCaseDTO (03.12.2026, SBER911)."""
+    cf = body.get("customFields") if isinstance(body, dict) else None
+    if isinstance(cf, dict) and any(isinstance(v, list) for v in cf.values()):
+        return Reply(500, {"message": "Can not deserialize instance of java.lang.String out of START_ARRAY token\n at "
+                                      "[Source: org.apache.catalina.connector.CoyoteInputStream@0; line: 1, column: 1] (through "
+                                      "reference chain: com.kanoah.testmanager.service.model.TestCaseDTO[\"customFields\"])",
+                           "status-code": 500})
+    return None
+
+
 def _atm(method: str, tail: str, params: dict, body: Any) -> Optional[Reply]:
     parts = tail.strip("/").split("/")
+    if parts[0] == "testcase" and len(parts) == 1 and method == "POST" and _cf_array(body):
+        return _cf_array(body)
     if parts[0] == "testcase":
         if parts[1:] == ["search"]:
             return _tc_search(params)

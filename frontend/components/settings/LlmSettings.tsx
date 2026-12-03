@@ -16,7 +16,7 @@ import {
 } from "@/lib/settingsApi";
 import {
   getGigachatModels, testGigachatChat, uploadGigachatCert,
-  getSystemConfig,
+  getSystemConfig, type BridgeInfo,
 } from "@/lib/api";
 import { useWorkspace } from "@/contexts/WorkspaceContext";
 
@@ -751,6 +751,51 @@ function UnifiedLlmProviders({
 // ═══════════════════════════════════════════════════════════════════════════════
 
 /**
+ * Единственный провайдер — мост GigaCode (only_bridge, с 04.12.2026). Настраивать в интерфейсе нечего: адрес, ключ и
+ * модель — в ~/.simpletest/shark-corp.env, мост поднимает bash scripts/restart.sh. Здесь — статус и проверка.
+ */
+function BridgeProvider({ bridge }: { bridge: BridgeInfo }) {
+  const [result, setResult] = useState<TestResult | null>(null);
+  const [testing, setTesting] = useState(false);
+  const test = useCallback(async () => {
+    setTesting(true);
+    try { setResult(await testLlmConnection(bridge.id)); }
+    catch (e) { setResult({ status: "red", message: `Проверка не выполнена: ${e instanceof Error ? e.message : String(e)}`.slice(0, 120) }); }
+    finally { setTesting(false); }
+  }, [bridge.id]);
+  useEffect(() => { void test(); }, [test]);
+  return (
+    <div className="space-y-3">
+      <div className="rounded-lg border border-border-main bg-bg-card p-4 space-y-3">
+        <div className="flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <p className="text-sm font-semibold text-text-main">{bridge.name}</p>
+            <p className="text-xs text-text-muted">
+              <code className="bg-bg-subtle px-1 py-0.5 rounded text-[11px]">{bridge.base_url}</code> · модель{" "}
+              <code className="bg-bg-subtle px-1 py-0.5 rounded text-[11px]">{bridge.model}</code>
+            </p>
+          </div>
+          <TestButton onClick={test} loading={testing} label="Проверить" />
+        </div>
+        <StatusBadge result={result} loading={testing} />
+      </div>
+      <div className="bg-bg-subtle border border-border-main rounded-lg p-4 flex items-start gap-2.5">
+        <Shield className="w-4 h-4 text-text-muted shrink-0 mt-0.5" />
+        <div className="text-xs text-text-muted space-y-1">
+          <p>Shark работает только через локальный мост GigaCode. Настраивать здесь ничего не нужно.</p>
+          <p>
+            Ключ, порт и модель задаются в <code className="bg-bg-card px-1 py-0.5 rounded text-[11px]">~/.simpletest/shark-corp.env</code>:{" "}
+            <code className="text-[11px]">GIGACODE_BRIDGE_KEY</code>, <code className="text-[11px]">GIGACODE_BRIDGE_PORT</code> (по умолчанию 8001),{" "}
+            <code className="text-[11px]">GIGACODE_BRIDGE_MODEL</code>. Мост запускается вместе с Shark: <code className="text-[11px]">bash scripts/restart.sh</code>.
+          </p>
+          {!bridge.configured && <p className="tone-danger-text">Ключ GIGACODE_BRIDGE_KEY не задан — мост не запустится.</p>}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/**
  * Тело окна «LLM-провайдеры»: само грузит настройки при открытии и после каждого сохранения
  * сообщает остальному приложению (bumpProviders), что список моделей поменялся.
  */
@@ -761,6 +806,7 @@ export function LlmProvidersPanel() {
   const [values, setValues] = useState<Record<string, string>>({});
   const [customProviders, setCustomProviders] = useState<CustomLlmProvider[]>([]);
   const [gigachatOnly, setGigachatOnly] = useState(false);
+  const [bridge, setBridge] = useState<BridgeInfo | null>(null);
 
   const loadSettings = useCallback(async () => {
     setError("");
@@ -774,6 +820,7 @@ export function LlmProvidersPanel() {
       setValues(vals);
       setCustomProviders(custom);
       setGigachatOnly(config.gigachat_only);
+      setBridge("only_bridge" in config && config.only_bridge && config.bridge ? config.bridge : null);
     } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
     finally { setLoading(false); }
   }, []);
@@ -794,6 +841,8 @@ export function LlmProvidersPanel() {
       <button onClick={() => { setLoading(true); loadSettings(); }} className="ml-2 font-medium underline">Повторить</button>
     </div>
   );
+
+  if (bridge) return <BridgeProvider bridge={bridge} />;
 
   return (
     <UnifiedLlmProviders

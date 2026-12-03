@@ -31,8 +31,12 @@ def get_providers():
 
 @router.get("/api/system/config")
 def get_config():
-    from agents.llm_client import gigachat_only
-    return {"gigachat_only": gigachat_only()}
+    from agents.llm_client import LLM_ONLY_BRIDGE, bridge_config, gigachat_only
+    cfg = bridge_config()
+    # Ключ моста не отдаём — только факт, что он задан.
+    bridge = {"id": cfg["id"], "name": cfg["name"], "base_url": cfg["base_url"], "model": cfg["model"],
+              "configured": bool(cfg["api_key"])}
+    return {"gigachat_only": gigachat_only(), "only_bridge": LLM_ONLY_BRIDGE, "bridge": bridge}
 
 
 @router.get("/api/system/stats")

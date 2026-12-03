@@ -12,6 +12,12 @@ import agents.llm_client as lc
 import backend.api.app_settings as AS
 from db.metrics_models import MetricsSettings
 
+
+@pytest.fixture(autouse=True)
+def _all_providers(monkeypatch):
+    """Код прежних провайдеров сохранён (LLM_ONLY_BRIDGE = False возвращает его) — проверяем его в этом режиме."""
+    monkeypatch.setattr(lc, "LLM_ONLY_BRIDGE", False)
+
 ENV = ("GIGACHAT_PERS_AUTH_KEY", "GIGACHAT_PERS_MODEL", "GIGACHAT_CORP_AUTH_KEY", "GIGACHAT_CORP_SCOPE",
        "GIGACHAT_CORP_MODEL", "GIGACHAT_MODEL", "GIGACHAT_BASE_URL", "GIGACHAT_CLIENT_CERT_PATH",
        "GIGACHAT_CLIENT_KEY_PATH", "GIGACHAT_AUTH_KEY", "GIGACHAT_AUTH_TYPE", "GIGACHAT_SCOPE", "SSL_MAX_TLS12")

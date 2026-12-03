@@ -161,6 +161,8 @@ def install() -> None:
         return lc.LLMResponse(content=answer(messages), model=model or MODELS[-1], usage={"total_tokens": 0})
 
     lc._builtin_status = _status
+    # Мост GigaCode в моке всегда «подключён»: ключа нет, а ответы и так подменены.
+    lc.bridge_status = lambda: {"id": lc.BRIDGE_ID, "name": lc.BRIDGE_NAME, "status": "ready", "message": "OK (мок)"}
     lc.LLMClient._init_client = _init_client
     lc.LLMClient.chat = _chat
     lc.list_gigachat_models = lambda *a, **k: list(MODELS)

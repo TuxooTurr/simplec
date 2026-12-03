@@ -1,11 +1,13 @@
 """
 Универсальный LLM клиент.
 
-Встроенные провайдеры — три подключения GigaChat (GIGA_PROFILES): Giga Личный и Giga Corp
-(публичный API по ключу, отличаются scope) и Giga IFT (стенд по клиентскому сертификату).
-Остальные (DeepSeek, OpenAI, Gemini, Ollama и т.д.) подключаются пользователем
-в настройках как chat/completions-compatible endpoint через API key или
-TLS/client certificate.
+С 04.12.2026 (решение владельца) провайдер один — локальный мост GigaCode (BRIDGE_ID): OpenAI-совместимый
+API на 127.0.0.1:GIGACODE_BRIDGE_PORT, ключ GIGACODE_BRIDGE_KEY — из ~/.simpletest/shark-corp.env, в интерфейсе
+его заводить не нужно. Любой другой id (в том числе сохранённый в браузере «gigachat») уходит в мост.
+
+Код прежних провайдеров сохранён и включается LLM_ONLY_BRIDGE = False: три подключения GigaChat
+(GIGA_PROFILES: Giga Личный и Giga Corp по ключу, Giga IFT по клиентскому сертификату) и пользовательские
+chat/completions-совместимые провайдеры из настроек.
 """
 
 import base64
@@ -158,9 +160,40 @@ def _reasoning_eats_completion_budget(model: str) -> bool:
     return model.strip().lower().startswith("qwen3.6")
 
 
+# ── Единственный провайдер — мост GigaCode ───────────────────────────────────
+LLM_ONLY_BRIDGE = True
+BRIDGE_ID = "gigacode"
+BRIDGE_NAME = "GigaCode (мост)"
+BRIDGE_DEFAULT_MODEL = "Qwen3.6-35B"          # как DEFAULT_MODEL в scripts/gigacode_bridge.py
+
+
+def bridge_config() -> dict:
+    """Мост как chat/completions-провайдер: адрес, ключ и модель — из окружения (shark-corp.env)."""
+    port = (os.getenv("GIGACODE_BRIDGE_PORT") or "8001").strip() or "8001"
+    return {
+        "id": BRIDGE_ID, "name": BRIDGE_NAME, "base_url": f"http://127.0.0.1:{port}/v1",
+        "model": (os.getenv("GIGACODE_BRIDGE_MODEL") or "").strip() or BRIDGE_DEFAULT_MODEL,
+        "auth_type": "api_key", "api_key": (os.getenv("GIGACODE_BRIDGE_KEY") or "").strip(),
+    }
+
+
+def bridge_status() -> dict:
+    cfg = bridge_config()
+    ready = bool(cfg["api_key"])
+    return {"id": BRIDGE_ID, "name": BRIDGE_NAME, "status": "ready" if ready else "no_key",
+            "message": "OK" if ready else "Не настроено: нет GIGACODE_BRIDGE_KEY в ~/.simpletest/shark-corp.env"}
+
+
+def resolve_provider(provider_id: str = "") -> str:
+    """Провайдер, который реально вызовется: при LLM_ONLY_BRIDGE — всегда мост."""
+    if LLM_ONLY_BRIDGE:
+        return BRIDGE_ID
+    return (provider_id or "gigachat").strip().lower()
+
+
 def _load_custom_providers() -> list[dict]:
     """Custom LLM providers from CUSTOM_LLM_PROVIDERS JSON env."""
-    if gigachat_only():
+    if gigachat_only() or LLM_ONLY_BRIDGE:
         return []
     raw = os.getenv("CUSTOM_LLM_PROVIDERS", "[]")
     try:
@@ -182,6 +215,8 @@ def _load_custom_providers() -> list[dict]:
 
 def _get_custom_provider(provider_id: str) -> dict | None:
     provider_id = provider_id.lower()
+    if provider_id == BRIDGE_ID:
+        return bridge_config()
     for cfg in _load_custom_providers():
         if str(cfg.get("id", "")).lower() == provider_id:
             return cfg
@@ -452,12 +487,12 @@ class LLMClient:
     BUILTIN_PROVIDERS = list(GIGA_PROFILES)
     SUPPORTED_PROVIDERS = BUILTIN_PROVIDERS
 
-    def __init__(self, provider: str = "gigachat", timeout: float | None = None):
+    def __init__(self, provider: str = "", timeout: float | None = None):
         """timeout — переопределение HTTP-таймаута клиента (сек). По умолчанию — старые
         значения per-provider (120с GigaChat / 180с custom). Используется, например,
         в model-bench: локальные/однопоточные модели могут быть заняты чужим запросом
         и отвечать заметно дольше обычного чата."""
-        self.provider = provider.lower()
+        self.provider = resolve_provider(provider)
         self.custom_config = None
         self._timeout_override = timeout
         if self.provider not in self.BUILTIN_PROVIDERS:
@@ -767,7 +802,12 @@ class LLMClient:
         """
         Returns: {"status": "green"|"yellow"|"red", "message": "..."}
         """
+        provider_id = resolve_provider(provider_id)
         try:
+            if provider_id == BRIDGE_ID:
+                status = bridge_status()
+                if status["status"] != "ready":
+                    return {"status": "red", "message": status["message"]}
             if provider_id in LLMClient.BUILTIN_PROVIDERS:
                 status = _builtin_status(provider_id)
                 if status["status"] != "ready":
@@ -807,6 +847,8 @@ class LLMClient:
         Returns built-in providers plus user-configured custom providers.
         Built-in providers are shown always with connection readiness.
         """
+        if LLM_ONLY_BRIDGE:
+            return [bridge_status()]
         providers = []
 
         for provider_id in GIGA_PROFILES:

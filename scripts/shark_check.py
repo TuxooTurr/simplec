@@ -107,12 +107,22 @@ def main() -> int:
         add("Вход в Shark", False, f"локальная учётка не вошла ({code})")
         return _finish(results)
 
-    # 3. Провайдер моста в «Настройки → LLM-провайдеры»
-    code, payload = _call("GET", f"{API}/api/settings/llm-providers", token=token)
-    providers = payload.get("providers", []) if code == 200 and isinstance(payload, dict) else []
+    # 3. Провайдер моста. С 04.12.2026 он встроенный (only_bridge): адрес и ключ — из shark-corp.env.
+    code, config = _call("GET", f"{API}/api/system/config", token=token)
+    bridge = config.get("bridge") if code == 200 and isinstance(config, dict) and config.get("only_bridge") else None
+    if bridge:
+        providers = [bridge] if bridge.get("configured") else []
+        if not providers:
+            add("LLM-провайдер моста", False, "нет ключа моста",
+                "Задайте GIGACODE_BRIDGE_KEY в ~/.simpletest/shark-corp.env и перезапустите bash scripts/restart.sh.")
+    else:
+        code, payload = _call("GET", f"{API}/api/settings/llm-providers", token=token)
+        providers = payload.get("providers", []) if code == 200 and isinstance(payload, dict) else []
     marks = (f"127.0.0.1:{port}", f"localhost:{port}")
     bridge_providers = [p for p in providers if any(m in str(p.get("base_url", "")) for m in marks)]
-    if not bridge_providers:
+    if bridge and not providers:
+        pass
+    elif not bridge_providers:
         add("LLM-провайдер моста", False, "в настройках нет провайдера с адресом моста",
             f"Настройки → LLM-провайдеры → совместимый: base URL http://127.0.0.1:{port}/v1, ключ = GIGACODE_BRIDGE_KEY.")
     elif args.skip_llm:

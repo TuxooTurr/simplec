@@ -4,6 +4,12 @@ import pytest
 from agents import llm_client as lc
 
 
+@pytest.fixture(autouse=True)
+def _all_providers(monkeypatch):
+    """Код прежних провайдеров сохранён (LLM_ONLY_BRIDGE = False возвращает его) — проверяем его в этом режиме."""
+    monkeypatch.setattr(lc, "LLM_ONLY_BRIDGE", False)
+
+
 class _Resp:
     def raise_for_status(self): pass
     def json(self):

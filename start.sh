@@ -89,8 +89,8 @@ for port in map(int, sys.argv[1:]):
             listener.listen()
     except OSError:
         raise SystemExit(
-            f"Порт {port} занят: Shark уже запущен другим способом. "
-            "Остановите ту фоновую задачу (bash start.sh) и дальше запускайте только bash scripts/restart.sh."
+            f"Порт {port} занят. Запускайте Shark через bash scripts/restart.sh — он сам остановит старые процессы "
+            "Shark (в том числе из прежней папки проекта); чужой процесс на порту остановите вручную."
         )
 PYPORTS
 }

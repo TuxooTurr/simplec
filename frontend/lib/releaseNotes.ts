@@ -50,6 +50,28 @@ export interface Release {
 
 export const RELEASES: Release[] = [
   {
+    id: "2026-12-04-shark-bridge-only-ports-idna",
+    version: "2.012.04",
+    date: "4 декабря 2026",
+    title: "Только мост GigaCode, запуск после обновления папки",
+    summary: "LLM-провайдер один — мост GigaCode, настраивать его в интерфейсе не нужно; restart.sh сам останавливает старые процессы Shark на портах; установка зависимостей больше не падает на конфликте idna.",
+    sections: [
+      { area: "LLM", subtitle: "Провайдеры", entries: [
+        { kind: "improved", title: "Один провайдер — мост GigaCode", text: "В «Статусе LLM» и настройках остался только мост GigaCode. Адрес, ключ и модель Shark берёт из ~/.simpletest/shark-corp.env — после замены папки проекта мост не пропадает.",
+          points: [
+            "Ключ — GIGACODE_BRIDGE_KEY, порт — GIGACODE_BRIDGE_PORT (по умолчанию 8001), модель — GIGACODE_BRIDGE_MODEL (по умолчанию Qwen3.6-35B).",
+            "«Настройки → LLM-провайдеры» показывают статус моста и кнопку «Проверить».",
+          ],
+          before: "GigaChat Личный, Corp, IFT и провайдеры, заведённые вручную",
+          after: "Только GigaCode (мост)" },
+      ] },
+      { area: "Запуск", subtitle: "bash scripts/restart.sh", entries: [
+        { kind: "fixed", title: "Порты 8000 и 8001 после обновления папки", text: "Если заменить папку проекта, процессы Shark из прежней папки держали порты, и запуск падал. Теперь restart.sh останавливает их сам; чужую программу на порту не трогает и называет её." },
+        { kind: "fixed", title: "Установка зависимостей", text: "idna закреплена на 3.20 — совместимо с httpx2 2.13.1; pip больше не падает на конфликте до старта служб." },
+      ] },
+    ],
+  },
+  {
     id: "2026-12-03-shark-zephyr-apply-folders",
     version: "2.012.03",
     date: "3 декабря 2026",

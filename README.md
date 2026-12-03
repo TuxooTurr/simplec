@@ -54,7 +54,7 @@ npm run dev --prefix frontend -- --hostname 127.0.0.1 --port 3000
 
 ## Настройки и корпоративный запуск
 
-Подключения редактируются в `/settings`. GigaChat поддерживает профили Личный, Corp и IFT; другие модели добавляются как chat/completions-compatible подключения. Для готовых пресетов (DeepSeek, Kimi, OpenAI и др.) достаточно вставить API-ключ. Kimi: ключ — platform.kimi.ai/console/api-keys, API — `https://api.moonshot.ai/v1`; модели K3 всегда рассуждают, поэтому Shark не передаёт им `temperature` и лимит токенов, а таймаут ответа — 10 минут. При `GIGACHAT_ONLY=1` сторонние провайдеры отключены.
+Подключения редактируются в `/settings`. LLM-провайдер один — локальный мост GigaCode: ключ, порт и модель задаются в `~/.simpletest/shark-corp.env` (`GIGACODE_BRIDGE_KEY`, `GIGACODE_BRIDGE_PORT`, `GIGACODE_BRIDGE_MODEL`), в интерфейсе его заводить не нужно. Ниже — прежний режим (`LLM_ONLY_BRIDGE = False` в `agents/llm_client.py`): GigaChat поддерживает профили Личный, Corp и IFT; другие модели добавляются как chat/completions-compatible подключения. Для готовых пресетов (DeepSeek, Kimi, OpenAI и др.) достаточно вставить API-ключ. Kimi: ключ — platform.kimi.ai/console/api-keys, API — `https://api.moonshot.ai/v1`; модели K3 всегда рассуждают, поэтому Shark не передаёт им `temperature` и лимит токенов, а таймаут ответа — 10 минут. При `GIGACHAT_ONLY=1` сторонние провайдеры отключены.
 
 [Инструкция корпоративного запуска](docs/gigacode-launch.md) содержит готовую просьбу ГигаКоду, порядок установки PVS, внешнюю конфигурацию, диагностику и приёмку. Шаблон — `config/corporate.env.example`. Проверка окружения без обращения в корпоративную сеть:
 

@@ -61,7 +61,7 @@ interface WorkspaceCtx {
 }
 
 const WorkspaceContext = createContext<WorkspaceCtx>({
-  provider: "gigachat",
+  provider: "gigacode",
   setProvider: () => {},
   providerStatuses: null,
   setProviderStatuses: () => {},
@@ -82,7 +82,7 @@ const WorkspaceContext = createContext<WorkspaceCtx>({
 });
 
 export function WorkspaceProvider({ children }: { children: ReactNode }) {
-  const [provider, setProvider] = useState("gigachat");
+  const [provider, setProvider] = useState("gigacode");
   const [providerStatuses, setProviderStatuses] = useState<Record<string, "green" | "yellow" | "red"> | null>(null);
   const [rightSection, setRightSection] = useState<SectionId | null>(null);
   const [activePane, setActivePane] = useState<"left" | "right">("left");

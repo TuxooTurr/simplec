@@ -54,7 +54,10 @@ export async function getStats(): Promise<Record<string, number>> {
   return fetchJson("/api/system/stats");
 }
 
-export async function getSystemConfig(): Promise<{ gigachat_only: boolean }> {
+/** Мост GigaCode — единственный провайдер (only_bridge): адрес и модель из shark-corp.env, ключ не отдаётся. */
+export interface BridgeInfo { id: string; name: string; base_url: string; model: string; configured: boolean }
+
+export async function getSystemConfig(): Promise<{ gigachat_only: boolean; only_bridge?: boolean; bridge?: BridgeInfo }> {
   return fetchJson("/api/system/config");
 }
 

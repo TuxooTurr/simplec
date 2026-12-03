@@ -68,6 +68,123 @@ def _finish_child(child: subprocess.Popen) -> None:
     child.wait()
 
 
+# ── Старые процессы на портах Shark ──────────────────────────────────────────
+#
+# Сессию ведёт блокировка в .work/shark-runtime этой папки. Скачали новую версию и заменили папку — блокировки нет,
+# а API (8000), мост (8001) и фронт (3000) из прежней папки живы и держат порты: start.sh падал с «Порт занят».
+# Перед запуском и при stop гасим их. Трогаем только процессы Shark (по командной строке процесса или его
+# родителя: uvicorn --reload слушает порт из дочернего процесса); чужой процесс на порту — не трогаем, сообщаем.
+
+SHARK_MARKERS = ("backend.main:app", "gigacode_bridge", "start-gigacode-bridge", "next-server", "next dev",
+                 "next/dist/bin/next", "start-server.js")
+
+
+def is_shark_command(command: str) -> bool:
+    return any(marker in command for marker in SHARK_MARKERS)
+
+
+def _env_file_value(name: str) -> str:
+    """Значение из SHARK_ENV_FILE или ~/.simpletest/shark-corp.env (без зависимостей: start.sh ещё не ставил пакеты)."""
+    path = Path(os.getenv("SHARK_ENV_FILE", "").strip() or Path.home() / ".simpletest" / "shark-corp.env").expanduser()
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return ""
+    for line in lines:
+        key, sep, value = line.strip().removeprefix("export ").partition("=")
+        if sep and key.strip() == name:
+            return value.strip().strip("\"'")
+    return ""
+
+
+def shark_ports() -> list[int]:
+    bridge = os.getenv("GIGACODE_BRIDGE_PORT", "").strip() or _env_file_value("GIGACODE_BRIDGE_PORT") or "8001"
+    try:
+        bridge_port = int(bridge)
+    except ValueError:
+        bridge_port = 8001
+    return list(dict.fromkeys([8000, bridge_port, 3000]))
+
+
+def _run(*cmd: str) -> str:
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def _listeners(port: int) -> list[int]:
+    out = _run("lsof", "-nP", "-t", f"-iTCP:{port}", "-sTCP:LISTEN")
+    return sorted({int(x) for x in out.split() if x.isdigit()})
+
+
+def _command(pid: int) -> str:
+    return _run("ps", "-o", "command=", "-p", str(pid)).strip()
+
+
+def _parent(pid: int) -> int:
+    out = _run("ps", "-o", "ppid=", "-p", str(pid)).strip()
+    return int(out) if out.isdigit() else 0
+
+
+def _is_shark_pid(pid: int) -> bool:
+    if is_shark_command(_command(pid)):
+        return True
+    parent = _parent(pid)
+    return parent > 1 and is_shark_command(_command(parent))
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def free_ports(ports: list[int], wait: float = 10.0) -> list[str]:
+    """Гасит процессы Shark, которые слушают ports. Возвращает порты, занятые чужими процессами (их не трогаем)."""
+    busy: list[str] = []
+    for port in ports:
+        pids = _listeners(port)
+        if not pids:
+            continue
+        foreign = [pid for pid in pids if not _is_shark_pid(pid)]
+        if foreign:
+            busy.append(f"порт {port}: {', '.join(f'{pid} ({_command(pid)[:80]})' for pid in foreign)}")
+            continue
+        print(f"Порт {port} занят старым процессом Shark (PID {', '.join(map(str, pids))}) — останавливаю.", flush=True)
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline and any(_alive(pid) for pid in pids):
+            time.sleep(0.2)
+        for pid in pids:
+            if _alive(pid):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and _listeners(port):
+            time.sleep(0.2)
+    return busy
+
+
+def _release_ports() -> bool:
+    if os.getenv("SHARK_KEEP_PORTS", "").strip().lower() in ("1", "true", "yes"):
+        return True                     # тесты и особые случаи: порты не трогаем
+    busy = free_ports(shark_ports())
+    if busy:
+        print("Порты заняты не Shark — их не трогаю, освободите вручную:\n  " + "\n  ".join(busy), file=sys.stderr)
+    return not busy
+
+
 def _check(*extra: str) -> int:
     """Статусы моста, API, фронта, LLM-провайдера моста и PVS — тем же Python, без curl/ps."""
     script = ROOT / "scripts" / "shark_check.py"
@@ -149,9 +266,13 @@ def main() -> int:
             return 0 if running else 1
         if not _stop():
             return 1
+        # Процессы Shark из прежней папки (после замены проекта) этой сессией не учтены — гасим по портам.
+        ports_free = _release_ports()
         if args.action == "stop":
             print("Сессия Shark остановлена.")
-            return 0
+            return 0 if ports_free else 1
+        if not ports_free:
+            return 1
         return _start(args.bridge or "", not args.no_check)
 
 

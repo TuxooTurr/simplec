@@ -75,7 +75,7 @@ def test_release_overlay_preserves_existing_runtime_and_provider_database(tmp_pa
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Фоновый режим рассчитан на macOS/Linux")
-def test_detached_restart_survives_the_cli_and_stops_only_its_session(tmp_path):
+def test_detached_restart_survives_the_cli_and_stops_only_its_session(tmp_path, monkeypatch):
     scripts = tmp_path / "scripts"
     scripts.mkdir()
     shutil.copyfile(ROOT / "scripts/shark_runtime.py", scripts / "shark_runtime.py")
@@ -86,6 +86,8 @@ def test_detached_restart_survives_the_cli_and_stops_only_its_session(tmp_path):
         'while :; do sleep 0.2; done\n'
     )
     command = [sys.executable, str(scripts / "shark_runtime.py")]
+    # Порты 8000/8001/3000 не трогаем: на машине может работать настоящий Shark.
+    monkeypatch.setenv("SHARK_KEEP_PORTS", "1")
     try:
         subprocess.run(command, check=True, capture_output=True, timeout=10)
         assert "готов" in subprocess.check_output([*command, "status"], text=True)

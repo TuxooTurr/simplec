@@ -816,6 +816,10 @@ def create_defect(body: CreateDefectBody, db: Session = Depends(get_db)) -> dict
     is_sber911 = body.project.strip().upper() == JC.PROJECT_KEY
 
     cfg = _load_cfg(db)
+    link_key = body.link_key.strip().upper()
+    if link_key:
+        # Стори проверяем до создания: опечатка в ключе не должна оставить в Jira дефект без привязки.
+        check_link_target(cfg, link_key)
     issuetype = body.issuetype.strip() or cfg["issuetype"]
     type_name = issuetype.casefold()
     is_defect = type_name in ("дефект", "bug", "баг", "ошибка") or (
@@ -955,11 +959,32 @@ def create_defect(body: CreateDefectBody, db: Session = Depends(get_db)) -> dict
     if key and refs:
         _ensure_reference_fields(cfg, key, resolved, refs, warnings)
 
-    if key and body.link_key.strip():
-        link_issue(cfg, key, body.link_key.strip().upper(), warnings)
+    if key and link_key:
+        link_issue(cfg, key, link_key, warnings)
 
     return {"status": "created", "key": key, "url": f"{cfg['base_url']}/browse/{key}",
             "warnings": warnings}
+
+
+_ISSUE_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*-\d+$")
+_EPIC_TYPES = {"epic", "эпик"}
+
+
+def check_link_target(cfg: dict, key: str) -> str:
+    """Задача, к которой привяжется дефект (стори): ключ в формате Jira, задача существует и это не эпик
+    (эпик — через Epic Link, режим «Эпик»). Возвращает её тип. Нет задачи — 400, дефект не создаётся."""
+    if not _ISSUE_KEY_RE.match(key):
+        raise HTTPException(400, f"«{key}» — не ключ задачи Jira (пример: SBER911-12345)")
+    try:
+        found = _jira_request(cfg, "GET", f"/rest/api/2/issue/{key}", params={"fields": "issuetype,summary"})
+    except HTTPException as e:
+        if e.status_code == 404:
+            raise HTTPException(400, f"Задача {key} не найдена в Jira или недоступна — дефект не создан. Проверьте ключ стори.")
+        raise
+    type_name = str(((found.get("fields") or {}).get("issuetype") or {}).get("name") or "")
+    if type_name.casefold() in _EPIC_TYPES:
+        raise HTTPException(400, f"{key} — эпик. Чтобы привязать к эпику, выберите «Эпик»: он пишется в Epic Link.")
+    return type_name
 
 
 # Предпочтительные типы связи: «Relates» (в русской Jira — «Связано»/«Связь»). Нет такого — первый из списка Jira.

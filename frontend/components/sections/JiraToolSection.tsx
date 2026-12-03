@@ -113,6 +113,8 @@ const ZOOM_KEY = "st_jira_zoom";
 const historyCache: { items: Record<string, IssueHistory> } = { items: {} };
 /** Последний открытый список — с него раздел и открывается (не с первого в колонке). */
 const LAST_LIST_KEY = "st_jira_last_list";
+/** Поле черновика Shark: стори, с которой задача свяжется при отправке в Jira (в Jira такого поля нет). */
+const DRAFT_STORY = "st_story";
 
 function shortName(name: string): string {
   const words = name.replace(/[^\p{L}\p{N}\s]/gu, " ").split(/\s+/).filter(Boolean);
@@ -784,6 +786,8 @@ export default function JiraToolSection() {
   const formFields = (d: IssueDraft) => ({
     summary: d.summary, description: d.description, issuetype: d.type, priority: d.priority || null,
     components: d.components, labels: d.labels, [epicLinkId()]: d.epicKey || null,
+    // Стори черновика (режим «Стори» формы) — только в Shark; в Jira уходит связью при отправке.
+    ...(d.storyKey ? { [DRAFT_STORY]: d.storyKey } : {}),
   });
 
   /**
@@ -824,6 +828,7 @@ export default function JiraToolSection() {
     priority: String(i.fields.priority ?? ""),
     labels: Array.isArray(i.fields.labels) ? i.fields.labels : [],
     epicKey: String(i.fields[epicLinkId()] ?? ""),
+    storyKey: String(i.fields[DRAFT_STORY] ?? ""),
     components: Array.isArray(i.fields.components) ? i.fields.components : [],
     standType: "",
     participantId: list?.assignees[i.key] ?? "",
@@ -865,6 +870,7 @@ export default function JiraToolSection() {
     const epicKey = epic ? issue.key : String(issue.fields[epicLinkId()] ?? "");
     openForm(control => (
       <IssueFormModal control={control} jiraOnly project={projectKeyOfIssue(issue.key)} participants={state.participants}
+        // Эпик — режим «Эпик» с ним; стори и прочее — режим «Стори» с этой задачей (эпик стори остаётся в поле на случай переключения).
         prefill={{ type: "Дефект", epicKey }}
         linkTo={epic ? undefined : { key: issue.key, summary: String(issue.fields.summary ?? "") }}
         // Новый дефект — сразу в кэш (с Epic Link и связями), чтобы окно «Дефекты» и маркер в списке его показали.

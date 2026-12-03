@@ -33,6 +33,8 @@ export interface IssueDraft {
   priority: string;
   labels: string[];
   epicKey: string;
+  /** Стори, с которой задача свяжется в Jira (режим «Стори» вместо эпика). */
+  storyKey?: string;
   components: string[];
   standType: string;
   participantId: string;
@@ -42,6 +44,7 @@ export interface IssueDraft {
 }
 
 const GEN_IMAGE_RE = /\.(png|jpe?g)$/i;
+const ISSUE_KEY_RE = /^[A-Z][A-Z0-9_]*-\d+$/;
 // В «Требованиях (st)» бывают и ссылки на другие системы, например Figma.
 
 function withoutScreenshot(description: string, name: string): string {
@@ -79,7 +82,7 @@ export default function IssueFormModal({ control, project, participants, listNam
   epicNote?: ReactNode;
   /** Новая задача с заранее заполненными полями (например, дефект из упавшего шага в Zephyr Tool или к эпику). */
   prefill?: Partial<Pick<IssueDraft, "type" | "summary" | "description" | "priority" | "labels" | "epicKey">>;
-  /** Связать созданную в Jira задачу с этой (дефект к стори из окна «Дефекты»). */
+  /** Стори из окна «Дефекты»: форма открывается в режиме «Стори» с её ключом, после создания задача свяжется с ней. */
   linkTo?: { key: string; summary: string };
   /** Только создание в Jira: без списка Shark — ни галочки «Добавить в список», ни черновика. */
   jiraOnly?: boolean;
@@ -137,6 +140,16 @@ export default function IssueFormModal({ control, project, participants, listNam
   const [componentGenerated, setComponentGenerated] = useState(false);
   const [standType, setStandType] = useState(initial?.standType ?? "");
   const [epicKey, setEpicKey] = useState(initial?.epicKey ?? prefill?.epicKey ?? "");
+  /**
+   * К чему привязать: «Эпик» — Epic Link при создании; «Стори» — связь «Relates» со сторей сразу после создания
+   * (так дефект попадает в «Дефекты (st)» стори). Одно из двух. Эпик в режиме «Стори» не теряется — вернётся при
+   * переключении обратно. С epicChoices (роадмап AQA) эпик обязателен — переключателя нет.
+   */
+  const [bindTo, setBindTo] = useState<"epic" | "story">(initial?.storyKey || linkTo ? "story" : "epic");
+  const [storyKey, setStoryKey] = useState(initial?.storyKey ?? linkTo?.key ?? "");
+  const storyMode = !epicChoices && bindTo === "story";
+  const story = storyKey.trim().toUpperCase();
+  const storyInvalid = storyMode && !ISSUE_KEY_RE.test(story);
   const [participantId, setParticipantId] = useState(initial?.participantId ?? "");
   /**
    * Плановое начало и окончание (поля Jira «Плановое начало / окончание», как в «Трекинге AQA») и исполнитель из Jira —
@@ -330,7 +343,8 @@ export default function IssueFormModal({ control, project, participants, listNam
   };
 
   const draft = (): IssueDraft => ({
-    type, summary: summary.trim(), description, priority, labels, epicKey, components, standType: isDefect ? standType : "", participantId,
+    type, summary: summary.trim(), description, priority, labels, epicKey: storyMode ? "" : epicKey,
+    ...(storyMode ? { storyKey: story } : {}), components, standType: isDefect ? standType : "", participantId,
   });
 
   /* ── Создание в Jira: та же регистрация, что была у генератора дефектов ── */
@@ -338,9 +352,9 @@ export default function IssueFormModal({ control, project, participants, listNam
     setSending(true); setSendErr("");
     try {
       const res = await createJiraDefect({
-        project, summary: summary.trim(), description, priority, labels, epic_key: epicKey, components,
+        project, summary: summary.trim(), description, priority, labels, epic_key: storyMode ? "" : epicKey, components,
         assignee: "", ke: "", environment: "", stand_type: isDefect ? standType : "", issuetype: type,
-        ...(linkTo ? { link_key: linkTo.key } : {}),
+        ...(storyMode ? { link_key: story } : {}),
       });
       const warnings = [...res.warnings];
       // Все вложения — и у дефекта, и у задачи, с генерацией и без; скриншоты — под именем из описания.
@@ -444,11 +458,11 @@ export default function IssueFormModal({ control, project, participants, listNam
         e.preventDefault();
         addFiles(pasted);
       }}>
-        {(linkTo || prefill?.epicKey) && (
+        {(storyMode ? linkTo && story === linkTo.key : prefill?.epicKey) && (
           <p className="text-xs rounded-lg border border-primary/30 bg-primary/5 px-3 py-2 text-text-main">
-            {epicNote && !linkTo ? epicNote : linkTo
-              ? <>После создания в Jira {type.toLowerCase()} свяжется с <b>{linkTo.key}</b> {linkTo.summary && <>«{linkTo.summary}»</>} — и появится в её «Дефектах (st)».</>
-              : <>Эпик подставлен: <b>{prefill?.epicKey}</b> — {type.toLowerCase()} попадёт в «Дефекты (st)» эпика.</>}
+            {storyMode && linkTo
+              ? <>Стори подставлена: после создания в Jira {type.toLowerCase()} свяжется с <b>{linkTo.key}</b> {linkTo.summary && <>«{linkTo.summary}»</>} — и появится в её «Дефектах (st)».</>
+              : epicNote ?? <>Эпик подставлен: <b>{prefill?.epicKey}</b> — {type.toLowerCase()} попадёт в «Дефекты (st)» эпика.</>}
           </p>
         )}
         {/* Тип */}
@@ -578,8 +592,18 @@ export default function IssueFormModal({ control, project, participants, listNam
               </div>
               <div className="col-span-2">
                 <div className="flex items-center justify-between mb-1.5">
-                  <label htmlFor="if-epic" className="text-[11px] font-semibold uppercase tracking-wide text-text-muted">Эпик</label>
-                  {jiraReady && !epicChoices && (
+                  {epicChoices ? (
+                    <label htmlFor="if-epic" className="text-[11px] font-semibold uppercase tracking-wide text-text-muted">Эпик</label>
+                  ) : (
+                    <div className="flex items-center gap-0.5 rounded-lg border border-border-main p-0.5" role="radiogroup" aria-label="Привязать к эпику или стори">
+                      {([["epic", "Эпик", "Epic Link: задача попадёт в эпик"], ["story", "Стори", "Связь с историей: задача появится в «Дефектах (st)» стори"]] as const).map(([v, text, hint]) => (
+                        <button key={v} type="button" role="radio" aria-checked={bindTo === v} disabled={busy} onClick={() => setBindTo(v)} title={hint}
+                          className={`rounded-md px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-wide transition-colors
+                            ${bindTo === v ? "bg-primary text-white" : "text-text-muted hover:text-text-main"}`}>{text}</button>
+                      ))}
+                    </div>
+                  )}
+                  {jiraReady && !epicChoices && !storyMode && (
                     <button type="button" onClick={loadEpics} disabled={epicsLoading}
                       title="Выгрузить список эпиков из Jira заново"
                       className="flex items-center gap-1 text-[11px] text-primary hover:underline disabled:opacity-50">
@@ -593,6 +617,16 @@ export default function IssueFormModal({ control, project, participants, listNam
                     <option value="">— выберите эпик —</option>
                     {epicChoices.map(e => <option key={e.key} value={e.key}>{e.summary ? `${e.key} · ${e.summary}` : e.key}</option>)}
                   </select>
+                ) : storyMode ? (
+                  <>
+                    <input id="if-story" value={storyKey} onChange={e => setStoryKey(e.target.value)} disabled={busy}
+                      placeholder={`${project || "SBER911"}-12345`} aria-label="Ключ стори" aria-invalid={!!story && storyInvalid}
+                      className={`${INPUT} font-mono uppercase`} />
+                    <p className={`mt-1 text-[11px] ${story && storyInvalid ? "text-red-600 dark:text-red-400" : "text-text-muted"}`}>
+                      {story && storyInvalid ? "Ключ задачи Jira — вида SBER911-12345"
+                        : "После создания в Jira задача свяжется со стори (Relates) и появится в её «Дефектах (st)». Epic Link не заполняется."}
+                    </p>
+                  </>
                 ) : (
                   <EpicPicker id="if-epic" value={epicKey} options={epicOptions} onChange={changeEpic}
                     loading={epicsLoading} loadedAt={epicsCache ? formatLoadedAt(epicsCache.loadedAt) : null}
@@ -645,11 +679,11 @@ export default function IssueFormModal({ control, project, participants, listNam
           <div className="ml-auto flex gap-2 flex-shrink-0">
             <button type="button" onClick={requestClose} className="px-3 py-2 rounded-lg border border-border-main text-sm text-text-muted hover:text-text-main">
               {sending || generating ? "Свернуть" : "Отмена"}</button>
-            {!jiraOnly && <button type="button" disabled={!summary.trim() || busy || (!initial && !addToList)} onClick={() => { onSave(draft()); onClose(); }}
+            {!jiraOnly && <button type="button" disabled={!summary.trim() || busy || storyInvalid || (!initial && !addToList)} onClick={() => { onSave(draft()); onClose(); }}
               title={!initial && !addToList ? "Черновик живёт только в списке — включите «Добавить в список»" : "Черновик в списке — в Jira не уходит"}
               className="px-3 py-2 rounded-lg border border-border-main text-sm text-text-main hover:bg-bg-subtle disabled:opacity-40">
               {initial ? "Сохранить черновик" : "Создать в Shark"}</button>}
-            <button type="button" disabled={!summary.trim() || !jiraReady || busy || createBlocked || (!!epicChoices && !epicKey) || (!!planStart && !!planEnd && planStart > planEnd)} onClick={sendToJira}
+            <button type="button" disabled={!summary.trim() || !jiraReady || busy || createBlocked || (!!epicChoices && !epicKey) || storyInvalid || (!!planStart && !!planEnd && planStart > planEnd)} onClick={sendToJira}
               title={jiraReady ? `Создать ${isDefect ? "дефект" : "задачу"} в Jira (${project})` : "Сначала подключите Jira"}
               className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-primary text-white text-sm font-semibold hover:opacity-90 disabled:opacity-40">
               {sending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />} {initial ? "Отправить в Jira" : "Создать в Jira"}

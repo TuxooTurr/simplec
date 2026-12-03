@@ -46,6 +46,7 @@ Shark — приложение для QA на FastAPI и Next.js. Обзор, з
 | График стендов и публикация | `backend/api/stands.py`, `agents/stand_sync.py`, `frontend/components/stands/` |
 | PVS / логи | `backend/api/mcp_logs.py`, `agents/logs_mcp.py`, `agents/log_assertions.py` |
 | Эфир | `backend/api/ether_connect.py`, `agents/ether_mcp.py`, `agents/ether_login.py` |
+| Проверка UI (SberBrowser DevTools MCP) | `backend/api/ui_check.py`, `agents/ui_check_*.py`, `db/ui_check_store.py`, [описание и подключение](docs/ui-check.md) |
 | Zephyr и AQA | `backend/api/zephyr.py`, `backend/api/aqa_tracking.py` |
 | Настройки и резервные копии | `backend/api/app_settings.py`, `backend/api/backup.py` |
 | Данные приложения | `db/paths.py`, `db/*_store.py`, `db/postgres.py`, `db/vector_store.py` |

@@ -16,6 +16,7 @@ import SettingsSection from "./sections/SettingsSection";
 import KafkaSection from "./sections/KafkaSection";
 import ModelBenchSection from "./sections/ModelBenchSection";
 import LogAnalyzerSection from "./sections/LogAnalyzerSection";
+import UiCheckSection from "./sections/UiCheckSection";
 
 export default function SectionRenderer() {
   const { rightSection, dragging } = useWorkspace();
@@ -58,6 +59,7 @@ export default function SectionRenderer() {
     stands:     <StandScheduleSection />,
     aqa:        <AqaTrackingSection />,
     logs:       <LogAnalyzerSection />,
+    ui_check:   <UiCheckSection />,
     kafka:      <KafkaSection />,
     metrics:    <MetricsSection />,
     event_generators: <EventGeneratorsSection />,

@@ -67,6 +67,7 @@ from backend.api import (
     revisor, autotests_gen, autotest_runs, app_settings,
     testdata, jobs, logs, mcp_logs, kafka_explorer, jira_defects, jira_views, jira_tool, zephyr, confluence, people, stands, backup, xlsx_export, model_bench, requirements,
     datagen, hub_tiles, incident_gen, corp_auth, aqa_tracking, tm_gen, dashboard, jira_edit, ether_connect, pixso,
+    ui_check,
 )
 
 # Веб-коннекторы (Playwright) и MCP-сервер для GigaCode временно отключены.
@@ -109,12 +110,14 @@ async def lifespan(app_: FastAPI):
     from agents import stand_sync
     await stand_sync.start()
     await dashboard.start()
+    ui_check.startup()
     yield
     # Shutdown: остановить все задачи
     await mcp_logs.stop_log_jobs()
     await stand_sync.stop()
     await dashboard.stop()
     await jira_edit.stop_jobs()
+    await ui_check.stop_jobs()
     from agents import ether_login
     await ether_login.shutdown()
     try:
@@ -236,6 +239,7 @@ app.include_router(requirements.router)
 app.include_router(incident_gen.router)
 app.include_router(corp_auth.router)
 app.include_router(aqa_tracking.router)
+app.include_router(ui_check.router)
 
 # Раздача Next.js static build (если собран)
 _FRONTEND_OUT = _ROOT / "frontend" / "out"

@@ -112,6 +112,16 @@ def answer(messages) -> str:
                        {"label": "Приоритет", "code_key": "priority", "placeholder": "P2", "field_type": "dropdown", "options": ["P1", "P2", "P3"]},
                        {"label": "Время возникновения", "code_key": "raised", "placeholder": "2026-11-23T10:00", "field_type": "datetime"}]},
             ensure_ascii=False)
+    if prompt.startswith("Ты — QA-инженер. Преврати"):          # черновик сценария «Проверки UI» (agents/ui_check_author.py)
+        return "```json\n" + json.dumps({"name": "Демо: поиск сборки", "description": "Черновик ИИ по материалу (мок).", "steps": [
+            {"action": "goto", "url": "/", "note": "Открыть главную"},
+            {"action": "wait_for", "text": "Главная", "expected": "Открыта главная"},
+            {"action": "click", "target": {"by": "text", "value": "Сборки", "role": "link"}, "note": "Перейти в «Сборки»"},
+            {"action": "fill", "target": {"by": "text", "value": "Поиск сборок"}, "value": "SimpleTest", "note": "Ввести имя"},
+            {"action": "press_key", "key": "Enter"},
+            {"action": "assert_text", "text": "Найдено", "expected": "Показаны результаты поиска"},
+            {"action": "todo", "note": "Войти под учётной записью оператора"},
+            {"action": "check"}]}, ensure_ascii=False) + "\n```"
     if "Выбери по входным данным один код слоя" in prompt:
         return (f"# [Fn][Карточка инцидента] Ошибка при сохранении{component}\n\n"
                 "## Описание\nКарточка не сохраняется.\n\n"

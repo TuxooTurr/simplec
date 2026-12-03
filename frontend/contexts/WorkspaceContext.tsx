@@ -20,6 +20,7 @@ export type SectionId =
   | "revisor"
   | "etalons"
   | "model_bench"
+  | "ui_check"
   | "settings";
 
 export interface BugPrefill {

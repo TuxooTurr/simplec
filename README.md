@@ -97,6 +97,7 @@ SHARK_MOCK=1 python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
 | [Главная и командная очередь](docs/dashboard.md) | Виджеты, общая обработка, ограничения опроса |
 | [PVS MCP](docs/pvs-mcp.md) | Логи, сертификаты, маппинг, таймауты и проверки из автотестов |
 | [Эфир MCP](docs/efir-mcp.md) | Единое SSO для чата/почты/встреч, отслеживание коллег/слов и лимиты |
+| [Проверка UI](docs/ui-check.md) | Smoke интерфейсов и ошибки API-методов в SberBrowser через MCP sberbro-devtools; подключение на корп-машине |
 | [График ИФТ/ПСИ](docs/stand-schedule.md) | Планирование и публикация в Confluence |
 | [Корпоративный CA](certs/README.md) | Сборка цепочки доверия для macOS |
 | [Правила тестовой модели](agents/tm_rules/rules.md) | Рабочий промпт генерации; [КЭ и сервисы](agents/tm_rules/ke-services.md), [шаблон QA-документа](agents/tm_rules/qa-doc-template.md) |

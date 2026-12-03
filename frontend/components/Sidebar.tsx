@@ -5,7 +5,7 @@ import { House } from "lucide-react";
 import { usePathname } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
 import BrandWord from "./BrandWord";
-import { Zap, BookOpen, LayoutList, BarChart2, Database, ScrollText, GripVertical, Eye, EyeOff, Check, Network, SplitSquareHorizontal, FlaskConical, CalendarDays, Activity, PanelLeftClose, PanelLeftOpen } from "lucide-react";
+import { Zap, BookOpen, LayoutList, BarChart2, Database, ScrollText, GripVertical, Eye, EyeOff, Check, Network, SplitSquareHorizontal, FlaskConical, CalendarDays, Activity, PanelLeftClose, PanelLeftOpen, MonitorCheck } from "lucide-react";
 import type { ComponentType } from "react";
 import LLMStatusBar from "./LLMStatusBar";
 import RunningAlertsIndicator from "./RunningAlertsIndicator";
@@ -31,6 +31,8 @@ const NAV: {
   { id: "aqa",         href: "/aqa",         label: "Трекинг AQA",             Icon: Activity },
   // Логи — анализатор на сценарии веб-коннектора. Пока коннекторы отключены (lib/features.ts) — скрыт.
   { id: "logs",        href: "/logs",        label: "Логи",                    Icon: ScrollText },
+  // Smoke интерфейсов и ошибки API-методов в SberBrowser через MCP sberbro-devtools (рабочее название).
+  { id: "ui_check",    href: "/ui-check",    label: "Проверка UI",             Icon: MonitorCheck },
   { id: "kafka",       href: "/kafka",       label: "Просмотр Kafka",          Icon: Network },
   // Хаб генераторов: Метрики ОД, ТКС, Jobs и папки алертов — плитками внутри.
   // Открыт всем: плитки Метрик и ТКС видит только суперюзер, алерты — по

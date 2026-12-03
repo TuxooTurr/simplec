@@ -21,6 +21,7 @@ const SECTION_LABELS: Record<string, string> = {
   stands: "График стендов",
   aqa: "Трекинг AQA",
   logs: "Логи",
+  "ui-check": "Проверка UI", ui_check: "Проверка UI",
   kafka: "Просмотр Kafka",
   "event-generators": "Генераторы событий", event_generators: "Генераторы событий",
   "model-bench": "Тестирование моделей LLM", model_bench: "Тестирование моделей LLM",

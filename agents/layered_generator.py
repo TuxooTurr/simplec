@@ -956,13 +956,18 @@ class LayeredGenerator:
                      system="", team="", domain="",
                      folder="Новая ТМ", crit_regress=False,
                      project_id=None, jira_version=None, start_id=None,
-                     author_name="", author_tab_num=""):
+                     author_name="", author_tab_num="", extra_folders=()):
         from datetime import datetime, timedelta, timezone
 
         base_dt = datetime.now(timezone.utc)
         case_id = start_id or self._DEFAULT_START_ID
         xml_parts = []
         folders_seen: dict = {}
+        # Пустые папки, созданные человеком после генерации, — в дерево XML вместе с родителями.
+        for extra in extra_folders or ():
+            path = "/".join(part.strip() for part in (folder + "/" + extra).split("/") if part.strip())
+            if path:
+                self._add_folders(folders_seen, path)
 
         for i, case in enumerate(cases):
             priority = case.priority if case.priority in ("High", "Normal") else "Normal"

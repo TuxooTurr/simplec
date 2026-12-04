@@ -87,6 +87,8 @@ export interface TmSession {
   failed_stage: string | null;
   elapsed: number;
   created_at: string;
+  /** Пустые папки, созданные человеком после генерации (пути без корня «Новая ТМ»). */
+  extra_folders?: string[];
 }
 
 export interface TmStart {
@@ -115,6 +117,14 @@ export const tmRecheck = (id: string) => post<TmSession>(`/api/tm/sessions/${id}
 export const tmAccept = (id: string) => post<TmSession>(`/api/tm/sessions/${id}/accept`);
 export const tmRetry = (id: string) => post<TmSession>(`/api/tm/sessions/${id}/retry`);
 export const tmCancel = (id: string) => post<TmSession>(`/api/tm/sessions/${id}/cancel`);
+
+/** Правка папок принятого набора: create | rename | move | delete. Пути — без корня «Новая ТМ». */
+export type TmFolderOp =
+  | { op: "create"; parent: string; name: string }
+  | { op: "rename"; path: string; name: string }
+  | { op: "move"; to: string; cases: number[] }
+  | { op: "delete"; path: string };
+export const tmFolders = (id: string, op: TmFolderOp) => post<TmSession>(`/api/tm/sessions/${id}/folders`, op);
 
 export interface TmXml { files: { id: string; feature: string; task: string; xml: string }[]; xml: string }
 /** Готовый XML принятых наборов: файл на сессию и общий. Проект — тот же, что в Zephyr Tool. */

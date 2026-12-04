@@ -93,6 +93,8 @@ export type ModelCase = Omit<StagedCase, "target" | "error"> & {
   caseType?: string;
   /** Пользовательский сценарий из тестовой модели по этапам — папка между фичей и типом сценария. */
   scenario?: string;
+  /** Путь внутри папки фичи — как в XML набора (папки, которые человек правил после генерации). */
+  sub?: string;
   /** Ручное назначение при отправке. Пустой путь — корень проекта. */
   destination?: string;
   on: boolean;
@@ -107,11 +109,38 @@ export interface ModelGroup {
   folder: string;
   run: boolean;
   cases: ModelCase[];
+  /** Пустые папки, созданные человеком: без «/» в начале — внутри папки фичи, с «/» — путь от корня. */
+  extra?: string[];
 }
 
 /** Итоговая папка кейса. */
 export const casePath = (g: ModelGroup, c: ModelCase) =>
-  c.destination ?? (g.task ? cleanPath(`${g.folder}/${c.scenario ? `${c.scenario}/` : ""}${scenarioFolder(c.caseType)}`) : cleanPath(c.folder));
+  c.destination ?? (!g.task ? cleanPath(c.folder)
+    : c.sub !== undefined ? cleanPath(`${g.folder}/${c.sub}`)
+    : cleanPath(`${g.folder}/${c.scenario ? `${c.scenario}/` : ""}${scenarioFolder(c.caseType)}`));
+
+/** Пустые папки группы — полными путями. */
+export const extraPaths = (g: ModelGroup) =>
+  (g.extra ?? []).map(e => cleanPath(e.startsWith("/") ? e : `${g.folder}/${e}`)).filter(Boolean);
+
+/**
+ * Раскладка кейсов задачи по папкам из XML набора: путь внутри папки фичи — в sub (папку фичи можно сменить
+ * в предпросмотре), вне её — ручное назначение. Пустые папки XML (их создал человек) — в extra.
+ */
+export function xmlLayout(groupFolder: string, caseFolders: string[], xmlFolders: string[]) {
+  const root = cleanPath(groupFolder);
+  const rel = (path: string) => (root && inModelFolder(path, root) ? path.slice(root.length + 1) : null);
+  const cases = caseFolders.map(f => {
+    const path = cleanPath(f);
+    if (!path) return {};
+    const sub = rel(path);
+    return sub !== null && sub !== "" ? { sub } : { destination: path };
+  });
+  const used = caseFolders.map(cleanPath);
+  const extra = xmlFolders.map(cleanPath).filter(p => p && !used.some(u => inModelFolder(u, p)))
+    .map(p => rel(p) || p);
+  return { cases, extra };
+}
 
 export const inModelFolder = (path: string, folder: string) => path === folder || path.startsWith(folder + "/");
 
@@ -156,7 +185,12 @@ export function stagingOf(groups: ModelGroup[], sent: Record<string, string>, ex
       target: ensure(casePath(g, c)),
     });
   }
-  return { source: "Генерация по задачам", createdAt: new Date().toISOString(), folders, cases };
+  const keep: string[] = [];
+  if (!Object.keys(sent).length) for (const g of groups) for (const p of extraPaths(g)) {
+    const t = ensure(p);
+    if (t.kind === "new") keep.push(t.id);
+  }
+  return { source: "Генерация по задачам", createdAt: new Date().toISOString(), folders, cases, keep };
 }
 
 /** Узел дерева предпросмотра. */
@@ -166,6 +200,8 @@ export interface ModelNode {
   isNew: boolean;
   count: number;
   canMove: boolean;
+  /** Пустая папка, созданная человеком: создаётся в Zephyr и без кейсов. */
+  keep?: boolean;
   children: ModelNode[];
   cases: { group: ModelGroup; c: ModelCase }[];
 }
@@ -185,6 +221,9 @@ export function modelTree(groups: ModelGroup[], existing: Set<string> | null, se
     return node;
   }
   for (const path of existing ?? []) ensure(path);
+  if (!Object.keys(sent).length) for (const g of groups) for (const p of extraPaths(g)) {
+    for (let cur = p; cur; cur = cur.slice(0, cur.lastIndexOf("/"))) ensure(cur).keep = true;
+  }
   const lockedFolders = new Set<string>();
   for (const group of groups) for (const c of group.cases) {
     const path = casePath(group, c);
@@ -205,4 +244,4 @@ export function modelTree(groups: ModelGroup[], existing: Set<string> | null, se
 }
 
 /** Новых папок в раскладке: папка только со снятыми кейсами создана не будет. */
-export const newFolders = (nodes: ModelNode[]): number => nodes.reduce((n, x) => n + (x.isNew && x.count > 0 ? 1 : 0) + newFolders(x.children), 0);
+export const newFolders = (nodes: ModelNode[]): number => nodes.reduce((n, x) => n + (x.isNew && (x.count > 0 || x.keep) ? 1 : 0) + newFolders(x.children), 0);

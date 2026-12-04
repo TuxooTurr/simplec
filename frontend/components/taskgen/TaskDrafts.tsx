@@ -62,7 +62,7 @@ export default function TaskDrafts({ tasks, available, onChange }: { tasks: Task
                       <button type="button" className="p-0.5 hover:text-red-500" aria-label={"Убрать " + d.name} onClick={() => {
                         const docs = t.docs.filter(doc => doc.id !== d.id);
                         const dataPath = docs.find(doc => doc.dataPath.length)?.dataPath ?? [];
-                        patch(t.key, { docs, dataPath, feature: featureOf({ ...t, docs, dataPath }) });
+                        patch(t.key, { docs, dataPath, feature: t.feature.trim() && t.feature !== featureOf(t) ? t.feature : featureOf({ ...t, docs, dataPath }) });
                       }}><X className="w-3.5 h-3.5" /></button>
                     </li>)}
                   </ul>
@@ -71,7 +71,7 @@ export default function TaskDrafts({ tasks, available, onChange }: { tasks: Task
                     if (!item) return;
                     const docs = [...t.docs, item];
                     const dataPath = docs.find(doc => doc.dataPath.length)?.dataPath ?? [];
-                    patch(t.key, { docs, dataPath, feature: featureOf({ ...t, docs, dataPath }) });
+                    patch(t.key, { docs, dataPath, feature: t.feature.trim() && t.feature !== featureOf(t) ? t.feature : featureOf({ ...t, docs, dataPath }) });
                   }}>
                     <option value="">Добавить из «Данных»</option>
                     {available.filter(d => d.text.trim() && !t.docs.some(doc => doc.id === d.id)).map(d =>

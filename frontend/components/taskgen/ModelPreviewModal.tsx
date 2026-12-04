@@ -97,7 +97,7 @@ export default function ModelPreviewModal({ open, project, groups: initial, onCl
     const staging = stagingOf(groups, made, existing ?? undefined);
     setProgress({ done: 0, total: staging.cases.length });
     try {
-      if (staging.cases.length) {
+      if (staging.cases.length || staging.keep?.length) {
         const r = await applyStaging(project, staging, (part, done, total) => {
           for (const x of part.results) if (x.key) made[x.id] = x.key;
           setSent({ ...made });

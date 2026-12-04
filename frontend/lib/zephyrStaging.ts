@@ -36,7 +36,11 @@ export interface StagedCase {
   error?: string;
 }
 
-export interface Staging { source: string; createdAt: string; folders: StagedFolder[]; cases: StagedCase[] }
+export interface Staging {
+  source: string; createdAt: string; folders: StagedFolder[]; cases: StagedCase[];
+  /** Новые папки, которые создаются и без кейсов (пустые папки набора ТМ). Черновик Zephyr Tool их не задаёт. */
+  keep?: string[];
+}
 
 export interface ParsedCase extends Omit<StagedCase, "target" | "error"> { folder: string }
 
@@ -147,6 +151,11 @@ const sendApply = (body: unknown) => fetchJson<ApplyResult>("/api/zephyr/apply",
 export async function applyStaging(project: string, s: Staging, onChunk: (r: ApplyResult, done: number, total: number) => void,
                                    cancelled: () => boolean = () => false): Promise<ApplyResult> {
   const used = usedFolders(s);
+  for (let id of s.keep ?? []) for (let g = 0; id && g < 50; g++) {
+    used.add(id);
+    const f = s.folders.find(x => x.id === id);
+    id = f && f.parent.kind === "new" ? f.parent.id : "";
+  }
   const folders = s.folders.filter(f => used.has(f.id)).map(f => folderPath(s, f.id));
   const total: ApplyResult = { createdFolders: [], folderErrors: {}, results: [], created: 0, failed: 0 };
   const head = await sendApply({ project, folders, cases: [] });

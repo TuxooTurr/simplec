@@ -6,6 +6,7 @@ import {
   Send, ShieldCheck, Sparkles, StopCircle, Trash2, Wrench,
 } from "lucide-react";
 import NotionRenderer from "@/components/NotionRenderer";
+import FolderEditor from "./FolderEditor";
 import PlaceEditor from "./PlaceEditor";
 import { useTmGen } from "@/contexts/TmGenContext";
 import { SCENARIO_TYPES, TM_RUNNING, TM_STATUS_LABEL, tmStep, type TmPlan, type TmRow, type TmSession } from "@/lib/tmApi";
@@ -376,6 +377,7 @@ export default function StagePanel({ session: s, onOpenCases, xml }: { session: 
           {xml.error && <p className="text-sm text-red-500">{xml.error}</p>}
         </div>
       )}
+      {s.status === "done" && <FolderEditor s={s} />}
       {(s.status === "error" || s.status === "cancelled") && (
         <div className="flex items-center gap-3 rounded-xl border border-red-500/30 bg-red-500/5 p-4">
           <AlertCircle className="h-5 w-5 flex-shrink-0 text-red-500" />

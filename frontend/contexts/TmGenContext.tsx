@@ -9,8 +9,8 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { notify, onPage } from "@/lib/notifications";
 import {
-  TM_RUNNING, tmAccept, tmApprove, tmCancel, tmFix, tmGet, tmRecheck, tmRetry, tmStart,
-  type TmPlan, type TmSession, type TmStart, type TmStatus,
+  TM_RUNNING, tmAccept, tmApprove, tmCancel, tmFix, tmGet, tmRecheck, tmRetry, tmStart, tmFolders,
+  type TmFolderOp, type TmPlan, type TmSession, type TmStart, type TmStatus,
 } from "@/lib/tmApi";
 
 const KEY = "st_tm_gen";
@@ -31,6 +31,7 @@ interface Ctx {
   accept: (id: string) => Promise<void>;
   retry: (id: string) => Promise<void>;
   cancel: (id: string) => Promise<void>;
+  editFolders: (id: string, op: TmFolderOp) => Promise<void>;
   clear: () => void;
   error: string;
 }
@@ -128,6 +129,7 @@ export function TmGenProvider({ children }: { children: ReactNode }) {
     accept: id => wrap(() => tmAccept(id)),
     retry: id => wrap(() => tmRetry(id)),
     cancel: id => wrap(() => tmCancel(id)),
+    editFolders: (id, op) => wrap(() => tmFolders(id, op)),
     clear: () => { setIds([]); setActiveId(null); setError(""); },
     error,
   };

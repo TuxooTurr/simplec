@@ -230,7 +230,9 @@ async def _do_fix(sid: str):
         row = next((r for r in s["plan"]["scenarios"] if r["id"] == (target or {}).get("plan_id")), {})
         new = tm.set_service_metadata(new, row, s.get("service_index") or {}, s.get("microservices") or [])
         if target:
-            cases[cases.index(target)] = {**new, "plan_id": target.get("plan_id", "")}
+            # Папки набора правил человек — исправленный кейс остаётся там, куда его положили.
+            keep = {"folder": target["folder"]} if s.get("folders_edited") and target.get("folder") else {}
+            cases[cases.index(target)] = {**new, "plan_id": target.get("plan_id", ""), **keep}
         else:
             cases.append(new)
         ids = {r["id"] for r in rs}
@@ -283,7 +285,11 @@ async def start(body: StartBody, user=Depends(require_user)) -> dict:
         current = folders[selected]
         place.insert(0, current["name"].replace("/", "-"))
         selected = current["parent_id"]
-    feature = place[-1] if place else body.feature
+    # Название фичи — как его задал человек (можно своё, даже если документ выбран из «Данных»): оно идёт в имена
+    # кейсов. Блок и раздел — из дерева «Данных»; последний уровень места — папка фичи, она получает то же название.
+    feature = body.feature.strip() or (place[-1] if place else "")
+    if place and feature:
+        place[-1] = feature.replace("/", "-")
     req = sanitize_input(body.requirement)
     if req.get("blocked"):
         raise HTTPException(status_code=422, detail="Входные данные не прошли проверку безопасности")
@@ -403,6 +409,32 @@ def cancel(sid: str) -> dict:
                 error="Остановлено", progress=None)
 
 
+class FolderOp(BaseModel):
+    op: str = Field(pattern="^(create|rename|move|delete)$")
+    path: str = Field(default="", max_length=1000)     # rename, delete
+    parent: str = Field(default="", max_length=1000)   # create; пусто — в корне «Новая ТМ»
+    name: str = Field(default="", max_length=150)      # create, rename
+    to: str = Field(default="", max_length=1000)       # move
+    cases: list[int] = Field(default_factory=list, max_length=500)
+
+
+@router.post("/api/tm/sessions/{sid}/folders")
+def edit_folders(sid: str, body: FolderOp) -> dict:
+    """Папки принятого набора до выгрузки: создать, переименовать, переложить кейсы, удалить пустую.
+    Правка сохраняется в сессии — по ней собираются и XML, и отправка в Zephyr."""
+    from agents import tm_pipeline as tm
+    s = _get(sid)
+    if s.get("status") != "done":
+        raise HTTPException(status_code=409, detail="Папки правятся у принятого набора")
+    try:
+        cases, extra, place = tm.apply_folder_op(s.get("cases") or [], s.get("extra_folders") or [],
+                                                 s.get("place") or [], body.model_dump())
+    except tm.FolderError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    plan = {**s["plan"], "place": place} if s.get("plan") else s.get("plan")
+    return _upd(sid, cases=cases, extra_folders=extra, place=place, plan=plan, folders_edited=True)
+
+
 # ── Готовый XML ─────────────────────────────────────────────────────────────
 
 TEAM = "Базовые сервисы (00G10021)"   # команда из вводных методики; АС, домен, крит и папка — у каждого кейса свои
@@ -423,7 +455,7 @@ def build_xml(body: XmlBody) -> dict:
     from backend.api.generation import _dict_to_tc
     project = (body.project or "SBER911").strip().upper()
     gen = LayeredGenerator(None)
-    files, all_cases = [], []
+    files, all_cases, all_extra = [], [], []
     for sid in body.ids:
         s = _get(sid)
         if s.get("status") != "done":
@@ -435,9 +467,11 @@ def build_xml(body: XmlBody) -> dict:
         cases = [_dict_to_tc(c) for c in raw]
         if not cases:
             continue
-        xml = gen.cases_to_xml(cases, project=project, team=TEAM, folder=ROOT)
+        extra = s.get("extra_folders") or []
+        xml = gen.cases_to_xml(cases, project=project, team=TEAM, folder=ROOT, extra_folders=extra)
+        all_extra.extend(extra)
         files.append({"id": sid, "feature": s.get("feature", ""), "task": (s.get("task") or {}).get("key", ""), "xml": xml})
         all_cases.extend(cases)
     if not all_cases:
         raise HTTPException(status_code=422, detail="В наборах нет кейсов")
-    return {"files": files, "xml": files[0]["xml"] if len(files) == 1 else gen.cases_to_xml(all_cases, project=project, team=TEAM, folder=ROOT)}
+    return {"files": files, "xml": files[0]["xml"] if len(files) == 1 else gen.cases_to_xml(all_cases, project=project, team=TEAM, folder=ROOT, extra_folders=all_extra)}

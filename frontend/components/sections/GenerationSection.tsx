@@ -29,7 +29,7 @@ import {
   type GenSessionSummary, type GenSession, type TestDataConnection, type Requirement, type ReqFolder,
 } from "@/lib/api";
 import { useSplitView, useWorkspace } from "@/contexts/WorkspaceContext";
-import { dataFolderPath, featureOf, modelFolder, taskSource, type ModelGroup, type TaskDraft, type TaskFile, type TaskJob, type TaskPick } from "@/lib/taskModel";
+import { dataFolderPath, featureOf, modelFolder, taskSource, xmlLayout, type ModelGroup, type TaskDraft, type TaskFile, type TaskJob, type TaskPick } from "@/lib/taskModel";
 import { parseZephyrXml } from "@/lib/zephyrStaging";
 import { RefreshIcon } from "@/components/ui/RefreshButton";
 
@@ -340,7 +340,7 @@ export default function GenerationSection() {
     });
     if (!pickedDocs.has(d.id) && !featureName.trim()) {
       const path = dataFolderPath(dataFolders, d.folder_id);
-      setFeatureName((d.feature || path[path.length - 1] || d.name).trim());
+      setFeatureName((path[path.length - 1] || d.feature || d.name).trim());
     }
   };
 
@@ -418,10 +418,12 @@ export default function GenerationSection() {
     const [parsed, session] = await Promise.all([parseZephyrXml(xml), getGenSession(job.sessionId!)]);
     const types = new Map((session.cases as Case[] | undefined ?? []).map(c => [c.name, c.case_type]));
     const scenarios = new Map((session.cases as (Case & { scenario?: string })[] | undefined ?? []).map(c => [c.name, c.scenario]));
+    const folder = modelFolder(root, job.dataPath.length ? job.dataPath : [job.feature]);
+    // Папки — как в XML набора: там уже правки человека после генерации (переименования, перенос, новые папки).
+    const layout = xmlLayout(folder, parsed.cases.map(c => c.folder), parsed.folders);
     return {
-      id: job.key, task: { key: job.key, summary: job.summary }, reqNames: job.reqNames, run: true,
-      folder: modelFolder(root, job.dataPath.length ? job.dataPath : [job.feature]),
-      cases: parsed.cases.map((c, i) => ({ ...c, id: `${job.key}:${i}`, caseType: types.get(c.name), scenario: scenarios.get(c.name), on: true })),
+      id: job.key, task: { key: job.key, summary: job.summary }, reqNames: job.reqNames, run: true, folder, extra: layout.extra,
+      cases: parsed.cases.map((c, i) => ({ ...c, id: `${job.key}:${i}`, caseType: types.get(c.name), scenario: scenarios.get(c.name), on: true, ...layout.cases[i] })),
     };
   };
 
@@ -453,8 +455,9 @@ export default function GenerationSection() {
             reqNames: s.task.reqNames, dataPath: s.place, status: "done", sessionId: s.id, caseCount: s.cases.length };
           return taskGroup(job, f.xml, "Новая ТМ");
         }
-        return { id: f.id, reqNames: [], folder: "", run: false,
-          cases: (await parseZephyrXml(f.xml)).cases.map((c, i) => ({ ...c, id: `${f.id}:${i}`, on: true })) } as ModelGroup;
+        const parsed = await parseZephyrXml(f.xml);
+        return { id: f.id, reqNames: [], folder: "", run: false, extra: xmlLayout("", parsed.cases.map(c => c.folder), parsed.folders).extra,
+          cases: parsed.cases.map((c, i) => ({ ...c, id: `${f.id}:${i}`, on: true })) } as ModelGroup;
       }));
       setPreview({ project, groups });
     } catch (e) { setTmXmlErr((e as Error).message); }
@@ -712,7 +715,12 @@ export default function GenerationSection() {
                 )}
                 <p className="text-xs text-text-muted">
                   {chosenDocs.length
-                    ? <>Выбрано: {chosenDocs.length}. Место в модели — папка документа: <b className="font-medium text-text-main">{dataFolderPath(dataFolders, chosenDocs.find(d => d.folder_id)?.folder_id).join(" / ") || "не в папке — уточните на планировании"}</b></>
+                    ? <>Выбрано: {chosenDocs.length}. Место в модели — папка документа: <b className="font-medium text-text-main">{(() => {
+                      // Папка фичи получает введённое название (так же делает сервер при старте), блок и раздел — из «Данных».
+                      const path = dataFolderPath(dataFolders, chosenDocs.find(d => d.folder_id)?.folder_id);
+                      if (path.length && featureName.trim()) path[path.length - 1] = featureName.trim().replace(/\//g, "-");
+                      return path.join(" / ") || "не в папке — уточните на планировании";
+                    })()}</b></>
                     : "Отметьте документы — их текст уйдёт в генерацию, место в дереве возьмётся из папки документа."}
                 </p>
               </div>

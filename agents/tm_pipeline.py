@@ -488,3 +488,101 @@ def fix(llm, target: Optional[dict], remarks: list[dict], plan_: dict, requireme
                "type": _s(data.get("type"), 40) if _s(data.get("type"), 40) in TYPES else "Позитивные сценарии",
                "name": _s(data.get("name"), 120)}
     return _case_from(data, row, plan_["place"])
+
+
+# ── Папки принятого набора: правка человеком до XML и Zephyr ──────────────────
+# Пути — без корня «Новая ТМ» (он добавляется при сборке XML), уровни через «/». Пустые папки, созданные
+# человеком, хранятся отдельно (extra_folders) и попадают в XML и в Zephyr как есть.
+
+class FolderError(ValueError):
+    """Операцию с папкой выполнить нельзя: текст — для человека."""
+
+
+def folder_segment(value: Any) -> str:
+    """Имя одного уровня, как его ввёл человек: «/» → «-», лишние пробелы убраны, регистр не трогаем."""
+    name = re.sub(r"\s+", " ", _s(value, 150).replace("/", "-").replace("\\", "-")).strip()
+    if not name:
+        raise FolderError("Название папки не может быть пустым")
+    return name
+
+
+def folder_path(value: Any) -> str:
+    """Путь «А / Б» → «А/Б» без пустых уровней."""
+    return "/".join(p for p in (re.sub(r"\s+", " ", x).strip() for x in str(value or "").replace("\\", "/").split("/")) if p)
+
+
+def _under(path: str, folder: str) -> bool:
+    return path == folder or path.startswith(folder + "/")
+
+
+def folder_tree(cases: list[dict], extra: list[str]) -> list[str]:
+    """Все папки набора (с родителями), в порядке появления."""
+    out: dict[str, None] = {}
+    for path in [*(folder_path(c.get("folder")) for c in cases), *(folder_path(f) for f in extra)]:
+        parts = path.split("/") if path else []
+        for n in range(1, len(parts) + 1):
+            out.setdefault("/".join(parts[:n]), None)
+    return list(out)
+
+
+def apply_folder_op(cases: list[dict], extra: list[str], place: list[str], op: dict) -> tuple[list[dict], list[str], list[str]]:
+    """Одна правка дерева папок: create | rename | move | delete. Возвращает новые (cases, extra, place)."""
+    cases = [dict(c) for c in cases]
+    extra = [folder_path(f) for f in extra if folder_path(f)]
+    place = list(place)
+    tree = set(folder_tree(cases, extra))
+    kind = op.get("op")
+
+    if kind == "create":
+        parent = folder_path(op.get("parent"))
+        if parent and parent not in tree:
+            raise FolderError(f"Папки «{parent}» нет в наборе")
+        path = f"{parent}/{folder_segment(op.get('name'))}" if parent else folder_segment(op.get("name"))
+        if path in tree:
+            raise FolderError(f"Папка «{path.rsplit('/', 1)[-1]}» уже есть")
+        return cases, [*extra, path], place
+
+    if kind == "rename":
+        old = folder_path(op.get("path"))
+        if old not in tree:
+            raise FolderError(f"Папки «{old}» нет в наборе")
+        new = "/".join([*old.split("/")[:-1], folder_segment(op.get("name"))])
+        if new == old:
+            return cases, extra, place
+        if new in tree:
+            raise FolderError(f"Папка «{new.rsplit('/', 1)[-1]}» уже есть рядом")
+        moved = lambda p: new + p[len(old):] if _under(p, old) else p    # noqa: E731
+        for c in cases:
+            c["folder"] = moved(folder_path(c.get("folder")))
+        # Место фичи — тоже путь: переименовали его уровень — место меняется вместе с ним.
+        joined = "/".join(place)
+        if place and _under(joined, old):
+            place = moved(joined).split("/")
+        return cases, [moved(f) for f in extra], place
+
+    if kind == "move":
+        to = folder_path(op.get("to"))
+        if not to or to not in tree:
+            raise FolderError("Выберите папку, куда переместить кейсы")
+        idx = op.get("cases") or []
+        if not idx or any(not isinstance(i, int) or i < 0 or i >= len(cases) for i in idx):
+            raise FolderError("Не выбраны кейсы для переноса")
+        for i in idx:
+            cases[i]["folder"] = to
+        # Папка, из которой ушли все кейсы, остаётся в наборе пустой — её видно и можно удалить.
+        for path in tree:
+            if path not in extra and not any(_under(folder_path(c.get("folder")), path) for c in cases):
+                extra.append(path)
+        return cases, extra, place
+
+    if kind == "delete":
+        path = folder_path(op.get("path"))
+        if path not in tree:
+            raise FolderError(f"Папки «{path}» нет в наборе")
+        if any(_under(folder_path(c.get("folder")), path) for c in cases):
+            raise FolderError("В папке есть кейсы — сначала перенесите их")
+        if place and _under("/".join(place), path):
+            raise FolderError("Это папка фичи: её можно переименовать, но не удалить")
+        return cases, [f for f in extra if not _under(f, path)], place
+
+    raise FolderError("Неизвестная операция с папкой")

@@ -103,7 +103,7 @@ function Node({ node, depth, controls: c }: { node: ModelNode; depth: number; co
         <ChevronRight className={"h-3 w-3 shrink-0 text-text-muted " + (open ? "rotate-90" : "")} />
         {open ? <FolderOpen className="h-3.5 w-3.5 shrink-0 text-amber-500" /> : <Folder className="h-3.5 w-3.5 shrink-0 text-amber-500" />}
         <span className="truncate text-text-main">{node.name}</span>
-        {node.isNew && node.count > 0 && <span className="shrink-0 rounded bg-emerald-500/15 px-1.5 text-[10px] tone-success-text">новая</span>}
+        {node.isNew && (node.count > 0 || node.keep) && <span className="shrink-0 rounded bg-emerald-500/15 px-1.5 text-[10px] tone-success-text">новая</span>}
         {!!node.count && <span className="ml-auto shrink-0 tabular-nums text-text-muted">{node.count}</span>}
       </button>
       {target && <span className={"flex shrink-0 items-center gap-1 px-1 text-xs font-semibold " + (allowed ? "text-primary" : "tone-danger-text")}>

@@ -378,6 +378,17 @@ def _resolve_fields(cfg: dict, project: str, issuetype: str) -> dict:
         except HTTPException as e:
             errors.append(f"createmeta v2: {e.detail}")
 
+    # ── Вариант 3: createmeta закрыт — типы из карточки проекта (нужно только право просмотра) ──
+    # Без id тип уходит по имени, а системные типы Jira хранит по-английски: «Задача» по имени отклоняется
+    # («Выбранный тип запроса недействителен»), хотя в русском интерфейсе тип так и называется.
+    if not picked:
+        try:
+            its = _jira_request(cfg, "GET", f"/rest/api/2/project/{project}").get("issueTypes") or []
+            picked = _pick_issuetype(its, issuetype)
+            types = types or ([] if picked else _type_list(its))
+        except HTTPException as e:
+            errors.append(f"project: {e.detail}")
+
     if resolved is None:
         resolved = {"_issuetype": picked.get("name", issuetype) if picked else issuetype, "_available": [],
                     "_error": "; ".join(errors)[:400]}
@@ -925,7 +936,14 @@ def create_defect(body: CreateDefectBody, db: Session = Depends(get_db)) -> dict
     logger.info("Jira create: project=%s issuetype=%s итоговые fields=%s",
                 body.project, fields.get("issuetype"), fields)
 
-    created, dropped = _create_skipping_offscreen(cfg, fields)
+    try:
+        created, dropped = _create_skipping_offscreen(cfg, fields)
+    except HTTPException as e:
+        if e.status_code == 400 and "issuetype" in str(e.detail) and not resolved.get("_issuetype_id"):
+            raise HTTPException(400, f"{e.detail} · Тип «{issuetype}» ушёл в Jira по имени: учётной записи Jira недоступен "
+                                     f"список типов проекта {body.project.strip()} (createmeta и карточка проекта). "
+                                     "Проверьте её права на проект.") from e
+        raise
     if dropped:
         names = {JC.FIELD_IT_SERVICE: "ИТ-услуга", JC.FIELD_KE: "КЭ", JC.FIELD_STAND_TYPE: "Тип стенда",
                  JC.FIELD_EPIC_LINK: "Эпик (Epic Link)"}

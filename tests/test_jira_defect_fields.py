@@ -422,3 +422,18 @@ def test_недоступный_тип_не_уходит_в_jira_а_называ
         JD.create_defect(JD.CreateDefectBody(project="SBER911", summary="x", issuetype="Задача"), db=None)
     assert e.value.status_code == 400
     assert "Доступные типы: Дефект, История" in e.value.detail and "Подзадача" not in e.value.detail
+
+
+def test_createmeta_закрыт_тип_берётся_по_id_из_карточки_проекта(monkeypatch):
+    """«Задача» по имени Jira отклоняет (системный тип хранится как Task) — id берём из /project/{key}."""
+    def jira(cfg, method, path, **kw):
+        if path == "/rest/api/2/project/SBER911":
+            return {"issueTypes": [{"id": "3", "name": "Task"}, {"id": "10100", "name": "Дефект"},
+                                   {"id": "5", "name": "Sub-task", "subtask": True}]}
+        raise JD.HTTPException(403, "createmeta недоступен")
+
+    monkeypatch.setattr(JD, "_fields_cache", {})
+    monkeypatch.setattr(JD, "_jira_request", jira)
+    resolved = JD._resolve_fields({"base_url": "https://jira.example"}, "SBER911", "Задача")
+    assert resolved["_issuetype_id"] == "3" and resolved["_issuetype"] == "Task"
+    assert resolved.get("_error")          # поля экрана по-прежнему неизвестны — короткий кэш

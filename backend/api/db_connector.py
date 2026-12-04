@@ -291,7 +291,19 @@ def _unique_columns(meta, tschema, tname) -> set:
     return _safe_meta(_run, set())
 
 
-def introspect_schema(conn, max_tables: int = 200) -> dict:
+# Служебные схемы СУБД: их таблицы не тестовые данные и раньше съедали лимит (Oracle отдаёт сотни таблиц SYS/XDB).
+SYSTEM_SCHEMAS = {
+    "information_schema", "pg_catalog", "pg_toast", "mysql", "performance_schema", "sys",
+    "system", "xdb", "mdsys", "ctxsys", "outln", "dbsnmp", "appqossys", "ordsys", "ordplugins", "ordata",
+    "wmsys", "olapsys", "lbacsys", "dvsys", "dvf", "gsmadmin_internal", "ojvmsys", "audsys", "exfsys",
+    "orddata", "si_informtn_schema", "mddata", "spatial_csw_admin_usr", "flows_files", "apex_public_user",
+    "dbsfwuser", "ggsys", "remote_scheduler_agent", "gsmcatuser", "gsmuser", "sysbackup", "sysdg", "syskm", "sysrac",
+}
+# Предохранитель от бесконечной интроспекции: раньше было 200 таблиц и выгрузка обрезалась молча.
+MAX_TABLES = 5000
+
+
+def introspect_schema(conn, max_tables: int = MAX_TABLES, stats: dict | None = None) -> dict:
     """
     Generic-интроспекция через стандартный java.sql.DatabaseMetaData — работает
     для любого JDBC-совместимого драйвера одинаково (PostgreSQL/MySQL/Oracle/свой).
@@ -311,9 +323,17 @@ def introspect_schema(conn, max_tables: int = 200) -> dict:
     tables: list[tuple] = []
     try:
         while tables_rs.next():
-            tables.append((tables_rs.getString("TABLE_SCHEM"), tables_rs.getString("TABLE_NAME")))
+            tschema = tables_rs.getString("TABLE_SCHEM")
+            if tschema and (tschema.lower() in SYSTEM_SCHEMAS or tschema.lower().startswith("apex_")):
+                continue
+            tables.append((tschema, tables_rs.getString("TABLE_NAME")))
     finally:
         tables_rs.close()
+    # Порядок как в дереве: схема, таблица — при срабатывании предохранителя обрезка предсказуема.
+    tables.sort(key=lambda t: ((t[0] or "").lower(), (t[1] or "").lower()))
+    if stats is not None:
+        stats["total"] = len(tables)
+        stats["truncated"] = len(tables) > max_tables
 
     schema: dict = {}
     for tschema, tname in tables[:max_tables]:

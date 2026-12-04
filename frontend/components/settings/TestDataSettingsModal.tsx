@@ -64,7 +64,9 @@ export function TestDataConnectionsModal({ open, onClose, connections, drivers, 
     setIntrospecting(id); setMsg(null);
     try {
       const r = await introspectTestDataConnection(id);
-      setMsg({ ok: true, text: `Схема получена: ${r.table_count} таблиц, ${r.column_count} колонок` });
+      setMsg({ ok: !r.truncated, text: r.truncated
+        ? `Схема получена не полностью: ${r.table_count} из ${r.total_tables} таблиц (${r.column_count} колонок) — сработал предохранитель`
+        : `Схема получена: ${r.table_count} таблиц, ${r.column_count} колонок` });
       await onRefresh();
     } catch (e) { setMsg({ ok: false, text: String(e) }); }
     finally { setIntrospecting(null); }

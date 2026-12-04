@@ -606,7 +606,7 @@ export async function testTestDataConnection(id: string): Promise<{ status: stri
 
 export async function introspectTestDataConnection(
   id: string,
-): Promise<{ schema: Record<string, unknown[]>; table_count: number; column_count: number }> {
+): Promise<{ schema: Record<string, unknown[]>; table_count: number; column_count: number; total_tables?: number; truncated?: boolean }> {
   return fetchJson(`/api/testdata/connections/${id}/introspect`, { method: "POST" });
 }
 

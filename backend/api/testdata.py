@@ -328,10 +328,12 @@ async def introspect_connection(conn_id: str) -> dict:
     if not conn_cfg:
         raise HTTPException(status_code=404, detail="Подключение не найдено")
 
+    stats: dict = {}
+
     def _do():
         conn, _driver = get_db_connection(conn_cfg)
         try:
-            schema = introspect_schema(conn)
+            schema = introspect_schema(conn, stats=stats)
             # Сохраняем в кэш
             TestDataConnectionsStore.update_cached_schema(conn_id, schema)
             return schema
@@ -344,6 +346,9 @@ async def introspect_connection(conn_id: str) -> dict:
             "schema": schema,
             "table_count": len(schema),
             "column_count": sum(len(cols) for cols in schema.values()),
+            # Неполная выборка обозначается: сколько таблиц в базе и сработал ли предохранитель.
+            "total_tables": stats.get("total", len(schema)),
+            "truncated": bool(stats.get("truncated")),
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Ошибка introspect: {describe_db_error(e)}")

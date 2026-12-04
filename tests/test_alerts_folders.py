@@ -7,12 +7,15 @@ from fastapi.testclient import TestClient
 import backend.api.alerts as A
 from db import alerts_store as store_mod
 from db.alerts_store import AlertsStore
+from db import jobs_store as jobs_mod
+from db.jobs_store import JobsStore
 
 
 @pytest.fixture
 def client(tmp_path, monkeypatch):
     monkeypatch.setattr(store_mod, "_SCRIPTS_FILE", tmp_path / "alert_scripts.json")
     monkeypatch.setattr(store_mod, "_FOLDERS_FILE", tmp_path / "alert_folders.json")
+    monkeypatch.setattr(jobs_mod, "_JOBS_FILE", tmp_path / "jobs.json")
     role = {"v": "superuser"}
     app = FastAPI()
 
@@ -51,3 +54,17 @@ def test_мониторинг_не_меняет_папки(client):
     assert c.post("/api/alerts/folders", json={"id": fld["id"], "name": "Другое"}).status_code == 403
     assert c.delete(f"/api/alerts/folders/{fld['id']}").status_code == 403
     assert [f["name"] for f in AlertsStore.get_folders()] == ["PKAP"]
+
+
+def test_sql_джобы_удалённой_папки_переезжают_без_папки(client):
+    c, _ = client
+    fld = c.post("/api/alerts/folders", json={"name": "PKAP"}).json()
+    JobsStore.save_job({"id": "j1", "name": "Отчёт", "connection_id": "c", "update_sql": "UPDATE t SET a = 1",
+                        "alert_folder_id": fld["id"]})
+    JobsStore.save_job({"id": "j2", "name": "Чужой", "connection_id": "c", "update_sql": "UPDATE t SET a = 1",
+                        "alert_folder_id": "fld-other"})
+
+    assert c.delete(f"/api/alerts/folders/{fld['id']}").status_code == 200
+    by_id = {j["id"]: j for j in JobsStore.get_jobs()}
+    assert by_id["j1"]["alert_folder_id"] is None
+    assert by_id["j2"]["alert_folder_id"] == "fld-other"

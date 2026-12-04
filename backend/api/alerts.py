@@ -141,6 +141,8 @@ def remove_folder(folder_id: str, request: Request) -> dict:
     ok = AlertsStore.delete_folder(folder_id)
     if not ok:
         raise HTTPException(status_code=404, detail="Папка не найдена")
+    from db.jobs_store import JobsStore  # SQL-джобы папки — тоже в «Без папки»
+    JobsStore.clear_alert_folder(folder_id)
     return {"status": "deleted"}
 
 

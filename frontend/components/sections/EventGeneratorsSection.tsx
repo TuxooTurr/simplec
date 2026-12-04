@@ -14,19 +14,19 @@ import { WEB_CONNECTORS_ENABLED } from "@/lib/features";
 import AlertsSection from "./AlertsSection";
 import { useAlertsScheduler } from "@/contexts/AlertsSchedulerContext";
 import { useAuth } from "@/contexts/AuthContext";
-import { deleteAlertFolder, getHubTiles, resetHubTile, saveAlertFolder, saveHubTile, type HubTileStyle } from "@/lib/api";
+import { deleteAlertFolder, getHubTiles, getJobs, type JobDef, resetHubTile, saveAlertFolder, saveHubTile, type HubTileStyle } from "@/lib/api";
 import type { TileColor } from "@/lib/tileStyle";
 import TileGlyph from "@/components/hub/TileGlyph";
 import TileEditor, { type TileDefaults } from "@/components/hub/TileEditor";
 
 /* ── Хаб генераторов ─────────────────────────────────────────────────────
    Плитки двух видов:
-   - сценарии (Метрики ОД, ТКС, Jobs) — реестр GENERATORS ниже, новый сценарий
+   - сценарии (Метрики ОД, Генератор инцидентов) — реестр GENERATORS ниже, новый сценарий
      добавляется одной записью;
    - папки алертов — строятся из данных: каждая папка = плитка, внутри неё
      раздел алертов этой папки (скрипты, редактирование, запуск, чат ядра).
    Открытая плитка живёт в адресе (?open=…), если раздел открыт страницей:
-   так на неё ведут индикатор активных алертов и старые ссылки /alerts, /jobs.
+   так на неё ведут индикатор активных алертов и старые ссылки /alerts.
    Оформление (название, подсказка, иконка, цвет) суперюзер меняет карандашом
    на плитке; хранится на сервере (data/hub_tiles.json) и одинаково у всей команды.
    Название папки алертов — это имя самой папки, оно меняется в папке. */
@@ -51,15 +51,8 @@ const GENERATORS: Generator[] = [
     Component: MetricsSection,
     superuserOnly: true,
   },
-  {
-    id: "tks",
-    title: "ТКС",
-    subtitle: "Участники выбранной ТКС: добавить, убавить, обновить счётчик",
-    Icon: Users,
-    color: "green",
-    Component: TcsGeneratorSection,
-    superuserOnly: true,
-  },
+  // ТКС и Jobs убраны из хаба (решение владельца 04.12.2026): код разделов сохранён, плитки — в HIDDEN_GENERATORS.
+  // SQL-джобы создаются в окне скрипта алерта (переключатель «Jupyter Notebook / SQL Jobs»).
   // Веб-коннекторы отключены (lib/features.ts): плитка скрыта, код раздела сохранён.
   ...(WEB_CONNECTORS_ENABLED ? [{
     id: "webconnect",
@@ -77,6 +70,19 @@ const GENERATORS: Generator[] = [
     Icon: Siren,
     color: "red",
     Component: IncidentGenSection,
+    superuserOnly: true,
+  },
+];
+
+/** Скрытые плитки: не показываются и не открываются по ?open=…; вернуть — перенести запись в GENERATORS. */
+export const HIDDEN_GENERATORS: Generator[] = [
+  {
+    id: "tks",
+    title: "ТКС",
+    subtitle: "Участники выбранной ТКС: добавить, убавить, обновить счётчик",
+    Icon: Users,
+    color: "green",
+    Component: TcsGeneratorSection,
     superuserOnly: true,
   },
   {
@@ -180,6 +186,10 @@ export default function EventGeneratorsSection({ syncUrl = false }: { syncUrl?: 
   useEffect(() => { loadTiles(); }, [loadTiles]);
   const tileOf = (key: string): HubTileStyle => tiles[key] ?? {};
 
+  // SQL Jobs живут в папках алертов: считаем их на плитках и показываем папку, где есть только джобы.
+  const [jobs, setJobs] = useState<JobDef[]>([]);
+  useEffect(() => { getJobs().then(setJobs).catch(() => { /* без джобов — счётчики только алертов */ }); }, [openId]);
+
   const saveStyle = async (style: HubTileStyle) => {
     if (!editing) return;
     let rest = style;
@@ -212,15 +222,17 @@ export default function EventGeneratorsSection({ syncUrl = false }: { syncUrl?: 
   // Папки алертов: суперюзер видит все, остальные — только те, где есть
   // доступные им скрипты (бэкенд уже отфильтровал скрипты по роли).
   const countIn = (fid: string | null) => scripts.filter(s => (s.folder_id ?? null) === fid);
+  const jobsIn = (fid: string | null) => jobs.filter(j =>
+    fid ? j.alert_folder_id === fid : !folders.some(f => f.id === j.alert_folder_id)).length;
   const runningIn = (fid: string | null) =>
     countIn(fid).filter(s => sessions[s.id]?.kernelAlive || sessions[s.id]?.schedActive).length;
 
   const alertTiles = [
     ...folders
-      .map(f => ({ key: f.id, title: f.name, folderId: f.id as string | null, total: countIn(f.id).length }))
-      .filter(t => isSuperuser || t.total > 0),
-    ...(countIn(null).length > 0
-      ? [{ key: NO_FOLDER, title: "Без папки", folderId: null as string | null, total: countIn(null).length }]
+      .map(f => ({ key: f.id, title: f.name, folderId: f.id as string | null, total: countIn(f.id).length, jobs: jobsIn(f.id) }))
+      .filter(t => isSuperuser || t.total > 0 || t.jobs > 0),
+    ...(countIn(null).length > 0 || jobsIn(null) > 0
+      ? [{ key: NO_FOLDER, title: "Без папки", folderId: null as string | null, total: countIn(null).length, jobs: jobsIn(null) }]
       : []),
   ];
 
@@ -330,7 +342,7 @@ export default function EventGeneratorsSection({ syncUrl = false }: { syncUrl?: 
               const key = ALERTS_PREFIX + t.key;
               const st = tileOf(key);
               const title = t.folderId ? t.title : st.title || t.title;
-              const count = `${t.total} ${plural(t.total, "алерт", "алерта", "алертов")}`;
+              const count = `${t.total} ${plural(t.total, "алерт", "алерта", "алертов")}${t.jobs ? ` · SQL Jobs: ${t.jobs}` : ""}`;
               return (
                 <TileShell key={t.key} onClick={() => setOpenId(key)} delay={nextDelay()}
                   editLabel={`Оформление папки «${title}»`}

@@ -687,6 +687,8 @@ export interface JobDef {
   connection_id:         string;
   update_sql:            string;
   folder_id:             string | null;
+  /** Папка алертов, где джоб показан как SQL Job; null/нет — «Без папки». */
+  alert_folder_id?:      string | null;
   visible_to_monitoring: boolean;
   created_at:            string;
   updated_at?:           string;

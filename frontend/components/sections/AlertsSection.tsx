@@ -15,9 +15,9 @@ import Modal from "@/components/ui/Modal";
 import {
   saveAlertScript, saveAlertScriptBatch, deleteAlertScript, reorderAlertScripts,
   saveAlertFolder, deleteAlertFolder,
-  kernelAllStatus,
+  kernelAllStatus, saveJob, getJobs, listTestDataConnections,
   type AlertScript, type AlertScriptDraft, type AlertFolder, type DynamicParam, type NotebookCell, type ScriptBranch,
-  type ParamFieldType, type KernelInfo,
+  type ParamFieldType, type KernelInfo, type JobDef, type TestDataConnection,
 } from "@/lib/api";
 import { useAlertsScheduler, missingParams } from "@/contexts/AlertsSchedulerContext";
 import KernelChat from "@/components/alerts/KernelChat";
@@ -25,6 +25,10 @@ import KernelAuditModal from "@/components/alerts/KernelAuditModal";
 import { usePanelAudit, type PanelAudit } from "@/components/PanelAudit";
 import { useAuth } from "@/contexts/AuthContext";
 import AiScriptModal, { type AiTarget } from "@/components/alerts/AiScriptModal";
+import SqlJobForm, { emptySqlJob, sqlJobDraft, type SqlJobDraft } from "@/components/alerts/SqlJobForm";
+import SqlJobsPanel from "@/components/alerts/SqlJobsPanel";
+import { validateSql } from "@/lib/sqlAssist";
+import { notify } from "@/lib/notifications";
 import { branchProblems, branchesOf, cloneParams, laneColor, newLaneId, runCells, runParams, stagesOf } from "@/lib/alertBranches";
 import ScriptFlowEditor, { RouteStrip, normType, type LaneStageRef } from "@/components/alerts/ScriptFlowEditor";
 
@@ -326,18 +330,22 @@ function ParamInput({ param, value, onChange }: {
 
 // ── Create / Edit Modal ───────────────────────────────────────────────────────
 
-function ScriptModal({ initial, folders, defaultFolderId, onSave, onClose }: {
+function ScriptModal({ initial, initialJob, folders, defaultFolderId, onSave, onJobSaved, onClose }: {
   initial?: AlertScript | null;
   folders:  AlertFolder[];
   /** Папка для нового алерта — та, из которой его создают. */
   defaultFolderId?: string | null;
+  /** Правка SQL Job — окно сразу в режиме SQL, без переключателя. */
+  initialJob?: JobDef | null;
+  onJobSaved?: (job: JobDef) => void;
   onSave:   (scripts: AlertScript[], selected: AlertScript) => void;
   onClose:  () => void;
 }) {
   const { isSuperuser } = useAuth();
   const editing = !!initial?.id;
   const [name,     setName]     = useState(initial?.name  ?? "");
-  const [folderId, setFolderId] = useState<string>(initial ? (initial.folder_id ?? "") : (defaultFolderId ?? ""));
+  const [folderId, setFolderId] = useState<string>(
+    initialJob ? (initialJob.alert_folder_id ?? "") : initial ? (initial.folder_id ?? "") : (defaultFolderId ?? ""));
   const [cells,    setCellsRaw] = useState<NotebookCell[]>(
     (initial?.notebook ?? []).map(c => ({ ...c, type: normType(c.type) }))
   );
@@ -382,6 +390,18 @@ function ScriptModal({ initial, folders, defaultFolderId, onSave, onClose }: {
   const [wide,   setWide]   = useState(() => (initial?.branches ?? []).length > 0);
 
   const [editTab, setEditTab] = useState<"fields" | "json">("fields");
+
+  /* ── Вид скрипта: Jupyter Notebook (алерт ядра) или SQL Jobs (джоб к БД). Переключатель — только у нового скрипта.
+     Высота тела при переключении фиксируется по текущей — окно не прыгает по размеру. ── */
+  const [kind, setKind] = useState<"jupyter" | "sql">(initialJob ? "sql" : "jupyter");
+  const [sqlJob, setSqlJob] = useState<SqlJobDraft>(() => (initialJob ? sqlJobDraft(initialJob) : emptySqlJob()));
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const [lockH, setLockH] = useState<number | undefined>(undefined);
+  const switchKind = (k: "jupyter" | "sql") => {
+    if (k === kind) return;
+    setLockH(h => Math.max(h ?? 0, bodyRef.current?.offsetHeight ?? 0) || undefined);
+    setKind(k); setErr("");
+  };
 
   /* ── ИИ-генератор — окном: для всего скрипта (веток нет) или для участка ветки. Черновики правятся здесь же ── */
   const [aiTarget, setAiTarget] = useState<AiTarget | null>(null);
@@ -499,7 +519,26 @@ function ScriptModal({ initial, folders, defaultFolderId, onSave, onClose }: {
 
   const hardIssues = paramIssues.filter(i => i.hard);
 
+  const saveSqlJob = async () => {
+    if (!sqlJob.name.trim()) { setErr("Имя джоба обязательно"); return; }
+    if (!sqlJob.connectionId) { setErr("Выберите подключение"); return; }
+    const bad = validateSql(sqlJob.sql).filter(i => i.level === "error");
+    if (bad.length) { setErr(`SQL: ${bad.map(i => i.text).join("; ")}`); return; }
+    setSaving(true); setErr("");
+    try {
+      const job = await saveJob({
+        ...(initialJob ?? {}),
+        name: sqlJob.name.trim(), connection_id: sqlJob.connectionId, update_sql: sqlJob.sql.trim(),
+        folder_id: initialJob?.folder_id ?? null,
+        alert_folder_id: folderId || null,
+      });
+      notify({ kind: "success", title: `SQL Job «${job.name}» сохранён` });
+      if (onJobSaved) onJobSaved(job); else onClose();
+    } catch (e) { setErr((e as Error).message); setSaving(false); }
+  };
+
   const handleSave = async () => {
+    if (kind === "sql") { await saveSqlJob(); return; }
     if (!name.trim()) { setErr("Название обязательно"); return; }
     const problems = branchProblems(lanes, cells);
     if (problems.length) { setErr(problems.join("; ")); return; }
@@ -531,11 +570,22 @@ function ScriptModal({ initial, folders, defaultFolderId, onSave, onClose }: {
     } catch (e) { setErr((e as Error).message); } finally { setSaving(false); }
   };
 
+  // Папка алертов — общая для обоих видов: SQL Job показывается в той же папке, что и алерты.
+  const folderField = folders.length > 0 && (
+    <div>
+      <label className={LABEL_CLS}>Папка</label>
+      <Select value={folderId} onChange={value => setFolderId(value)} aria-label="Папка">
+        <option value="">— без папки —</option>
+        {folders.map(f => <option key={f.id} value={f.id}>{f.name}</option>)}
+      </Select>
+    </div>
+  );
+
   return (
     // Ширина переключается: обычная — для названия и папки, широкая — когда пишешь код (в max-w-4xl редактор ячеек едва помещается).
-    <Modal open onClose={() => { if (!saving) onClose(); }} title={editing ? "Редактировать алерт" : "Новый алерт"} size={wide ? "max-w-none" : "max-w-4xl"}
+    <Modal open onClose={() => { if (!saving) onClose(); }} title={initialJob ? "Редактировать SQL Job" : editing ? "Редактировать алерт" : kind === "sql" ? "Новый SQL Job" : "Новый алерт"} size={wide ? "max-w-none" : "max-w-4xl"}
       headerExtra={(<>
-        <button type="button" onClick={() => openAi(lanes.length ? editBranch : null)} disabled={saving}
+        <button type="button" onClick={() => openAi(lanes.length ? editBranch : null)} disabled={saving || kind === "sql"}
           title={lanes.length ? "ИИ-генератор для ветки, чьи поля открыты (её последний участок)" : "ИИ-генератор скрипта"} aria-label="ИИ-генератор"
           className="p-1 rounded-lg text-primary hover:bg-primary/10 transition-colors"><Sparkles className="w-4 h-4" /></button>
         <button onClick={() => setWide(w => !w)} title={wide ? "Обычная ширина" : "Во всю ширину"} aria-label={wide ? "Обычная ширина" : "Во всю ширину"}
@@ -546,10 +596,24 @@ function ScriptModal({ initial, folders, defaultFolderId, onSave, onClose }: {
       footer={<div className="flex items-center justify-end gap-3">
         <button onClick={onClose} disabled={saving} className="px-4 py-2 text-sm text-text-muted border border-border-main rounded-lg">Отмена</button>
         <button onClick={handleSave} disabled={saving} className="flex items-center gap-2 px-5 py-2 text-sm font-semibold bg-primary text-white rounded-lg hover:bg-primary-dark disabled:opacity-40">
-          {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : null} {drafts.length > 1 ? `Сохранить скрипты (${drafts.length})` : "Сохранить"}
+          {saving ? <Loader2 className="w-4 h-4 animate-spin" /> : null} {kind === "jupyter" && drafts.length > 1 ? `Сохранить скрипты (${drafts.length})` : "Сохранить"}
         </button>
       </div>}>
-      <div className="space-y-5">
+      <div ref={bodyRef} className="space-y-5" style={lockH ? { minHeight: lockH } : undefined}>
+        {!editing && !initialJob && !drafts.length && (
+          <div role="radiogroup" aria-label="Вид скрипта" className="inline-flex rounded-lg border border-border-main bg-bg-subtle p-0.5">
+            {([["jupyter", "Jupyter Notebook"], ["sql", "SQL Jobs"]] as const).map(([k, label]) => (
+              <button key={k} type="button" role="radio" aria-checked={kind === k} disabled={saving} onClick={() => switchKind(k)}
+                className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40
+                  ${kind === k ? "bg-bg-card text-primary shadow-sm" : "text-text-muted hover:text-text-main"}`}>{label}</button>
+            ))}
+          </div>
+        )}
+        {kind === "sql" ? (<>
+          <SqlJobForm value={sqlJob} onChange={setSqlJob} inputCls={INPUT_CLS} labelCls={LABEL_CLS} />
+          {folderField}
+          {err && <p className="text-sm text-red-600 bg-red-50 rounded-lg px-3 py-2">{err}</p>}
+        </>) : (<>
         {(aiMsg || drafts.length > 1 || aiNotes.length > 0) && <section aria-label="Результат ИИ-генератора" className="rounded-xl border border-primary/25 bg-primary/5 p-3 space-y-2">
           {aiMsg && <p role={aiMsg.ok ? "status" : "alert"} className={`text-xs ${aiMsg.ok ? "tone-success-text" : "tone-danger"}`}>{aiMsg.text}</p>}
           {drafts.length > 1 && <div>
@@ -575,22 +639,7 @@ function ScriptModal({ initial, folders, defaultFolderId, onSave, onClose }: {
           <input aria-label="Название скрипта" value={name} onChange={e => setName(e.target.value)} className={INPUT_CLS} placeholder="МПР" />
         </div>
 
-        {/* Folder */}
-        {folders.length > 0 && (
-          <div>
-            <label className={LABEL_CLS}>Папка</label>
-            <Select
-              value={folderId}
-              onChange={(value) => setFolderId(value)}
-              
-            >
-              <option value="">— без папки —</option>
-              {folders.map(f => (
-                <option key={f.id} value={f.id}>{f.name}</option>
-              ))}
-            </Select>
-          </div>
-        )}
+        {folderField}
 
         {/* Visibility toggle for superuser */}
         {isSuperuser && (
@@ -751,6 +800,7 @@ function ScriptModal({ initial, folders, defaultFolderId, onSave, onClose }: {
         </div>
 
         {err && <p className="text-sm text-red-600 bg-red-50 rounded-lg px-3 py-2">{err}</p>}
+        </>)}
       </div>
       {aiTarget && <AiScriptModal target={aiTarget} onClose={() => setAiTarget(null)}
         onResult={generated => applyDrafts(generated, aiTarget.branchId)} />}
@@ -801,6 +851,15 @@ export default function AlertsSection({ folderId, onFolderDeleted }: {
 
   const [showModal,  setShowModal]  = useState(false);
   const [editScript, setEditScript] = useState<AlertScript | null>(null);
+
+  /* SQL Jobs: джобы живут в папках алертов (alert_folder_id); старые джобы без папки — в «Без папки». */
+  const [jobs, setJobs] = useState<JobDef[]>([]);
+  const [dbConns, setDbConns] = useState<TestDataConnection[]>([]);
+  const [editJob, setEditJob] = useState<JobDef | null>(null);
+  useEffect(() => {
+    getJobs().then(setJobs).catch(() => { /* джобы недоступны — папка покажет только алерты */ });
+    listTestDataConnections().then(setDbConns).catch(() => { /* имя БД покажется её id */ });
+  }, []);
   const [allKernels, setAllKernels] = useState<KernelInfo[]>([]);
 
   const [openFolders,     setOpenFolders]     = useState<Set<string>>(new Set());
@@ -916,6 +975,14 @@ export default function AlertsSection({ folderId, onFolderDeleted }: {
 
   const scopedScripts = scoped ? scripts.filter(s => (s.folder_id ?? null) === folderId) : scripts;
   const scopedFolder  = scoped && folderId ? folders.find(f => f.id === folderId) ?? null : null;
+  // Джоб с удалённой или неизвестной папкой тоже не теряется — он в «Без папки».
+  const knownFolder = (id?: string | null) => !!id && folders.some(f => f.id === id);
+  const scopedJobs = !scoped ? [] : jobs.filter(j => (folderId ? j.alert_folder_id === folderId : !knownFolder(j.alert_folder_id)));
+  const connName = (id: string) => dbConns.find(c => c.id === id)?.display_name ?? id;
+  const handleJobSaved = (job: JobDef) => {
+    setJobs(prev => (prev.some(j => j.id === job.id) ? prev.map(j => (j.id === job.id ? job : j)) : [...prev, job]));
+    setShowModal(false); setEditScript(null); setEditJob(null);
+  };
   const selected = scopedScripts.find(s => s.id === selectedId) ?? null;
 
   // Открыли папку, а выбран алерт из другой — выбираем первый в этой папке.
@@ -1179,7 +1246,7 @@ export default function AlertsSection({ folderId, onFolderDeleted }: {
             <h1 className="text-xl font-bold text-text-main mb-1 truncate">Алерты</h1>
           )}
           <p className="text-sm text-text-muted">
-            {scoped && <>{scopedScripts.length} {pluralAlerts(scopedScripts.length)} · </>}
+            {scoped && <>{scopedScripts.length} {pluralAlerts(scopedScripts.length)}{scopedJobs.length > 0 && <> · SQL Jobs: {scopedJobs.length}</>} · </>}
             Jupyter-ядро · Init (однократно) + Loop (цикл)
             {runningAlerts.length > 0 && (
               <span className="ml-2 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-green-100 text-green-700 text-xs font-semibold">
@@ -1211,7 +1278,7 @@ export default function AlertsSection({ folderId, onFolderDeleted }: {
             </>
           )}
           {isSuperuser && (
-            <button onClick={() => { setEditScript(null); setShowModal(true); }}
+            <button onClick={() => { setEditScript(null); setEditJob(null); setShowModal(true); }}
               className="flex items-center gap-1.5 px-4 py-2 rounded-lg text-sm font-medium bg-primary text-white hover:bg-primary-dark transition-all">
               <Plus className="w-4 h-4" /> Новый алерт
             </button>
@@ -1219,7 +1286,13 @@ export default function AlertsSection({ folderId, onFolderDeleted }: {
         </div>
       </div>
 
-      {scopedScripts.length === 0 ? (
+      {scopedJobs.length > 0 && (
+        <SqlJobsPanel jobs={scopedJobs} connName={connName} isSuperuser={isSuperuser}
+          onEdit={j => { setEditScript(null); setEditJob(j); setShowModal(true); }}
+          onDeleted={id => setJobs(prev => prev.filter(j => j.id !== id))} />
+      )}
+
+      {scopedScripts.length === 0 && scopedJobs.length > 0 ? null : scopedScripts.length === 0 ? (
         <div className="flex flex-col items-center justify-center flex-1 text-center gap-3 text-text-muted">
           <Bell className="w-12 h-12 opacity-20" />
           <p className="text-sm">
@@ -1555,10 +1628,12 @@ export default function AlertsSection({ folderId, onFolderDeleted }: {
       {showModal && (
         <ScriptModal
           initial={editScript}
+          initialJob={editJob}
           folders={folders}
           defaultFolderId={scoped ? folderId : undefined}
           onSave={handleModalSave}
-          onClose={() => { setShowModal(false); setEditScript(null); }}
+          onJobSaved={handleJobSaved}
+          onClose={() => { setShowModal(false); setEditScript(null); setEditJob(null); }}
         />
       )}
     </div>

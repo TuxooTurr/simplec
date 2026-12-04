@@ -41,6 +41,8 @@ class JobDef(BaseModel):
     connection_id:         str           # ссылка на testdata_connections
     update_sql:            str           # UPDATE ... SET next_fire_time = {nextfiretime} WHERE ...
     folder_id:             Optional[str] = None
+    # Папка алертов, где джоб показывается в «Генераторах событий» (SQL Jobs). None — «Без папки».
+    alert_folder_id:       Optional[str] = None
     visible_to_monitoring: bool          = False
     created_at:            Optional[str] = None
 

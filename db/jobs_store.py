@@ -77,6 +77,19 @@ class JobsStore:
         cls._save_jobs(jobs)
         return True
 
+    @classmethod
+    def clear_alert_folder(cls, folder_id: str) -> int:
+        """Папку алертов удалили — её SQL-джобы переезжают в «Без папки», как и алерты. Возвращает число джобов."""
+        jobs = cls._load_jobs()
+        moved = 0
+        for j in jobs:
+            if j.get("alert_folder_id") == folder_id:
+                j["alert_folder_id"] = None
+                moved += 1
+        if moved:
+            cls._save_jobs(jobs)
+        return moved
+
     # ── Folders ─────────────────────────────────────────────────────────────
 
     @staticmethod

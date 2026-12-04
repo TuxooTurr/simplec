@@ -301,3 +301,69 @@ def test_отправка_поправленных_без_номера_или_з
     assert "title" in e.value.detail
     other = ig.check_built([ig.BuiltItem(ci="CI1", main=False, message={"businessId": "INC1", "title": "t"}, instruction="x")])
     assert other[0]["instruction"] == "" and other[0]["summary"] == "t"   # инструкция — только основным
+
+
+def _basket_msgs(ci="CI00233293", n=2):
+    pkg = ig.Package(scenario="full", items=[ig.PackageItem(ci=ci, count=n)], extra_min=0, extra_max=0)
+    return [m["message"] for m in ig.build_package(pkg, {})]
+
+
+def test_старый_файл_без_корзин_читается(tmp_path):
+    store._FILE.write_text(json.dumps({"settings": {"topic": "t"}, "presets": [{"id": "1", "name": "p", "spec": {}}]}), "utf-8")
+    st = ig.get_state()
+    assert st["baskets"] == [] and st["presets"][0]["name"] == "p" and st["settings"]["topic"] == "t"
+
+
+def test_корзины_создать_изменить_удалить():
+    msgs = _basket_msgs()
+    r = ig.add_basket(ig.BasketBody(name=" Утро ", icon="siren", messages=msgs))
+    bid = r["id"]
+    assert r["baskets"][0]["name"] == "Утро" and r["baskets"][0]["icon"] == "siren" and len(r["baskets"][0]["messages"]) == 2
+    r = ig.edit_basket(bid, ig.BasketBody(name="Вечер", messages=msgs[:1]))
+    assert r["baskets"][0]["name"] == "Вечер" and r["baskets"][0]["icon"] == "shopping-basket" and len(r["baskets"][0]["messages"]) == 1
+    assert ig.get_state()["baskets"][0]["id"] == bid
+    with pytest.raises(HTTPException):
+        ig.edit_basket("нет", ig.BasketBody(name="x", messages=msgs))
+    assert ig.delete_basket(bid)["baskets"] == []
+
+
+def test_корзина_без_услуги_или_заголовка_отклоняется():
+    with pytest.raises(HTTPException) as e:
+        ig.add_basket(ig.BasketBody(name="x", messages=[{"title": "t"}]))
+    assert "itService.code" in e.value.detail
+    with pytest.raises(HTTPException) as e:
+        ig.add_basket(ig.BasketBody(name="x", messages=[{"title": " ", "itService": {"code": "CI1234"}}]))
+    assert "title" in e.value.detail
+    assert ig.list_baskets()["baskets"] == []
+
+
+def test_обновление_сообщения_корзины_новый_номер_и_время():
+    msg = {"id": "old", "businessId": "INC0000000001", "title": "t", "itService": {"code": "CI1234"},
+           "updatedAt": "2026-10-24T12:00:00.000000000Z", "createdAt": "2026-10-24T11:58:00.000000000Z",
+           "targetDate": "2026-10-26T12:00:00.000000000Z", "closeDate": None, "extra": {"a": 1}}
+    now = datetime(2026, 12, 4, 9, 30, tzinfo=timezone.utc)
+    m = ig.refresh_message(msg, now)
+    assert m["id"] != "old" and m["businessId"] != "INC0000000001" and m["businessId"].startswith("INC")
+    assert m["updatedAt"] == "2026-12-04T09:30:00.000000000Z" and m["createdAt"] == "2026-12-04T09:28:00.000000000Z"
+    assert m["targetDate"] == "2026-12-06T09:30:00.000000000Z" and m["closeDate"] is None and m["extra"] == {"a": 1}
+    assert msg["businessId"] == "INC0000000001"                      # сохранённая корзина не меняется
+    raw = ig.refresh_message({"title": "t", "updatedAt": "не время", "createdAt": "x"}, now)
+    assert raw["createdAt"] == "x"                                    # без опоры время как есть
+
+
+def test_корзина_отправка_одним_кликом_и_история(monkeypatch):
+    from agents.kafka_client import KafkaClient
+    FakeProducer.sent = []
+    monkeypatch.setattr(KafkaClient, "_build_producer", staticmethod(lambda cfg: FakeProducer()))
+    monkeypatch.setattr(ig, "kafka_cfg", lambda s: {})
+    msgs = _basket_msgs(n=2)
+    msgs[1]["title"] = "Поправлено руками"
+    bid = ig.add_basket(ig.BasketBody(name="Набор", messages=msgs))["id"]
+    run = asyncio.run(ig.send_basket(bid))
+    sent = [m for _, m, *_ in FakeProducer.sent]
+    assert len(sent) == 2 and sent[1]["title"] == "Поправлено руками"
+    assert {m["businessId"] for m in sent}.isdisjoint({m["businessId"] for m in msgs})   # новые номера
+    assert run["preset"] == "Набор" and run["cis"] == ["CI00233293"] and not run["results"][0]["hasInstruction"]
+    assert ig.history()["history"][0]["id"] == run["id"]
+    with pytest.raises(HTTPException):
+        asyncio.run(ig.send_basket("нет"))

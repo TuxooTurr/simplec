@@ -3,6 +3,7 @@
 import { useSplitView } from "@/contexts/WorkspaceContext";
 import { useCallback, useEffect, useState } from "react";
 import { AlertTriangle, Check, ChevronRight, Copy, Eye, History, Loader2, Pencil, Plus, Send, Settings2, Trash2 } from "lucide-react";
+import BasketDialog from "@/components/incidents/BasketDialog";
 import Modal from "@/components/ui/Modal";
 import IncidentPreview from "@/components/incidents/IncidentPreview";
 import IncidentGenSettings from "@/components/incidents/IncidentGenSettings";
@@ -10,9 +11,10 @@ import ScenarioIcon from "@/components/incidents/ScenarioIcon";
 import ServiceDialog from "@/components/incidents/ServiceDialog";
 import { BTN, BTN_PRIMARY, INPUT } from "@/components/incidents/ui";
 import { openForm } from "@/lib/backgroundForms";
+import { notify, onPage } from "@/lib/notifications";
 import {
-  clearIncHistory, deleteIncService, getIncCatalog, getIncHistory, getIncState, previewIncPackage, sendIncPackage,
-  type IncCatalog, type IncPackage, type IncPriority, type IncResult, type IncRun, type IncService, type IncState,
+  clearIncHistory, deleteIncBasket, deleteIncService, getIncCatalog, getIncHistory, getIncState, previewIncPackage, sendIncBasket,
+  sendIncPackage, type IncBasket, type IncCatalog, type IncPackage, type IncPriority, type IncResult, type IncRun, type IncService, type IncState,
 } from "@/lib/incidentGenApi";
 
 const PRIORITY: Record<IncPriority, string> = { LOW: "Низкий", MEDIUM: "Средний", HIGH: "Высокий", CRITICAL: "Критический" };
@@ -112,6 +114,7 @@ export default function IncidentGenSection() {
   const [history, setHistory] = useState<IncRun[] | null>(null);
   const [openRun, setOpenRun] = useState<string | null>(null);
   const [svcDialog, setSvcDialog] = useState<{ editing: IncService | null } | null>(null);
+  const [sending, setSending] = useState<string | null>(null);   // id корзины, которая сейчас отправляется
 
   const setForm = (p: Partial<Form>) => setFormState(prev => {
     if (!prev) return prev;
@@ -175,6 +178,32 @@ export default function IncidentGenSection() {
     try { setRun(await sendIncPackage(pkg)); } catch (e) { setErr((e as Error).message); }
     setBusy("");
   };
+  const baskets: IncBasket[] = st.baskets ?? [];
+  const setBaskets = (b: IncBasket[]) => setSt(prev => (prev ? { ...prev, baskets: b } : prev));
+  const editBasket = (editing: IncBasket | null) => openForm(control => (
+    <BasketDialog control={control} editing={editing} services={cat.services} scenarios={cat.scenarios} onSaved={setBaskets} />
+  ));
+  /** Клик по корзине — сразу отправка её инцидентов (без предпросмотра), результат — уведомлением и таблицей. */
+  const sendBasket = async (b: IncBasket) => {
+    setSending(b.id); setErr(""); setRun(null);
+    try {
+      const r = await sendIncBasket(b.id);
+      const ok = r.results.filter(x => !x.error).length;
+      notify({ kind: ok === r.results.length ? "success" : "error", title: `Корзина «${b.name}»: отправлено ${ok} из ${r.results.length}`,
+        text: `Топик ${r.topic}`, links: [{ label: "Генераторы событий", href: "/event-generators" }] });
+      setRun(r);
+    } catch (e) {
+      const m = (e as Error).message;
+      notify({ kind: "error", title: `Корзина «${b.name}» не отправлена`, text: m, silent: onPage("/event-generators") });
+      setErr(m);
+    }
+    setSending(null);
+  };
+  const removeBasket = async (b: IncBasket) => {
+    if (!confirm(`Удалить корзину «${b.name}»? Инциденты в Sber911 останутся.`)) return;
+    try { setBaskets((await deleteIncBasket(b.id)).baskets); } catch (e) { setErr((e as Error).message); }
+  };
+
   const removeService = async (s: IncService) => {
     if (!confirm(`Удалить КЭ ${s.ci}${s.name !== s.ci ? ` «${s.name}»` : ""} из списка? Инциденты в Sber911 останутся.`)) return;
     try {
@@ -189,7 +218,7 @@ export default function IncidentGenSection() {
     <div className="h-full overflow-y-auto scrollbar-thin">
       <div className="p-6 space-y-4">
         <div className="flex items-center gap-2">
-          <p className="text-sm text-text-muted">Выберите сценарий и укажите у КЭ, сколько инцидентов завести. Регистрируются по-настоящему
+          <p className="text-sm text-text-muted">Отправьте корзину одним кликом или выберите сценарий и укажите у КЭ, сколько инцидентов завести. Регистрируются по-настоящему
             (топик <code className="font-mono">{st.settings.topic}</code>).</p>
           <span className="flex-1" />
           <button type="button" className={BTN} onClick={() => setHistoryOpen(true)}><History className="w-4 h-4" /> История</button>
@@ -200,9 +229,50 @@ export default function IncidentGenSection() {
         {/* Зона одна — результат отправки сбоку, зон две — под формой */}
         <div className={run && !split ? "grid grid-cols-[minmax(0,3fr)_minmax(0,2fr)] items-start gap-4" : "space-y-4"}>
         <div className="space-y-4">
+        <section className="rounded-xl border border-border-main bg-bg-card p-4" aria-labelledby="inc-baskets">
+          <div className="flex items-center gap-2">
+            <h3 id="inc-baskets" className={STEP}>Корзины
+              <span className="font-normal normal-case tracking-normal">· готовые наборы инцидентов с услугами — клик отправляет сразу</span></h3>
+          </div>
+          <div className="mt-3 grid grid-cols-[repeat(auto-fill,minmax(230px,1fr))] gap-2">
+            {baskets.map(b => {
+              const cis = [...new Set(b.messages.map(m => String((m.itService as { code?: string } | undefined)?.code ?? "")))].filter(Boolean);
+              const now = sending === b.id;
+              return (
+                <div key={b.id} className="group relative">
+                  <button type="button" onClick={() => void sendBasket(b)} disabled={!!sending}
+                    title={`Отправить ${b.messages.length} ${plural(b.messages.length, "инцидент", "инцидента", "инцидентов")} в ${st.settings.topic}`}
+                    className="flex w-full items-start gap-2.5 rounded-lg border border-border-main p-2.5 pr-14 text-left transition-colors
+                      hover:border-primary/40 hover:bg-bg-subtle disabled:cursor-wait disabled:opacity-60
+                      focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40">
+                    {now ? <span className="inline-flex h-8 w-8 flex-none items-center justify-center rounded-lg bg-primary text-white">
+                      <Loader2 className="h-4 w-4 animate-spin" /></span> : <ScenarioIcon name={b.icon} />}
+                    <span className="min-w-0">
+                      <span className="block truncate text-sm font-medium leading-tight text-text-main">{b.name}</span>
+                      <span className="mt-0.5 block truncate text-[11px] leading-snug text-text-muted" title={cis.join(", ")}>
+                        {now ? "Отправляю…" : <>{b.messages.length} {plural(b.messages.length, "инцидент", "инцидента", "инцидентов")} · {cis.join(", ")}</>}</span>
+                    </span>
+                  </button>
+                  <span className="absolute right-1.5 top-1.5 flex gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
+                    <button type="button" title="Изменить" aria-label={`Изменить корзину ${b.name}`} onClick={() => editBasket(b)}
+                      className="rounded p-1.5 text-text-muted hover:bg-bg-subtle hover:text-text-main"><Pencil className="h-3.5 w-3.5" /></button>
+                    <button type="button" title="Удалить" aria-label={`Удалить корзину ${b.name}`} onClick={() => void removeBasket(b)}
+                      className="rounded p-1.5 text-text-muted hover:bg-red-50 hover:text-red-500 dark:hover:bg-red-950/40"><Trash2 className="h-3.5 w-3.5" /></button>
+                  </span>
+                </div>
+              );
+            })}
+            <button type="button" onClick={() => editBasket(null)} aria-label="Новая корзина"
+              className="flex items-center justify-center gap-2 rounded-lg border border-dashed border-border-main p-2.5 text-sm text-text-muted
+                transition-colors hover:border-primary/40 hover:bg-bg-subtle hover:text-primary min-h-[58px]
+                focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40">
+              <Plus className="h-4 w-4" /> {baskets.length ? "Корзина" : "Собрать первую корзину"}</button>
+          </div>
+        </section>
+
         <section className="rounded-xl border border-border-main bg-bg-card p-4" aria-labelledby="inc-step-1">
-          <h3 id="inc-step-1" className={STEP}><span className={NUM}>1</span> Сценарий
-            <span className="font-normal normal-case tracking-normal">· {cat.scenarios.length} готовых</span></h3>
+          <h3 id="inc-step-1" className={STEP}><span className={NUM}>1</span> Сценарии
+            <span className="font-normal normal-case tracking-normal">· {cat.scenarios.length} шаблонов — тексты выбираются при каждой отправке</span></h3>
           <div role="radiogroup" aria-labelledby="inc-step-1" className="mt-3 grid grid-cols-[repeat(auto-fill,minmax(230px,1fr))] gap-2">
             {cat.scenarios.map(s => {
               const on = s.id === sc.id;

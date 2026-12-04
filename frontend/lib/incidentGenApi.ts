@@ -79,6 +79,8 @@ export interface IncState {
   settings: IncSettings;
   library: IncLibItem[];
   presets: IncPreset[];
+  /** Корзины — готовые наборы инцидентов с услугами; в старых данных может не быть. */
+  baskets?: IncBasket[];
   /** Почему инструкции записать нельзя; пусто — можно. */
   instructionsBlocked: string;
 }
@@ -169,3 +171,15 @@ export const sendIncBuilt = (scenario: string, items: IncPreviewItem[]) =>
 export const addIncService = (s: IncServiceBody) => call<{ services: IncService[] }>("/api/incident-gen/services", "POST", s);
 export const editIncService = (ci: string, s: IncServiceBody) => call<{ services: IncService[] }>(`/api/incident-gen/services/${encodeURIComponent(ci)}`, "PUT", s);
 export const deleteIncService = (ci: string) => call<{ services: IncService[] }>(`/api/incident-gen/services/${encodeURIComponent(ci)}`, "DELETE");
+
+// ── Корзины: готовый набор сообщений Sber ESM с услугами (itService.code), отправка одним кликом ──
+// При каждой отправке сервер даёт сообщениям новые id и номер, время сдвигает к моменту отправки. Инструкций у корзины нет.
+
+export interface IncBasket { id: string; name: string; icon: string; messages: Record<string, unknown>[]; updated_at?: string }
+export type IncBasketBody = Pick<IncBasket, "name" | "icon" | "messages">;
+
+export const addIncBasket = (b: IncBasketBody) => call<{ baskets: IncBasket[]; id: string }>("/api/incident-gen/baskets", "POST", b);
+export const editIncBasket = (id: string, b: IncBasketBody) =>
+  call<{ baskets: IncBasket[]; id: string }>(`/api/incident-gen/baskets/${encodeURIComponent(id)}`, "PUT", b);
+export const deleteIncBasket = (id: string) => call<{ baskets: IncBasket[] }>(`/api/incident-gen/baskets/${encodeURIComponent(id)}`, "DELETE");
+export const sendIncBasket = (id: string) => call<IncRun>(`/api/incident-gen/baskets/${encodeURIComponent(id)}/send`, "POST");

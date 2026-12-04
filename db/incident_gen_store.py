@@ -1,5 +1,5 @@
 """
-Генератор инцидентов: настройки, свои КЭ, библиотека описаний и инструкций, пресеты, история отправок.
+Генератор инцидентов: настройки, свои КЭ, корзины, библиотека описаний и инструкций, пресеты, история отправок.
 
 Файл: data/incident_gen.json (в .gitignore, попадает в резервную копию). Персональных данных по умолчанию нет:
 исполнитель и автор инструкции — настройки, которые заполняет команда.
@@ -42,8 +42,9 @@ def _now() -> str:
 
 
 def _empty() -> dict:
-    # services — свои КЭ (встроенные — в backend/api/incident_catalog.py)
-    return {"settings": dict(DEFAULT_SETTINGS), "library": [], "presets": [], "history": [], "services": []}
+    # services — свои КЭ (встроенные — в backend/api/incident_catalog.py);
+    # baskets — корзины: готовые сообщения Sber ESM с услугами, отправляются одним кликом. В старых файлах ключа нет — пусто.
+    return {"settings": dict(DEFAULT_SETTINGS), "library": [], "presets": [], "history": [], "services": [], "baskets": []}
 
 
 def _load() -> dict:

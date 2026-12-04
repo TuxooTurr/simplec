@@ -13,7 +13,8 @@
     без полей о людях), история отправок.
 
 Интерфейс работает пакетами: сценарий (15 готовых, incident_catalog.SCENARIOS) и строки КЭ (встроенные и свои) — у каждой
-своё количество, приоритет и инструкция.
+своё количество, приоритет и инструкция. Корзины — сохранённые пользователем готовые сообщения с услугами,
+отправляются одним кликом (новые номера и время при каждой отправке).
 """
 
 from __future__ import annotations
@@ -369,7 +370,7 @@ def send_all(built: list[dict], settings: dict) -> list[dict]:
 def get_state() -> dict:
     data = store.read()
     s = data["settings"]
-    return {"settings": s, "library": data["library"], "presets": data["presets"],
+    return {"settings": s, "library": data["library"], "presets": data["presets"], "baskets": data["baskets"],
             "instructionsBlocked": instructions_ready(s)}
 
 
@@ -785,3 +786,125 @@ def delete_service(ci: str) -> dict:
         raise HTTPException(403, "Встроенную КЭ не удаляют")
     store.update(lambda d: d.update(services=[x for x in d["services"] if x.get("ci") != ci]))
     return {"services": cat.all_services()}
+
+
+# ── Корзины: готовый набор конкретных инцидентов с услугами, отправка одним кликом ──
+#
+# Сценарий — шаблон (тексты выбираются случайно при каждой отправке), корзина — чистые данные: массив сообщений Sber ESM,
+# собранный пользователем (по услугам, сценарий — за основу) и поправленный руками. Инструкций у корзины нет.
+# При каждой отправке у сообщения новые id и номер (businessId) — иначе повторный клик обновил бы тот же инцидент,
+# а время сдвигается к моменту отправки с сохранением интервалов между полями (опора — updatedAt).
+
+BASKET_TIME_FIELDS = ("targetDate", "createdAt", "updatedAt", "closeDate", "postedBySberESM", "startDate", "finishDate",
+                      "factStartDate", "factFinishDate")
+
+
+class BasketBody(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    icon: str = Field("shopping-basket", max_length=40)
+    messages: list[dict[str, Any]] = Field(..., min_length=1, max_length=MAX_TOTAL)
+
+
+def basket_ci(msg: Any, i: int) -> str:
+    """Проверить сообщение корзины: объект с заголовком и кодом услуги (itService.code) — по нему строится результат."""
+    from backend.api import incident_catalog as cat
+    if not isinstance(msg, dict):
+        raise HTTPException(422, f"Инцидент {i}: должен быть JSON-объектом")
+    svc = msg.get("itService")
+    ci = svc.get("code") if isinstance(svc, dict) else None
+    if not isinstance(ci, str) or not cat.CI_RE.match(ci.strip()):
+        raise HTTPException(422, f"Инцидент {i}: нет кода услуги (itService.code)")
+    title = msg.get("title")
+    if not isinstance(title, str) or not title.strip():
+        raise HTTPException(422, f"Инцидент {i} ({ci}): нет заголовка (title)")
+    return ci.strip()
+
+
+def _parse_ts(v: Any) -> Optional[datetime]:
+    """2026-08-27T15:55:01.989151000Z → datetime (наносекунды отбрасываются); не время — None."""
+    if not isinstance(v, str):
+        return None
+    m = re.match(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z?$", v.strip())
+    if not m:
+        return None
+    frac = (m.group(2) or "0")[:6].ljust(6, "0")
+    return datetime.strptime(f"{m.group(1)}.{frac}", "%Y-%m-%dT%H:%M:%S.%f").replace(tzinfo=timezone.utc)
+
+
+def refresh_message(msg: dict, now: Optional[datetime] = None) -> dict:
+    """Копия сообщения к отправке: новые id и номер, время — от момента отправки с теми же интервалами."""
+    now = now or datetime.now(timezone.utc)
+    out = json.loads(json.dumps(msg))
+    out["id"] = str(uuid.uuid4())
+    out["businessId"] = inc_number()
+    base = _parse_ts(msg.get("updatedAt"))
+    if base:
+        for k in BASKET_TIME_FIELDS:
+            t = _parse_ts(msg.get(k))
+            if t:
+                out[k] = ts(now, t - base)
+    return out
+
+
+def basket_built(basket: dict, now: Optional[datetime] = None) -> list[dict]:
+    now = now or datetime.now(timezone.utc)
+    out: list[dict] = []
+    for i, msg in enumerate(basket.get("messages") or [], 1):
+        ci = basket_ci(msg, i)
+        m = refresh_message(msg, now)
+        out.append({"ci": ci, "main": True, "message": m, "instruction": "", "summary": m["title"]})
+    if not out:
+        raise HTTPException(422, "Корзина пуста")
+    return out
+
+
+def _basket_record(body: BasketBody, bid: str) -> dict:
+    for i, m in enumerate(body.messages, 1):
+        basket_ci(m, i)
+    return {"id": bid, "name": body.name.strip(), "icon": body.icon.strip() or "shopping-basket",
+            "messages": body.messages, "updated_at": store.stamp()}
+
+
+@router.get("/api/incident-gen/baskets")
+def list_baskets() -> dict:
+    return {"baskets": store.read()["baskets"]}
+
+
+@router.post("/api/incident-gen/baskets")
+def add_basket(body: BasketBody) -> dict:
+    rec = _basket_record(body, store.new_id())
+
+    def fn(d: dict) -> list:
+        d["baskets"].append(rec)
+        return d["baskets"]
+    return {"baskets": store.update(fn), "id": rec["id"]}
+
+
+@router.put("/api/incident-gen/baskets/{bid}")
+def edit_basket(bid: str, body: BasketBody) -> dict:
+    rec = _basket_record(body, bid)
+
+    def fn(d: dict) -> list:
+        idx = next((i for i, b in enumerate(d["baskets"]) if b.get("id") == bid), None)
+        if idx is None:
+            raise HTTPException(404, "Корзины уже нет")
+        d["baskets"][idx] = rec
+        return d["baskets"]
+    return {"baskets": store.update(fn), "id": bid}
+
+
+@router.delete("/api/incident-gen/baskets/{bid}")
+def delete_basket(bid: str) -> dict:
+    def fn(d: dict) -> list:
+        d["baskets"] = [b for b in d["baskets"] if b.get("id") != bid]
+        return d["baskets"]
+    return {"baskets": store.update(fn)}
+
+
+@router.post("/api/incident-gen/baskets/{bid}/send")
+async def send_basket(bid: str) -> dict:
+    data = store.read()
+    basket = next((b for b in data["baskets"] if b.get("id") == bid), None)
+    if basket is None:
+        raise HTTPException(404, "Корзины уже нет")
+    return await _send_built(basket_built(basket), data["settings"], basket.get("name") or "Корзина", "")

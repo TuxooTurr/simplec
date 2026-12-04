@@ -1,7 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Search, X, Plus, Minus, Pencil, Trash2, Loader2, Check, Copy, CheckCheck, ArrowUp, ArrowDown, ArrowUpDown, Eye, EyeOff } from "lucide-react";
+import { Search, X, Plus, Minus, Pencil, Trash2, Loader2, Check, Copy, CheckCheck, ArrowUp, ArrowDown, ArrowUpDown, Eye, EyeOff, Bot, Columns3 } from "lucide-react";
+import KafkaAgentView from "@/components/kafka/KafkaAgentView";
 import { ConnectionsModal, ConnectionRow, FilePathInput, SectionSettingsButton, Select } from "@/components/ui";
 import { usePanelRefresh } from "@/components/ui/RefreshButton";
 import {
@@ -45,8 +46,9 @@ const DEFAULT_COLS: ColumnVisibility = { sender: true, recipient: true, value: t
 /* Выбор подключения и топиков живёт в sessionStorage: переживает навигацию между
    разделами и перезагрузку страницы, но сбрасывается при закрытии вкладки/браузера. */
 const SESSION_KEY = "st_kafka_session";
+type KafkaMode = "topics" | "agent";
 interface KafkaSessionState {
-  connId: string; t1: string; t2: string; t3: string; t4: string; limit: number; topicCount: number;
+  connId: string; t1: string; t2: string; t3: string; t4: string; limit: number; topicCount: number; mode: KafkaMode;
 }
 function readSession(): Partial<KafkaSessionState> {
   if (typeof window === "undefined") return {};
@@ -216,6 +218,9 @@ export default function KafkaSection() {
   const [topicsLoading, setTopicsLoading] = useState(false);
 
   const [limit, setLimit] = useState(initial.current.limit ?? 50);
+  // Режим: «Топики» — колонки сообщений, «Агент» — трассировка параметра по нескольким топикам перепиской
+  const [mode, setMode] = useState<KafkaMode>(initial.current.mode === "agent" ? "agent" : "topics");
+  const agent = mode === "agent";
   const [search, setSearch] = useState("");
   const debounced = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [effSearch, setEffSearch] = useState("");
@@ -244,9 +249,9 @@ export default function KafkaSection() {
 
   // Сохраняем выбор в sessionStorage при любом изменении подключения/топиков/лимита
   useEffect(() => {
-    try { sessionStorage.setItem(SESSION_KEY, JSON.stringify({ connId, t1, t2, t3, t4, limit, topicCount })); }
+    try { sessionStorage.setItem(SESSION_KEY, JSON.stringify({ connId, t1, t2, t3, t4, limit, topicCount, mode })); }
     catch { /* ignore */ }
-  }, [connId, t1, t2, t3, t4, limit, topicCount]);
+  }, [connId, t1, t2, t3, t4, limit, topicCount, mode]);
 
   const [selected, setSelected] = useState<(KafkaMessage & { topic: string }) | null>(null);
   const [detailView, setDetailView] = useState<"json" | "raw">("json");
@@ -279,6 +284,8 @@ export default function KafkaSection() {
   useEffect(() => { reloadConnections(); }, [reloadConnections]);
 
   // load topics when connection changes
+  const [topicsTick, setTopicsTick] = useState(0);
+  const reloadTopics = useCallback(() => setTopicsTick((n) => n + 1), []);
   useEffect(() => {
     if (!connId) { setTopics([]); return; }
     let alive = true;
@@ -288,7 +295,7 @@ export default function KafkaSection() {
       .catch((e) => { if (alive) { setTopics([]); setTopicsErr(e instanceof Error ? e.message : String(e)); } })
       .finally(() => { if (alive) setTopicsLoading(false); });
     return () => { alive = false; };
-  }, [connId]);
+  }, [connId, topicsTick]);
 
   // debounce search (min 3 chars → auto-fire)
   useEffect(() => {
@@ -302,12 +309,13 @@ export default function KafkaSection() {
 
   const loadColumn = useCallback((topic: string, setM: (m: KafkaMessage[]) => void, setL: (b: boolean) => void) => {
     if (!connId || !topic) { setM([]); return; }
+    if (agent) return; // в режиме «Агент» колонки скрыты — брокер зря не читаем; при возврате перечитаются
     setL(true);
     fetchKafkaMessages({ connection_id: connId, topic, limit, filter: effSearch })
       .then((r) => setM(r.messages))
       .catch(() => setM([]))
       .finally(() => setL(false));
-  }, [connId, limit, effSearch]);
+  }, [connId, limit, effSearch, agent]);
 
   useEffect(() => { loadColumn(t1, setM1, setL1); }, [t1, loadColumn]);
   useEffect(() => { loadColumn(t2, setM2, setL2); }, [t2, loadColumn]);
@@ -343,7 +351,7 @@ export default function KafkaSection() {
   };
 
   // «Обновить» — в шапке панели, как у всех разделов.
-  usePanelRefresh(refresh, { title: "Обновить сообщения" });
+  usePanelRefresh(agent ? reloadTopics : refresh, { title: agent ? "Обновить список топиков" : "Обновить сообщения" });
 
   return (
     <div className="flex h-full flex-col p-6">
@@ -358,8 +366,21 @@ export default function KafkaSection() {
           <option value="">— подключение —</option>
           {connections.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
         </Select>
+        {/* Режим раздела */}
+        <div role="tablist" aria-label="Режим просмотра" className="flex items-center gap-0.5 rounded-lg border border-border-main p-0.5">
+          {([
+            { id: "topics" as const, label: "Топики", Icon: Columns3, title: "Колонки последних сообщений топиков" },
+            { id: "agent" as const, label: "Агент", Icon: Bot, title: "Отследить путь параметра по нескольким топикам" },
+          ]).map(({ id, label: mLabel, Icon, title }) => (
+            <button key={id} type="button" role="tab" aria-selected={mode === id} title={title} onClick={() => setMode(id)}
+              className={`flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                mode === id ? "bg-primary text-white" : "text-text-muted hover:bg-bg-subtle hover:text-text-main"}`}>
+              <Icon className="h-3.5 w-3.5" />{mLabel}
+            </button>
+          ))}
+        </div>
         {/* Кол-во рабочих зон для топиков: 2–4 */}
-        <div className="flex items-center gap-1 rounded-lg border border-border-main px-1.5 py-1">
+        {!agent && <div className="flex items-center gap-1 rounded-lg border border-border-main px-1.5 py-1">
           <span className="px-1 text-[11px] text-text-muted">Топики</span>
           <button type="button" onClick={removeLastTopicZone} disabled={topicCount <= MIN_TOPIC_ZONES}
             title="Убрать рабочую зону" className="rounded p-1 text-text-muted hover:bg-bg-subtle hover:text-text-main disabled:cursor-not-allowed disabled:opacity-30">
@@ -370,8 +391,9 @@ export default function KafkaSection() {
             title="Добавить рабочую зону для топика" className="rounded p-1 text-text-muted hover:bg-bg-subtle hover:text-text-main disabled:cursor-not-allowed disabled:opacity-30">
             <Plus className="h-3.5 w-3.5" />
           </button>
-        </div>
+        </div>}
         <div className="ml-auto flex items-center gap-2">
+          {!agent && <>
           {/* Переключатели видимости колонок списка — при 4 зонах места не остаётся,
               поэтому гасим до Offset/Дата и блокируем тумблеры. */}
           <div className="flex items-center gap-1">
@@ -399,13 +421,14 @@ export default function KafkaSection() {
               className="w-16 rounded-lg border border-border-main bg-[var(--color-input-bg)] px-2 py-1 text-xs text-text-main focus:outline-none focus:ring-2 focus:ring-primary/30" />
             сообщений
           </label>
+          </>}
           {/* Настройки раздела — всегда крайняя правая кнопка шапки */}
           <SectionSettingsButton label="Подключения" onClick={() => setManageOpen(true)} />
         </div>
       </div>
 
       {/* Search */}
-      <div className="relative mb-3">
+      {!agent && <div className="relative mb-3">
         <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-text-muted" />
         <input
           value={search}
@@ -416,7 +439,7 @@ export default function KafkaSection() {
         <span className="absolute right-3 top-1/2 -translate-y-1/2 text-[11px] text-text-muted/70">
           {search.trim().length > 0 && search.trim().length < 3 ? "от 3 символов" : "авто-поиск"}
         </span>
-      </div>
+      </div>}
 
       {!connId ? (
         <div className="rounded-xl border border-dashed border-border-main bg-bg-card px-4 py-10 text-center text-sm text-text-muted">
@@ -424,6 +447,9 @@ export default function KafkaSection() {
         </div>
       ) : topicsErr ? (
         <div className="tone-danger rounded-xl border px-4 py-4 text-sm">{topicsErr}</div>
+      ) : agent ? (
+        <KafkaAgentView connId={connId} connections={connections} topics={topics} topicsLoading={topicsLoading}
+          onConnection={(id) => { setConnId(id); setT1(""); setT2(""); setT3(""); setT4(""); setSelected(null); }} />
       ) : (
         <div className="flex min-h-0 flex-1 flex-col gap-3">
           {/* Верхний ряд: рабочие зоны топиков (2–4) — сжимаются равномерно по ширине.
@@ -510,9 +536,9 @@ export default function KafkaSection() {
         </div>
       )}
 
-      <p className="mt-2 text-center text-[11px] text-text-muted/70">
+      {!agent && <p className="mt-2 text-center text-[11px] text-text-muted/70">
         Снапшот последних {limit} сообщений (не realtime). Kafka не индексирует содержимое — поиск идёт по этому окну.
-      </p>
+      </p>}
 
       <KafkaConnectionsModal open={manageOpen} onClose={() => setManageOpen(false)}
         connections={connections} onChanged={reloadConnections} />

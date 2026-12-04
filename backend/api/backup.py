@@ -89,7 +89,7 @@ FILE_SECTION: dict[str, str] = {
     "zephyr_releases.json": "zephyr",
     "ke_catalog.json": "stands", "ms_catalog.json": "stands",
     "log_services.json": "logs", "web_connectors.json": "logs",
-    "kafka_explorer_connections.json": "kafka",
+    "kafka_explorer_connections.json": "kafka", "kafka_trace_templates.json": "kafka",
     "alert_scripts.json": "event_generators", "alert_folders.json": "event_generators", "jobs.json": "event_generators",
     "job_folders.json": "event_generators", "job_history.json": "event_generators", "hub_tiles.json": "event_generators",
     "kernel_audit.json": "event_generators", "teams.json": "event_generators", "incident_gen.json": "event_generators",

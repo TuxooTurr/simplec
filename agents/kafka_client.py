@@ -18,6 +18,10 @@
 import os
 from typing import Optional
 
+# Потолок чтения одного топика: обычный просмотр ограничен 1000 в интерфейсе,
+# трассировка в режиме «Агент» читает глубже — до 5000 последних сообщений.
+MAX_FETCH = 5000
+
 
 class KafkaClient:
 
@@ -149,7 +153,7 @@ class KafkaClient:
         """
         from kafka import KafkaConsumer, TopicPartition  # type: ignore
 
-        limit = max(1, min(int(limit or 50), 1000))
+        limit = max(1, min(int(limit or 50), MAX_FETCH))
         consumer = KafkaConsumer(**cls._build_consumer_kwargs(kafka_cfg))
         messages: list[dict] = []
         try:

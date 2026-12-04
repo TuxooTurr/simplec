@@ -9,19 +9,37 @@ REST:
   POST   /api/kafka/connections/{id}/test   — проверить подключение (список топиков)
   GET    /api/kafka/topics?connection_id=…  — все топики брокера
   POST   /api/kafka/messages                — последние N сообщений топика + серверный фильтр
+  GET    /api/kafka/trace-templates         — шаблоны режима «Агент» (набор топиков для трассировки)
+  POST   /api/kafka/trace-templates         — создать шаблон
+  PUT    /api/kafka/trace-templates/{id}    — изменить шаблон
+  DELETE /api/kafka/trace-templates/{id}    — удалить шаблон
+  POST   /api/kafka/trace                   — запустить трассировку параметра (фоновая задача)
+  GET    /api/kafka/trace/{job_id}          — прогресс, шаги агента и найденные сообщения
+  POST   /api/kafka/trace/{job_id}/cancel   — остановить оставшуюся работу
 
 Это снапшот (НЕ realtime): читаем последние `limit` записей и фильтруем на сервере.
+Режим «Агент» — трассировка параметра по цепочке ключей связи (agents/kafka_trace.py): каждый топик
+читается один раз, ошибка одного топика не скрывает остальные, задача живёт в памяти процесса
+(бэкенд — один worker) и переживает закрытие раздела.
 """
 
 from __future__ import annotations
 
 import asyncio
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from typing import Optional
 
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, HTTPException, Request
+from pydantic import BaseModel
 
-from agents.kafka_client import KafkaClient
+from agents import kafka_trace
+from agents.kafka_client import MAX_FETCH, KafkaClient
+from backend.api.auth import get_current_user
 from db.kafka_explorer_store import KafkaExplorerStore
+from db.kafka_trace_templates_store import KafkaTraceTemplatesStore
 
 router = APIRouter()
 
@@ -47,6 +65,30 @@ class MessagesBody(BaseModel):
     filter: str = ""
 
 
+class TraceTemplateBody(BaseModel):
+    name: Optional[str] = None
+    connection_id: Optional[str] = None
+    topics: Optional[list[str]] = None
+    depth: Optional[int] = None
+    link_keys: Optional[list[str]] = None
+    max_hops: Optional[int] = None
+    use_llm: Optional[bool] = None
+    skill: Optional[str] = None
+
+
+class TraceBody(BaseModel):
+    connection_id: str
+    topics: list[str]
+    query: str
+    depth: int = 500
+    link_keys: list[str] = []
+    max_hops: int = kafka_trace.DEFAULT_MAX_HOPS
+    use_llm: bool = False
+    skill: str = ""
+    provider: str = ""
+    model: str = ""
+
+
 def _require_conn(conn_id: str) -> dict:
     conn = KafkaExplorerStore.get_connection(conn_id)
     if not conn:
@@ -54,21 +96,7 @@ def _require_conn(conn_id: str) -> dict:
     return conn
 
 
-def _matches(msg: dict, needle: str) -> bool:
-    if not needle:
-        return True
-    n = needle.lower()
-    if n in (msg.get("value") or "").lower():
-        return True
-    if n in (str(msg.get("key") or "")).lower():
-        return True
-    for h in msg.get("headers", []):
-        try:
-            if n in f"{h[0]}{h[1]}".lower():
-                return True
-        except (IndexError, TypeError):
-            continue
-    return False
+_matches = kafka_trace.matches
 
 
 @router.get("/api/kafka/connections")
@@ -124,7 +152,7 @@ async def get_topics(connection_id: str) -> dict:
 async def get_messages(body: MessagesBody) -> dict:
     conn = _require_conn(body.connection_id)
     cfg = KafkaExplorerStore.to_kafka_cfg(conn)
-    limit = max(1, min(int(body.limit or 50), 1000))
+    limit = max(1, min(int(body.limit or 50), MAX_FETCH))
     if not body.topic.strip():
         raise HTTPException(status_code=400, detail="Не выбран топик")
     try:
@@ -141,3 +169,168 @@ async def get_messages(body: MessagesBody) -> dict:
         "matched": len(filtered),
         "messages": filtered,
     }
+
+
+# ── Шаблоны режима «Агент» ────────────────────────────────────────────────────
+
+@router.get("/api/kafka/trace-templates")
+def list_trace_templates() -> list[dict]:
+    return KafkaTraceTemplatesStore.list()
+
+
+@router.post("/api/kafka/trace-templates")
+def create_trace_template(body: TraceTemplateBody, request: Request) -> dict:
+    data = body.model_dump()
+    if not (data.get("name") or "").strip():
+        raise HTTPException(status_code=400, detail="Укажите имя шаблона")
+    if not [t for t in (data.get("topics") or []) if str(t).strip()]:
+        raise HTTPException(status_code=400, detail="Выберите хотя бы один топик")
+    user = get_current_user(request) or {}
+    return KafkaTraceTemplatesStore.create(data, author=user.get("display_name") or user.get("login") or "")
+
+
+@router.put("/api/kafka/trace-templates/{tpl_id}")
+def update_trace_template(tpl_id: str, body: TraceTemplateBody) -> dict:
+    data = body.model_dump()
+    if data.get("topics") is not None and not [t for t in data["topics"] if str(t).strip()]:
+        raise HTTPException(status_code=400, detail="Выберите хотя бы один топик")
+    updated = KafkaTraceTemplatesStore.update(tpl_id, data)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Шаблон не найден")
+    return updated
+
+
+@router.delete("/api/kafka/trace-templates/{tpl_id}")
+def delete_trace_template(tpl_id: str) -> dict:
+    if not KafkaTraceTemplatesStore.delete(tpl_id):
+        raise HTTPException(status_code=404, detail="Шаблон не найден")
+    return {"status": "deleted"}
+
+
+# ── Трассировка (режим «Агент») ───────────────────────────────────────────────
+
+_JOBS: dict[str, dict] = {}
+_JOBS_LOCK = threading.Lock()
+_JOBS_KEEP = 30                 # последние задачи в памяти; старые выбрасываются
+_READ_WORKERS = 4               # параллельное чтение топиков — брокер не заваливаем
+
+
+def _job_view(job: dict) -> dict:
+    tr: Optional[kafka_trace.Trace] = job.get("trace")
+    return {
+        "id": job["id"], "status": job["status"], "query": job["query"], "error": job.get("error", ""),
+        "started_at": job["started_at"], "finished_at": job.get("finished_at"),
+        "topics": job["topics"],
+        "steps": list(tr.steps) if tr else list(job.get("pre_steps", [])),
+        "items": tr.result_items() if tr else [],
+        "truncated": bool(tr and tr.truncated),
+        "summary": job.get("summary", ""),
+        "ai_summary": job.get("ai_summary", ""),
+    }
+
+
+def _llm_chooser(body: TraceBody):
+    from agents.llm_client import LLMClient, Message
+
+    def ask(prompt: str, max_tokens: int) -> str:
+        llm = LLMClient(provider=body.provider)
+        return llm.chat([Message(role="user", content=prompt)], temperature=0.1,
+                        max_tokens=max_tokens, model=body.model).content
+
+    def choose(ctx: dict) -> dict:
+        return kafka_trace.parse_json_answer(ask(kafka_trace.chooser_prompt(body.skill, ctx), 1200))
+
+    return choose, ask
+
+
+def _run_trace(job: dict, body: TraceBody, cfg: dict) -> None:
+    cancelled = lambda: job["cancel"]  # noqa: E731
+    cache: dict[str, list[dict]] = {}
+
+    def read(topic_row: dict) -> None:
+        if cancelled():
+            topic_row["status"] = "cancelled"
+            return
+        topic_row["status"] = "reading"
+        try:
+            msgs = KafkaClient.fetch_recent(topic_row["topic"], body.depth, cfg)
+            cache[topic_row["topic"]] = msgs
+            topic_row.update(status="done", scanned=len(msgs))
+        except Exception as exc:  # noqa: BLE001 — ошибка одного топика не скрывает остальные
+            topic_row.update(status="error", error=str(exc)[:300])
+
+    try:
+        with ThreadPoolExecutor(max_workers=_READ_WORKERS) as pool:
+            list(pool.map(read, job["topics"]))
+        if cancelled():
+            job["status"] = "cancelled"
+            return
+        # порядок топиков — как выбрал пользователь (от него зависит цвет в чате)
+        ordered = {t["topic"]: cache[t["topic"]] for t in job["topics"] if t["topic"] in cache}
+        chooser, ask = _llm_chooser(body) if body.use_llm else (None, None)
+        tr = kafka_trace.Trace(ordered, body.query, body.link_keys, body.max_hops,
+                               chooser=chooser, cancelled=cancelled)
+        tr.steps.extend(job.get("pre_steps", []))
+        job["trace"] = tr
+        failed = [t["topic"] for t in job["topics"] if t["status"] == "error"]
+        if failed:
+            tr.step("warn", f"Не прочитаны топики: {', '.join(failed)} — путь может быть неполным.")
+        tr.run()
+        for t in job["topics"]:
+            t["matched"] = sum(1 for it in tr.items.values() if it["topic"] == t["topic"])
+        job["summary"] = tr.path_summary()
+        if ask and tr.items and not cancelled():
+            try:
+                job["ai_summary"] = ask(kafka_trace.summary_prompt(body.skill, body.query, tr.result_items()), 800).strip()
+            except Exception as exc:  # noqa: BLE001
+                tr.step("warn", f"ИИ-слой не смог описать путь: {str(exc)[:160]}")
+        job["status"] = "cancelled" if cancelled() else "done"
+    except Exception as exc:  # noqa: BLE001
+        job.update(status="error", error=str(exc)[:500])
+    finally:
+        job["finished_at"] = time.time()
+
+
+@router.post("/api/kafka/trace")
+def start_trace(body: TraceBody) -> dict:
+    conn = _require_conn(body.connection_id)
+    topics = list(dict.fromkeys(t.strip() for t in body.topics if t and t.strip()))
+    if not topics:
+        raise HTTPException(status_code=400, detail="Выберите хотя бы один топик")
+    if len(body.query.strip()) < 3:
+        raise HTTPException(status_code=400, detail="Параметр поиска — от 3 символов")
+    body.depth = max(10, min(int(body.depth or 500), MAX_FETCH))
+    job = {
+        "id": uuid.uuid4().hex[:12], "status": "running", "query": body.query.strip(), "cancel": False,
+        "started_at": time.time(),
+        "topics": [{"topic": t, "status": "pending", "scanned": 0, "matched": 0, "error": ""} for t in topics],
+        "pre_steps": [{"kind": "info", "text": f"Читаю последние {body.depth} сообщений в {len(topics)} топиках"
+                                              f"{' · ИИ-слой включён' if body.use_llm else ''}."}],
+    }
+    with _JOBS_LOCK:
+        _JOBS[job["id"]] = job
+        for old in sorted(_JOBS.values(), key=lambda j: j["started_at"])[:-_JOBS_KEEP]:
+            if old["status"] != "running":
+                _JOBS.pop(old["id"], None)
+    cfg = KafkaExplorerStore.to_kafka_cfg(conn)
+    threading.Thread(target=_run_trace, args=(job, body, cfg), daemon=True, name=f"kafka-trace-{job['id']}").start()
+    return {"job_id": job["id"]}
+
+
+def _require_job(job_id: str) -> dict:
+    job = _JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Трассировка не найдена (бэкенд перезапускался?)")
+    return job
+
+
+@router.get("/api/kafka/trace/{job_id}")
+def get_trace(job_id: str) -> dict:
+    return _job_view(_require_job(job_id))
+
+
+@router.post("/api/kafka/trace/{job_id}/cancel")
+def cancel_trace(job_id: str) -> dict:
+    job = _require_job(job_id)
+    job["cancel"] = True
+    return {"status": "cancelling"}

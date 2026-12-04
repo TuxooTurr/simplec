@@ -103,3 +103,122 @@ export function fetchKafkaMessages(params: {
     }),
   });
 }
+
+/* ── Режим «Агент»: шаблоны набора топиков для трассировки параметра ── */
+
+/** Глубина поиска — сколько последних сообщений читаем в каждом топике. */
+export const TRACE_DEPTH_MIN = 10;
+export const TRACE_DEPTH_MAX = 5000;
+
+export const TRACE_HOPS_MAX = 8;
+/** Поля, по которым агент связывает сообщения без настройки (бэкенд: agents/kafka_trace.py). */
+export const DEFAULT_LINK_KEYS = ["contextId", "correlationId", "requestId", "traceId", "sessionId", "conversationId", "processId"];
+
+export interface KafkaTraceTemplate {
+  id: string;
+  name: string;
+  connection_id: string;
+  topics: string[];
+  depth: number;
+  /** Дополнительные поля связи сверх DEFAULT_LINK_KEYS. */
+  link_keys: string[];
+  max_hops: number;
+  use_llm: boolean;
+  /** Навык: правила цепочки своими словами — подсказка ИИ-слою. */
+  skill: string;
+  created_by?: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export type KafkaTraceTemplateBody = Partial<Pick<KafkaTraceTemplate,
+  "name" | "connection_id" | "topics" | "depth" | "link_keys" | "max_hops" | "use_llm" | "skill">>;
+
+export function listKafkaTraceTemplates(): Promise<KafkaTraceTemplate[]> {
+  return fetchJson("/api/kafka/trace-templates");
+}
+
+export function createKafkaTraceTemplate(body: KafkaTraceTemplateBody): Promise<KafkaTraceTemplate> {
+  return fetchJson("/api/kafka/trace-templates", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+export function updateKafkaTraceTemplate(id: string, body: KafkaTraceTemplateBody): Promise<KafkaTraceTemplate> {
+  return fetchJson(`/api/kafka/trace-templates/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+export function deleteKafkaTraceTemplate(id: string): Promise<{ status: string }> {
+  return fetchJson(`/api/kafka/trace-templates/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+/* ── Трассировка: фоновая задача на бэкенде ── */
+
+export interface KafkaTraceParams {
+  connection_id: string;
+  topics: string[];
+  query: string;
+  depth: number;
+  link_keys: string[];
+  max_hops: number;
+  use_llm: boolean;
+  skill: string;
+  provider?: string;
+}
+
+export type TraceStepKind = "info" | "found" | "empty" | "link" | "agent" | "warn";
+export interface KafkaTraceStep { kind: TraceStepKind; text: string; term?: string; field?: string; topic?: string; source?: string }
+
+export interface KafkaTraceItem extends KafkaMessage {
+  id: string;
+  topic: string;
+  /** 0 — найдено по исходному параметру, 1+ — по ключу связи. */
+  hop: number;
+  via: string;
+  via_field: string;
+}
+
+export interface KafkaTraceTopicRow {
+  topic: string;
+  status: "pending" | "reading" | "done" | "error" | "cancelled";
+  scanned: number;
+  matched: number;
+  error: string;
+}
+
+export interface KafkaTraceView {
+  id: string;
+  status: "running" | "done" | "cancelled" | "error";
+  query: string;
+  error: string;
+  started_at: number;
+  finished_at: number | null;
+  topics: KafkaTraceTopicRow[];
+  steps: KafkaTraceStep[];
+  items: KafkaTraceItem[];
+  truncated: boolean;
+  summary: string;
+  ai_summary: string;
+}
+
+export function startKafkaTrace(params: KafkaTraceParams): Promise<{ job_id: string }> {
+  return fetchJson("/api/kafka/trace", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(params),
+  });
+}
+
+export function getKafkaTrace(jobId: string): Promise<KafkaTraceView> {
+  return fetchJson(`/api/kafka/trace/${encodeURIComponent(jobId)}`);
+}
+
+export function cancelKafkaTrace(jobId: string): Promise<{ status: string }> {
+  return fetchJson(`/api/kafka/trace/${encodeURIComponent(jobId)}/cancel`, { method: "POST" });
+}

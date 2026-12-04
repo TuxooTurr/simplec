@@ -5,6 +5,7 @@
   • перехватывает исходящие HTTP-запросы (`requests` и `httpx`) — в сеть не уходит ничего; Jira, Confluence,
     Bitbucket, Allure TestOps и Jenkins отвечают заготовками (backend/mock/*.py), остальное — 501 с понятным текстом;
   • подменяет LLM-клиент: подключения GigaChat «готовы», ответ — заготовка;
+  • подменяет чтение Kafka («Просмотр Kafka»): топики и сообщения — заготовки backend/mock/kafka.py;
   • в мок-базе заполняет пустые маркеры доступа заглушками, чтобы экраны не просили войти.
 
 Данные мок-режима — в `data_mock/` и `data_mock/shark_mock.db` (db/paths.py), настоящие не трогаются.
@@ -176,8 +177,9 @@ def seed_settings() -> None:
 
 
 def install() -> None:
-    from backend.mock import llm
+    from backend.mock import kafka, llm
     _patch_requests()
     _patch_httpx()
     llm.install()
+    kafka.install()
     logger.warning("SHARK_MOCK=1 — мок-режим: внешние сервисы и LLM — заготовки, данные в data_mock/")

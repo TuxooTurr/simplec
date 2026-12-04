@@ -396,6 +396,11 @@ def _put_issue(key: str, body: dict) -> Reply:
     return Reply(204, None)
 
 
+LINK_TYPES = [{"id": "1", "name": "Relates", "inward": "relates to", "outward": "relates to"},
+              {"id": "2", "name": "Blocks", "inward": "is blocked by", "outward": "blocks"},
+              {"id": "3", "name": "Bug", "inward": "has a bug", "outward": "is a bug for"}]
+
+
 def _add_link(body: dict) -> None:
     """Связь двух задач — в обе стороны, как её показывает Jira (issuelinks у каждой)."""
     a = str((body.get("inwardIssue") or {}).get("key") or "").upper()
@@ -403,7 +408,8 @@ def _add_link(body: dict) -> None:
     kind = (body.get("type") or {}).get("name") or "Relates"
     if not a or not b:
         return
-    t = {"name": kind, "inward": "relates to", "outward": "relates to"}
+    t = next(({k: x[k] for k in ("name", "inward", "outward")} for x in LINK_TYPES if x["name"] == kind),
+             {"name": kind, "inward": "relates to", "outward": "relates to"})
     for me, other, side in ((a, b, "outwardIssue"), (b, a, "inwardIssue")):
         links = list(issue(me)["fields"].get("issuelinks") or [])
         if not any((x.get("outwardIssue") or x.get("inwardIssue") or {}).get("key") == other for x in links):
@@ -583,8 +589,7 @@ def handle(method: str, path: str, params: dict, body: Any) -> Optional[Reply]:
     if t == "resolution":
         return ok(RESOLUTIONS)
     if t == "issueLinkType":
-        return ok({"issueLinkTypes": [{"id": "1", "name": "Relates", "inward": "relates to", "outward": "relates to"},
-                                      {"id": "2", "name": "Blocks", "inward": "is blocked by", "outward": "blocks"}]})
+        return ok({"issueLinkTypes": LINK_TYPES})
     if t == "project":
         return ok(PROJECTS)
     if t == "user":

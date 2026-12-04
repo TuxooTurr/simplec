@@ -1004,12 +1004,45 @@ def link_type_name(cfg: dict) -> str:
         or (names[0] if names else "Relates")
 
 
-def link_issue(cfg: dict, key: str, other: str, warnings: list[str]) -> bool:
-    """Связь key ↔ other типом «Relates» (или подходящим из типов этой Jira). Не вышло — предупреждение, не ошибка."""
-    pick = link_type_name(cfg)
+# Дефект к стори — связь «is a bug for» (решение владельца 04.12.2026), а не «relates to».
+_BUG_FOR = "is a bug for"
+
+
+def bug_link_type(cfg: dict) -> tuple[str, bool] | None:
+    """Тип связи, у которого одно из направлений — «is a bug for». Второе значение — True, если это outward.
+    Типа нет (или список типов недоступен) — None."""
     try:
-        _jira_request(cfg, "POST", "/rest/api/2/issueLink",
-                      json_body={"type": {"name": pick}, "inwardIssue": {"key": key}, "outwardIssue": {"key": other}})
+        types = _jira_request(cfg, "GET", "/rest/api/2/issueLinkType").get("issueLinkTypes") or []
+    except HTTPException as e:
+        logger.warning("Jira link: типы связей недоступны: %s", e.detail)
+        return None
+    for t in types:
+        if (t.get("outward") or "").strip().casefold() == _BUG_FOR and t.get("name"):
+            return t["name"], True
+    for t in types:
+        if (t.get("inward") or "").strip().casefold() == _BUG_FOR and t.get("name"):
+            return t["name"], False
+    return None
+
+
+def link_issue(cfg: dict, key: str, other: str, warnings: list[str]) -> bool:
+    """Связь созданного дефекта key со стори other: «key is a bug for other». Такого типа в Jira нет — «Relates»
+    (или подходящий) и предупреждение. Не вышло — предупреждение, не ошибка.
+
+    Направление в REST Jira: задача из inwardIssue показывает описание outward, из outwardIssue — inward.
+    Поэтому дефект ставится в inwardIssue, если «is a bug for» — outward типа, и в outwardIssue, если inward."""
+    bug = bug_link_type(cfg)
+    if bug:
+        pick, outward = bug
+        pair = ({"inwardIssue": {"key": key}, "outwardIssue": {"key": other}} if outward
+                else {"inwardIssue": {"key": other}, "outwardIssue": {"key": key}})
+    else:
+        pick = link_type_name(cfg)
+        pair = {"inwardIssue": {"key": key}, "outwardIssue": {"key": other}}
+    try:
+        _jira_request(cfg, "POST", "/rest/api/2/issueLink", json_body={"type": {"name": pick}, **pair})
+        if not bug:
+            warnings.append(f"В Jira нет типа связи «{_BUG_FOR}» — {key} связан с {other} типом «{pick}».")
         logger.info("Jira link: %s ↔ %s (%s)", key, other, pick)
         return True
     except HTTPException as e:

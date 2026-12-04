@@ -604,10 +604,32 @@ export async function testTestDataConnection(id: string): Promise<{ status: stri
   return fetchJson(`/api/testdata/connections/${id}/test`, { method: "POST" });
 }
 
-export async function introspectTestDataConnection(
-  id: string,
-): Promise<{ schema: Record<string, unknown[]>; table_count: number; column_count: number; total_tables?: number; truncated?: boolean }> {
+/** Получение схемы — фоновая задача: на большой базе это минуты, синхронный запрос рвался прокси через 5 минут. */
+export async function startTestDataIntrospect(id: string): Promise<{ job_id: string }> {
   return fetchJson(`/api/testdata/connections/${id}/introspect`, { method: "POST" });
+}
+
+export interface IntrospectJob {
+  id: string;
+  connection_id: string;
+  status: "running" | "done" | "cancelled" | "error";
+  /** connect — подключение, list — список таблиц, tables — колонки и ключи по таблицам */
+  phase: "connect" | "list" | "tables";
+  done: number;
+  total: number;
+  error: string;
+  table_count?: number;
+  column_count?: number;
+  total_tables?: number;
+  truncated?: boolean;
+}
+
+export async function getTestDataIntrospect(jobId: string): Promise<IntrospectJob> {
+  return fetchJson(`/api/testdata/introspect-jobs/${encodeURIComponent(jobId)}`);
+}
+
+export async function cancelTestDataIntrospect(jobId: string): Promise<{ status: string }> {
+  return fetchJson(`/api/testdata/introspect-jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST" });
 }
 
 export async function executeTestDataQuery(params: {

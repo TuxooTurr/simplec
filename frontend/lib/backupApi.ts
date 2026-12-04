@@ -117,8 +117,9 @@ export function browserSummary(b: BackupFile): Record<string, number> {
 
 /* ── Выгрузка и восстановление ───────────────────────────────────────────── */
 
-export async function makeBackup(scope: string): Promise<BackupFile> {
-  const server = await fetchJson<BackupFile>(`/api/backup/export?scope=${encodeURIComponent(scope)}`);
+/** dbPasswords — оставить в файле пароли подключений к БД «Тестовых данных» (открытым текстом). */
+export async function makeBackup(scope: string, dbPasswords = false): Promise<BackupFile> {
+  const server = await fetchJson<BackupFile>(`/api/backup/export?scope=${encodeURIComponent(scope)}&db_passwords=${dbPasswords}`);
   return { ...server, browser: { localStorage: browserData(scope) } };
 }
 

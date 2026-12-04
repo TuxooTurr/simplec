@@ -13,7 +13,9 @@ LLM-генерация SQL, предложение скриптов создан
     PUT    /api/testdata/connections/{id}           — обновить подключение
     DELETE /api/testdata/connections/{id}           — удалить подключение
     POST   /api/testdata/connections/{id}/test      — тест соединения
-    POST   /api/testdata/connections/{id}/introspect — получить схему БД
+    POST   /api/testdata/connections/{id}/introspect — получить схему БД (фоновая задача → job_id)
+    GET    /api/testdata/introspect-jobs/{job_id}     — прогресс получения схемы и итог
+    POST   /api/testdata/introspect-jobs/{job_id}/cancel — остановить
 
   Запросы:
     POST   /api/testdata/query                      — выполнить SELECT
@@ -24,13 +26,16 @@ LLM-генерация SQL, предложение скриптов создан
 import asyncio
 import logging
 import re
+import threading
+import time
+import uuid
 from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, File, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
-from backend.api.db_connector import describe_db_error, get_db_connection, introspect_schema, load_jdbc_driver
+from backend.api.db_connector import IntrospectCancelled, describe_db_error, get_db_connection, introspect_schema, load_jdbc_driver
 from db.jdbc_drivers_store import JdbcDriversStore
 from db.testdata_connections import TestDataConnectionsStore
 
@@ -100,6 +105,306 @@ def _schema_to_text(schema: dict, db_name: str = "") -> str:
             cols_desc.append(f"  {col['name']} {col['type']} {nullable}")
         lines.append(f"TABLE {table_name} (\n" + ",\n".join(cols_desc) + "\n)")
     return "\n\n".join(lines)
+
+
+# ── Execute query ─────────────────────────────────────────────────────────────
+
+def _execute_query(conn, sql: str) -> dict:
+    """
+    Выполняет SELECT-запрос и возвращает результат.
+    Returns: {"columns": [...], "rows": [...], "row_count": int}
+    """
+    cur = conn.cursor()
+    cur.execute(sql)
+    columns = [desc[0] for desc in cur.description] if cur.description else []
+    rows = cur.fetchall()
+    cur.close()
+
+    # Конвертируем значения в JSON-совместимые типы
+    json_rows = []
+    for row in rows:
+        json_row = []
+        for val in row:
+            if val is None:
+                json_row.append(None)
+            elif isinstance(val, (int, float, bool)):
+                json_row.append(val)
+            elif isinstance(val, bytes):
+                json_row.append(val.hex()[:100])
+            else:
+                json_row.append(str(val))
+        json_rows.append(json_row)
+
+    return {
+        "columns": columns,
+        "rows": json_rows,
+        "row_count": len(json_rows),
+    }
+
+
+# ── LLM helpers ──────────────────────────────────────────────────────────────
+
+def _generate_sql_via_llm(
+    provider: str,
+    requirement: str,
+    schemas_text: str,
+    db_type: str = "postgresql",
+) -> str:
+    """LLM генерирует SELECT-запрос на основании требования и схемы БД."""
+    from agents.llm_client import LLMClient, Message
+
+    llm = LLMClient(provider=provider)
+
+    prompt = f"""Ты — эксперт по SQL. Сгенерируй ТОЛЬКО SELECT-запрос для поиска тестовых данных.
+
+ТРЕБОВАНИЕ:
+{requirement}
+
+СХЕМА БАЗЫ ДАННЫХ ({db_type.upper()}):
+{schemas_text}
+
+ПРАВИЛА:
+1. ТОЛЬКО SELECT-запросы. Никаких INSERT, UPDATE, DELETE, DROP, ALTER, CREATE.
+2. Используй синтаксис {db_type.upper()}.
+3. Ограничь результат — добавь LIMIT 100 (или FETCH FIRST 100 ROWS ONLY для Oracle).
+4. Используй понятные алиасы для колонок.
+5. Если требование неоднозначно — выбирай наиболее вероятную интерпретацию.
+6. Верни ТОЛЬКО SQL-запрос, без пояснений, без markdown-разметки.
+
+SQL:"""
+
+    response = llm.chat_continued(
+        [Message(role="user", content=prompt)],
+        continuation_instruction=(
+            "Продолжи SQL-запрос точно с того места, где он оборвался. "
+            "НЕ повторяй уже написанное — только продолжение."
+        ),
+    )
+    # Очищаем от markdown code blocks
+    sql = (response.content or "").strip()
+    sql = re.sub(r'^```(?:sql)?\s*', '', sql)
+    sql = re.sub(r'\s*```$', '', sql)
+    return sql.strip()
+
+
+def _suggest_insert_script(
+    provider: str,
+    requirement: str,
+    schemas_text: str,
+    db_type: str = "postgresql",
+    query_result_empty: bool = True,
+) -> str:
+    """LLM генерирует INSERT-скрипт для создания тестовых данных (НЕ выполняется!)."""
+    from agents.llm_client import LLMClient, Message
+
+    llm = LLMClient(provider=provider)
+
+    prompt = f"""Ты — эксперт по SQL и тестовым данным. Подходящие тестовые данные НЕ НАЙДЕНЫ в базе.
+
+Сгенерируй SQL-скрипт для СОЗДАНИЯ необходимых тестовых данных.
+
+ТРЕБОВАНИЕ:
+{requirement}
+
+СХЕМА БАЗЫ ДАННЫХ ({db_type.upper()}):
+{schemas_text}
+
+ПРАВИЛА:
+1. Создай INSERT-скрипт с реалистичными тестовыми данными.
+2. Используй синтаксис {db_type.upper()}.
+3. Добавь комментарии к каждому блоку INSERT.
+4. Если нужных таблиц нет — добавь CREATE TABLE перед INSERT.
+5. Генерируй 5-10 строк данных для каждой таблицы.
+6. Данные должны соответствовать требованию и быть реалистичными.
+7. Добавь в начале комментарий: -- ⚠️ СКРИПТ НЕ ВЫПОЛНЕН АВТОМАТИЧЕСКИ. Проверьте и запустите вручную.
+8. Верни ТОЛЬКО SQL-скрипт.
+
+SQL:"""
+
+    # Многотабличный INSERT-скрипт легко упирается в лимит — обрыв здесь особенно
+    # вреден: незакрытый оператор, если бы кто-то запустил его не глядя.
+    response = llm.chat_continued(
+        [Message(role="user", content=prompt)],
+        continuation_instruction=(
+            "Продолжи SQL-скрипт точно с того места, где он оборвался. "
+            "НЕ повторяй уже написанное — только продолжение."
+        ),
+    )
+    sql = (response.content or "").strip()
+    sql = re.sub(r'^```(?:sql)?\s*', '', sql)
+    sql = re.sub(r'\s*```$', '', sql)
+    return sql.strip()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  REST API ENDPOINTS
+# ══════════════════════════════════════════════════════════════════════════════
+
+# ── CRUD: Connections ─────────────────────────────────────────────────────────
+
+def _enrich_with_driver(conn: dict) -> dict:
+    """Добавляет driver_name/sql_dialect (для бейджей на фронте) — денормализовано из реестра драйверов."""
+    driver = JdbcDriversStore.get_driver(conn.get("driver_id", ""))
+    conn["driver_name"] = driver["name"] if driver else "неизвестный драйвер"
+    conn["sql_dialect"] = driver["sql_dialect"] if driver else "generic"
+    return conn
+
+
+@router.get("/api/testdata/connections")
+def list_connections() -> list[dict]:
+    return [_enrich_with_driver(c) for c in TestDataConnectionsStore.list_connections()]
+
+
+class ConnectionCreateRequest(BaseModel):
+    display_name: str = Field(..., min_length=1, max_length=100)
+    driver_id: str = Field(..., min_length=1)  # id драйвера из реестра «Настройка драйверов»
+    host: str = Field(default="localhost")
+    port: int = Field(default=5432)
+    db_name: str = Field(default="")
+    login: str = Field(default="")
+    password: str = Field(default="")
+    schema_name: str = Field(default="")  # для Oracle-подобных драйверов: схема
+
+
+@router.post("/api/testdata/connections")
+def create_connection(req: ConnectionCreateRequest) -> dict:
+    if not JdbcDriversStore.get_driver(req.driver_id):
+        raise HTTPException(status_code=400, detail="Драйвер не найден — выберите его в «Настройке драйверов»")
+    conn = TestDataConnectionsStore.create_connection(req.model_dump())
+    # Маскируем пароль в ответе
+    conn_safe = _enrich_with_driver({**conn})
+    if conn_safe.get("password"):
+        conn_safe["password"] = "••••••••"
+    return {"connection": conn_safe}
+
+
+@router.put("/api/testdata/connections/{conn_id}")
+def update_connection(conn_id: str, req: ConnectionCreateRequest) -> dict:
+    if not JdbcDriversStore.get_driver(req.driver_id):
+        raise HTTPException(status_code=400, detail="Драйвер не найден — выберите его в «Настройке драйверов»")
+    updated = TestDataConnectionsStore.update_connection(conn_id, req.model_dump())
+    if not updated:
+        raise HTTPException(status_code=404, detail="Подключение не найдено")
+    safe = _enrich_with_driver({**updated})
+    if safe.get("password"):
+        safe["password"] = "••••••••"
+    return {"connection": safe}
+
+
+@router.delete("/api/testdata/connections/{conn_id}")
+def delete_connection(conn_id: str) -> dict:
+    ok = TestDataConnectionsStore.delete_connection(conn_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Подключение не найдено")
+    return {"status": "deleted"}
+
+
+# ── Test connection ───────────────────────────────────────────────────────────
+
+@router.post("/api/testdata/connections/{conn_id}/test")
+async def test_connection(conn_id: str) -> dict:
+    conn_cfg = TestDataConnectionsStore.get_connection(conn_id)
+    if not conn_cfg:
+        raise HTTPException(status_code=404, detail="Подключение не найдено")
+
+    def _test():
+        try:
+            conn, driver = get_db_connection(conn_cfg)
+            cur = conn.cursor()
+            if driver.get("sql_dialect") == "oracle":
+                cur.execute("SELECT 1 FROM DUAL")
+            else:
+                cur.execute("SELECT 1")
+            cur.fetchone()
+            cur.close()
+            conn.close()
+            return {"status": "green", "message": "Соединение установлено"}
+        except Exception as e:
+            return {"status": "red", "message": f"Ошибка подключения: {describe_db_error(e)}"}
+
+    return await asyncio.to_thread(_test)
+
+
+# ── Schema introspect ─────────────────────────────────────────────────────────
+
+# На большой базе схема собирается минутами (по 4 запроса метаданных на таблицу), а прокси фронта
+# рвёт запрос через 5 минут голым «Internal Server Error». Поэтому — фоновая задача с прогрессом и отменой:
+# закрытие окна её не прерывает, кэш схемы перезаписывается только полным успешным результатом.
+_INTROSPECT_JOBS: dict[str, dict] = {}
+_INTROSPECT_LOCK = threading.Lock()
+
+
+def _introspect_view(job: dict) -> dict:
+    return {k: job.get(k) for k in ("id", "connection_id", "status", "phase", "done", "total", "error",
+                                    "table_count", "column_count", "total_tables", "truncated", "started_at", "finished_at")}
+
+
+def _run_introspect(job: dict, conn_cfg: dict) -> None:
+    stats: dict = {}
+
+    def progress(done: int, total: int) -> None:
+        job.update(phase="tables", done=done, total=total)
+
+    try:
+        conn, _driver = get_db_connection(conn_cfg)
+        try:
+            job["phase"] = "list"
+            schema = introspect_schema(conn, stats=stats, progress=progress, cancelled=lambda: job["cancel"])
+        finally:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001 — закрытие не должно скрывать результат
+                pass
+        TestDataConnectionsStore.update_cached_schema(job["connection_id"], schema)
+        job.update(status="done", table_count=len(schema),
+                   column_count=sum(len(cols) for cols in schema.values()),
+                   # Неполная выборка обозначается: сколько таблиц в базе и сработал ли предохранитель.
+                   total_tables=stats.get("total", len(schema)), truncated=bool(stats.get("truncated")))
+    except IntrospectCancelled:
+        job["status"] = "cancelled"
+    except Exception as e:  # noqa: BLE001
+        job.update(status="error", error=f"Ошибка introspect: {describe_db_error(e)}")
+    finally:
+        job["finished_at"] = time.time()
+
+
+@router.post("/api/testdata/connections/{conn_id}/introspect")
+def introspect_connection(conn_id: str) -> dict:
+    conn_cfg = TestDataConnectionsStore.get_connection(conn_id)
+    if not conn_cfg:
+        raise HTTPException(status_code=404, detail="Подключение не найдено")
+    with _INTROSPECT_LOCK:
+        # Уже идёт по этому подключению — возвращаем ту же задачу, второй параллельный обход базе не нужен
+        for job in _INTROSPECT_JOBS.values():
+            if job["connection_id"] == conn_id and job["status"] == "running":
+                return {"job_id": job["id"]}
+        job = {"id": uuid.uuid4().hex[:12], "connection_id": conn_id, "status": "running", "phase": "connect",
+               "done": 0, "total": 0, "error": "", "cancel": False, "started_at": time.time(), "finished_at": None}
+        _INTROSPECT_JOBS[job["id"]] = job
+        for old in sorted(_INTROSPECT_JOBS.values(), key=lambda j: j["started_at"])[:-20]:
+            if old["status"] != "running":
+                _INTROSPECT_JOBS.pop(old["id"], None)
+    threading.Thread(target=_run_introspect, args=(job, conn_cfg), daemon=True,
+                     name=f"introspect-{job['id']}").start()
+    return {"job_id": job["id"]}
+
+
+def _require_introspect_job(job_id: str) -> dict:
+    job = _INTROSPECT_JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Задача получения схемы не найдена (бэкенд перезапускался?)")
+    return job
+
+
+@router.get("/api/testdata/introspect-jobs/{job_id}")
+def get_introspect_job(job_id: str) -> dict:
+    return _introspect_view(_require_introspect_job(job_id))
+
+
+@router.post("/api/testdata/introspect-jobs/{job_id}/cancel")
+def cancel_introspect_job(job_id: str) -> dict:
+    _require_introspect_job(job_id)["cancel"] = True
+    return {"status": "cancelling"}
 
 
 # ── Execute query ─────────────────────────────────────────────────────────────

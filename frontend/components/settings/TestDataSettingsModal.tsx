@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState, useRef } from "react";
 import {
-  AlertTriangle, Check, Database, Loader2, Pencil, Play, Plus, Save, Settings2, Trash2,
+  AlertTriangle, Check, Database, Loader2, Pencil, Play, Plus, Save, Settings2, Square, Trash2,
 } from "lucide-react";
 
 import {
@@ -10,11 +10,12 @@ import {
 } from "@/components/ui";
 import {
   listTestDataConnections, createTestDataConnection, updateTestDataConnection,
-  deleteTestDataConnection, testTestDataConnection, introspectTestDataConnection,
+  deleteTestDataConnection, testTestDataConnection,
   listJdbcDrivers, createJdbcDriver, updateJdbcDriver, deleteJdbcDriver,
   uploadJdbcDriverLibrary, setJdbcDriverLibraryPath, removeJdbcDriverLibrary, testJdbcDriver,
   type TestDataConnection, type TestDataConnectionCreate, type JdbcDriver, type JdbcDriverSettings,
 } from "@/lib/api";
+import { cancelIntrospect, onIntrospectDone, progressText, resultText, startIntrospect, useIntrospectJobs } from "@/lib/introspectJobs";
 
 // ── Подключения к БД ──────────────────────────────────────────────────────────
 
@@ -32,7 +33,14 @@ export function TestDataConnectionsModal({ open, onClose, connections, drivers, 
   const [form, setForm] = useState<TestDataConnectionCreate & { id?: string }>(EMPTY_TD_CONN);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
-  const [introspecting, setIntrospecting] = useState<string | null>(null);
+  const jobs = useIntrospectJobs();
+  // Схема собрана (в т.ч. пока окно было закрыто) — перечитываем подключения: в строке видно новое число таблиц
+  const refreshRef = useRef(onRefresh);
+  refreshRef.current = onRefresh;
+  useEffect(() => onIntrospectDone((job) => {
+    void refreshRef.current();
+    setMsg({ ok: job.status === "done" && !job.truncated, text: resultText(job) });
+  }), []);
 
   function setField<K extends keyof (TestDataConnectionCreate & { id?: string })>(key: K, value: (TestDataConnectionCreate & { id?: string })[K]) {
     setForm(prev => ({ ...prev, [key]: value }));
@@ -60,16 +68,10 @@ export function TestDataConnectionsModal({ open, onClose, connections, drivers, 
     finally { setBusy(false); }
   };
 
-  const introspect = async (id: string) => {
-    setIntrospecting(id); setMsg(null);
-    try {
-      const r = await introspectTestDataConnection(id);
-      setMsg({ ok: !r.truncated, text: r.truncated
-        ? `Схема получена не полностью: ${r.table_count} из ${r.total_tables} таблиц (${r.column_count} колонок) — сработал предохранитель`
-        : `Схема получена: ${r.table_count} таблиц, ${r.column_count} колонок` });
-      await onRefresh();
-    } catch (e) { setMsg({ ok: false, text: String(e) }); }
-    finally { setIntrospecting(null); }
+  const introspect = async (id: string, name: string) => {
+    setMsg(null);
+    try { await startIntrospect(id, name); }
+    catch (e) { setMsg({ ok: false, text: e instanceof Error ? e.message : String(e) }); }
   };
 
   const remove = async (id: string) => {
@@ -89,7 +91,10 @@ export function TestDataConnectionsModal({ open, onClose, connections, drivers, 
         {connections.length === 0 && <p className="text-xs text-text-muted/60">Пока нет подключений.</p>}
         {connections.map((c) => {
           const dbLabel = drivers.find(d => d.id === c.driver_id)?.name ?? "неизвестный драйвер";
-          const schemaNote = c.cached_schema ? ` · схема: ${Object.keys(c.cached_schema).length} таблиц` : "";
+          const job = jobs[c.id];
+          const running = job?.status === "running";
+          const schemaNote = running ? ` · ${progressText(job)}`
+            : c.cached_schema ? ` · схема: ${Object.keys(c.cached_schema).length} таблиц` : "";
           return (
             <ConnectionRow
               key={c.id}
@@ -97,7 +102,9 @@ export function TestDataConnectionsModal({ open, onClose, connections, drivers, 
               subtitle={`${dbLabel} · ${c.host}:${c.port}/${c.db_name}${schemaNote}`}
               actions={[
                 { key: "test", icon: <Check className="h-3.5 w-3.5" />, title: "Проверить", onClick: () => test(c.id), disabled: busy, hoverClass: "hover:text-emerald-600" },
-                { key: "schema", icon: <Database className="h-3.5 w-3.5" />, title: "Получить схему", onClick: () => introspect(c.id), disabled: introspecting === c.id, hoverClass: "hover:text-teal-600" },
+                running
+                  ? { key: "schema", icon: <Square className="h-3.5 w-3.5" />, title: `Остановить получение схемы (${progressText(job)})`, onClick: () => void cancelIntrospect(c.id), hoverClass: "hover:text-red-500" }
+                  : { key: "schema", icon: <Database className="h-3.5 w-3.5" />, title: "Получить схему", onClick: () => introspect(c.id, c.display_name), hoverClass: "hover:text-teal-600" },
                 { key: "edit", icon: <Pencil className="h-3.5 w-3.5" />, title: "Изменить", onClick: () => { setForm({ ...EMPTY_TD_CONN, ...c, id: c.id, password: c.password }); setMsg(null); }, hoverClass: "hover:text-primary" },
                 { key: "delete", icon: <Trash2 className="h-3.5 w-3.5" />, title: "Удалить", onClick: () => remove(c.id), hoverClass: "hover:bg-red-50 hover:text-red-500" },
               ]}

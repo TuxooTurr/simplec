@@ -328,3 +328,25 @@ def test_personal_widgets_restore_only_to_owner(env):
         restored = json.loads((data / 'dashboard.json').read_text())
         assert {x['id'] for x in restored['widgets']} == {'shared', 'bob-own', 'dave-own'}, mode   # чужой личный — нет, dave — на месте
         assert 'carol-own' not in restored['queues'] and 'dave-own' in restored['queues']
+
+
+def test_пароли_подключений_бд_по_выбору_переносятся(env):
+    """db_passwords=true: пароли «Тестовых данных» в файле и восстанавливаются после переустановки; прочие секреты — нет."""
+    db, data = env
+    b = json.loads(json.dumps(bk.export("all", db_passwords=True, db=db)))
+    assert b["dbPasswords"] == "included"
+    conns = b["server"]["files"]["testdata_connections.json"]
+    assert conns[0]["password"] == "s3cret" and conns[1]["password"] == ""
+    settings = {r["key"]: r["value"] for r in b["server"]["tables"]["metrics_settings"]}
+    assert settings["jira_token"] == bk.REDACTED and "gsk_1" not in json.dumps(b)
+    # без отметки — как раньше
+    assert "dbPasswords" not in bk.export("all", db=db)
+    assert "s3cret" not in json.dumps(bk.export("test_data", db=db))
+    # раздел без подключений — отметки нет
+    assert "dbPasswords" not in bk.export("bugs", db_passwords=True, db=db)
+
+    for p in data.glob("*.json"):
+        p.unlink()
+    r = bk.import_backup(bk.ImportBody(backup=b, sections=["test_data"]), db=db, user={"login": "tester"})
+    assert not r["errors"]
+    assert json.loads((data / "testdata_connections.json").read_text("utf-8"))[0]["password"] == "s3cret"

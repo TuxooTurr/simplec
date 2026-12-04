@@ -31,6 +31,8 @@ export default function BackupModal({ open, onClose, section, file }: {
  * Резервная копия: выгрузить данные раздела или всех разделов в .json и восстановить из файла.
  * Восстановление показывает, что есть в файле по разделам, и заменяет только отмеченные.
  */
+const DB_PASSWORDS_KEY = "st_backup_db_passwords";
+
 export function BackupPanel({ section, file: file0 }: { section: string; file?: File | null }) {
   const [scope, setScope] = useState<"section" | "all">("all");
   const [busy, setBusy] = useState(false);
@@ -39,6 +41,15 @@ export function BackupPanel({ section, file: file0 }: { section: string; file?: 
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [done, setDone] = useState<RestoreResult | null>(null);
   const [mode, setMode] = useState<RestoreMode>("merge");
+  // Пароли подключений к БД «Тестовых данных» — тестовые стенды; выбор запоминается в этом браузере
+  const [dbPasswords, setDbPasswords] = useState(() => {
+    try { return localStorage.getItem(DB_PASSWORDS_KEY) !== "0"; } catch { return true; }
+  });
+  const toggleDbPasswords = (v: boolean) => {
+    setDbPasswords(v);
+    try { localStorage.setItem(DB_PASSWORDS_KEY, v ? "1" : "0"); } catch { /* ignore */ }
+  };
+  const withDb = scope === "all" || section === "test_data";
   const modeId = useId();
   const input = useRef<HTMLInputElement>(null);
 
@@ -49,7 +60,7 @@ export function BackupPanel({ section, file: file0 }: { section: string; file?: 
   const doExport = async () => {
     setBusy(true); setNote(null);
     try {
-      const b = await makeBackup(scope === "all" ? "all" : section);
+      const b = await makeBackup(scope === "all" ? "all" : section, withDb && dbPasswords);
       const name = downloadBackup(b);
       const parts = b.summary.length + (Object.keys(b.browser?.localStorage ?? {}).length ? " + данные браузера" : "");
       const skipped = (b.server.skipped as string[] | undefined) ?? [];
@@ -101,10 +112,18 @@ export function BackupPanel({ section, file: file0 }: { section: string; file?: 
               Только «{sectionTitle(section)}»
             </label>
           </div>
+          {withDb && (
+            <label className="flex items-start gap-2 cursor-pointer text-text-main">
+              <input type="checkbox" className="mt-1" checked={dbPasswords} onChange={(e) => toggleDbPasswords(e.target.checked)} />
+              <span>Пароли подключений к БД («Тестовые данные»)
+                <span className="block text-xs text-text-muted">в файле открытым текстом — для тестовых стендов; не передавайте такой файл посторонним</span>
+              </span>
+            </label>
+          )}
           <button type="button" onClick={doExport} disabled={busy}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-primary text-white font-semibold disabled:opacity-50">
             {busy && !loaded ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />} Скачать .json</button>
-          <p className="text-xs text-text-muted">Токены, пароли и ключи API в файл не попадают — после восстановления на новой установке их вводят заново.
+          <p className="text-xs text-text-muted">Токены, пароли и ключи API в файл не попадают{withDb && dbPasswords ? " (кроме отмеченных паролей подключений к БД)" : ""} — после восстановления на новой установке их вводят заново.
             Перед удалением папки Shark выгрузите «Все разделы».</p>
         </section>
 

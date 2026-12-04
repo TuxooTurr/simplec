@@ -303,7 +303,12 @@ SYSTEM_SCHEMAS = {
 MAX_TABLES = 5000
 
 
-def introspect_schema(conn, max_tables: int = MAX_TABLES, stats: dict | None = None) -> dict:
+class IntrospectCancelled(Exception):
+    """Получение схемы остановлено пользователем — частичный результат в кэш не пишется."""
+
+
+def introspect_schema(conn, max_tables: int = MAX_TABLES, stats: dict | None = None,
+                      progress=None, cancelled=None) -> dict:
     """
     Generic-интроспекция через стандартный java.sql.DatabaseMetaData — работает
     для любого JDBC-совместимого драйвера одинаково (PostgreSQL/MySQL/Oracle/свой).
@@ -315,6 +320,9 @@ def introspect_schema(conn, max_tables: int = MAX_TABLES, stats: dict | None = N
       autoincrement — значение проставляет сама БД
       unique        — под уникальным индексом
       fk            — {"table", "column"} или None
+
+    progress(done, total) — после каждой таблицы (на больших базах это минуты: по 4 запроса метаданных
+    на таблицу); cancelled() → True прерывает работу исключением IntrospectCancelled.
     """
     jconn = conn.jconn
     meta = jconn.getMetaData()
@@ -336,7 +344,12 @@ def introspect_schema(conn, max_tables: int = MAX_TABLES, stats: dict | None = N
         stats["truncated"] = len(tables) > max_tables
 
     schema: dict = {}
-    for tschema, tname in tables[:max_tables]:
+    todo = tables[:max_tables]
+    if progress:
+        progress(0, len(todo))
+    for i, (tschema, tname) in enumerate(todo):
+        if cancelled and cancelled():
+            raise IntrospectCancelled()
         full_name = f"{tschema}.{tname}" if tschema else tname
         pks = _primary_keys(meta, tschema, tname)
         fks = _foreign_keys(meta, tschema, tname)
@@ -362,5 +375,7 @@ def introspect_schema(conn, max_tables: int = MAX_TABLES, stats: dict | None = N
         finally:
             cols_rs.close()
         schema[full_name] = columns
+        if progress:
+            progress(i + 1, len(todo))
 
     return schema

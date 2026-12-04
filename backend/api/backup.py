@@ -12,7 +12,9 @@
 Эталоны RAG (ChromaDB) упразднены: ключ server["etalons"] из старых копий при восстановлении пропускается.
 Не входят: кэши, которые собираются заново (индекс Zephyr), JAR-драйверы JDBC, сертификаты и ключи.
 
-Секреты (токены, пароли, ключи API) в файл не попадают: значение заменяется меткой REDACTED. При восстановлении
+Секреты (токены, пароли, ключи API) в файл не попадают: значение заменяется меткой REDACTED. Исключение по выбору
+пользователя (db_passwords=true): пароли подключений к БД «Тестовых данных» — тестовые стенды, их удобнее переносить
+вместе с подключениями; в файле они открытым текстом, отметка — "dbPasswords": "included". При восстановлении
 на месте метки остаётся то, что уже сохранено на этом Shark (пароль подключения с тем же id, токен Jira…);
 нечего оставить — поле пустое, его вводят заново.
 
@@ -25,7 +27,7 @@ replace заменяет представленные в копии файлы/�
 
 Эндпоинты:
   GET  /api/backup/sections         — разделы и что в них есть сейчас
-  GET  /api/backup/export?scope=…   — выгрузка: all или id раздела (generation, bugs, …)
+  GET  /api/backup/export?scope=…&db_passwords=… — выгрузка: all или id раздела (generation, bugs, …)
   POST /api/backup/import           — восстановление: {backup, sections?: [id…], mode?: "merge" | "replace"}
 """
 
@@ -122,14 +124,21 @@ def is_secret(name: str) -> bool:
     return bool(_SECRET_KEY.search(n)) and not n.endswith("path") and not n.endswith("_type")
 
 
-def redact(value: Any) -> Any:
+def redact(value: Any, keep: frozenset[str] = frozenset()) -> Any:
     """Секретные строковые поля на любой глубине → REDACTED. Пустые остаются пустыми (восстанавливать нечего),
-    числа не трогаем: «max_tokens», «prompt_tokens» — счётчики, а не секреты."""
+    числа не трогаем: «max_tokens», «prompt_tokens» — счётчики, а не секреты. keep — имена полей, которые
+    пользователь решил перенести (пароли подключений к БД)."""
     if isinstance(value, dict):
-        return {k: (REDACTED if is_secret(k) and isinstance(v, str) and v else redact(v)) for k, v in value.items()}
+        return {k: (REDACTED if is_secret(k) and k not in keep and isinstance(v, str) and v else redact(v, keep))
+                for k, v in value.items()}
     if isinstance(value, list):
-        return [redact(v) for v in value]
+        return [redact(v, keep) for v in value]
     return value
+
+
+# Файл подключений «Тестовых данных» и поле пароля, которое переносится при db_passwords=true.
+DB_CONNECTIONS_FILE = "testdata_connections.json"
+_DB_PASSWORD_KEEP = frozenset({"password"})
 
 
 def _item_key(x: Any) -> Optional[str]:
@@ -222,8 +231,9 @@ def _assets_dump() -> dict[str, str]:
             for p in sorted(folder.iterdir()) if p.is_file() and _ASSET_NAME.match(p.name)}
 
 
-def collect(db: Session, scope: str = "all", secrets: bool = False) -> dict:
-    """Данные сервера для выгрузки. secrets=True — только для локального снимка перед восстановлением."""
+def collect(db: Session, scope: str = "all", secrets: bool = False, db_passwords: bool = False) -> dict:
+    """Данные сервера для выгрузки. secrets=True — только для локального снимка перед восстановлением.
+    db_passwords=True — пароли подключений к БД «Тестовых данных» остаются в файле (выбор пользователя)."""
     if scope != "all" and scope not in SECTIONS:
         raise HTTPException(422, f"Неизвестный раздел: {scope}")
     clean = (lambda v: v) if secrets else redact
@@ -236,7 +246,10 @@ def collect(db: Session, scope: str = "all", secrets: bool = False) -> dict:
             value = json.loads(p.read_text("utf-8"))
             if p.name == "dashboard.json" and isinstance(value, dict) and not secrets:
                 value.pop("deliveries", None)
-            files[p.name] = clean(value)
+            if db_passwords and not secrets and p.name == DB_CONNECTIONS_FILE:
+                files[p.name] = redact(value, _DB_PASSWORD_KEEP)
+            else:
+                files[p.name] = clean(value)
         except (OSError, ValueError) as e:
             skipped.append(f"{p.name}: {e}"[:200])
     tables: dict[str, list[dict]] = {}
@@ -634,11 +647,14 @@ def sections() -> dict:
 
 
 @router.get("/api/backup/export")
-def export(scope: str = "all", db: Session = Depends(get_db)) -> dict:
-    server = collect(db, scope)
-    return {"format": FORMAT, "version": VERSION, "createdAt": datetime.now().isoformat(timespec="seconds"),
-            "scope": scope, "scopeTitle": "Все разделы" if scope == "all" else SECTIONS[scope],
-            "secrets": "excluded", "server": server, "summary": summary(server)}
+def export(scope: str = "all", db_passwords: bool = False, db: Session = Depends(get_db)) -> dict:
+    server = collect(db, scope, db_passwords=db_passwords)
+    out = {"format": FORMAT, "version": VERSION, "createdAt": datetime.now().isoformat(timespec="seconds"),
+           "scope": scope, "scopeTitle": "Все разделы" if scope == "all" else SECTIONS[scope],
+           "secrets": "excluded", "server": server, "summary": summary(server)}
+    if db_passwords and DB_CONNECTIONS_FILE in server["files"]:
+        out["dbPasswords"] = "included"
+    return out
 
 
 class ImportBody(BaseModel):

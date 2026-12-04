@@ -189,6 +189,59 @@ class KafkaClient:
         return messages[:limit]
 
     @classmethod
+    def fetch_more(
+        cls,
+        topic:     str,
+        seen:      dict,
+        limit:     int = 500,
+        kafka_cfg: Optional[dict] = None,
+    ) -> list[dict]:
+        """
+        «Дочитать» топик после fetch_recent: по каждой партиции — всё новое после уже прочитанного
+        (не больше `limit` последних) и следующая порция до `limit` более старых сообщений.
+        `seen` — {партиция: (мин. offset, макс. offset)} уже прочитанного; партиция без прочитанного —
+        её последние `limit`. Возвращает по убыванию времени.
+        """
+        from kafka import KafkaConsumer, TopicPartition  # type: ignore
+
+        limit = max(1, min(int(limit or 500), MAX_FETCH))
+        seen = {int(p): (int(r[0]), int(r[1])) for p, r in (seen or {}).items()}
+        consumer = KafkaConsumer(**cls._build_consumer_kwargs(kafka_cfg))
+        messages: list[dict] = []
+        try:
+            parts = consumer.partitions_for_topic(topic)
+            if not parts:
+                return []
+            tps = [TopicPartition(topic, p) for p in parts]
+            begin = consumer.beginning_offsets(tps)
+            end = consumer.end_offsets(tps)
+            for tp in tps:
+                consumer.assign([tp])   # по одной партиции: poll не подмешивает чужие
+                b, e = begin.get(tp, 0), end.get(tp, 0)
+                lo_hi = seen.get(tp.partition)
+                ranges = ([(max(b, lo_hi[1] + 1, e - limit), e), (max(b, lo_hi[0] - limit), min(lo_hi[0], e))]
+                          if lo_hi else [(max(b, e - limit), e)])
+                for start, stop in ranges:
+                    if stop <= start:
+                        continue
+                    consumer.seek(tp, start)
+                    last, empty = start - 1, 0
+                    while last < stop - 1 and empty < 3:
+                        batch = consumer.poll(timeout_ms=1500, max_records=500)
+                        if not batch:
+                            empty += 1
+                            continue
+                        for recs in batch.values():
+                            for rec in recs:
+                                last = max(last, rec.offset)
+                                if start <= rec.offset < stop:
+                                    messages.append(cls._record_to_dict(rec))
+        finally:
+            consumer.close()
+        messages.sort(key=lambda m: m.get("timestamp") or 0, reverse=True)
+        return messages
+
+    @classmethod
     def send(
         cls,
         topic:     str,

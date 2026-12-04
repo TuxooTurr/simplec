@@ -170,3 +170,60 @@ def test_trace_job_end_to_end(tmp_path, monkeypatch):
     assert view["summary"].startswith("Найдено 6")
     assert c.post(f"/api/kafka/trace/{job_id}/cancel").status_code == 200
     assert c.get("/api/kafka/trace/nope").status_code == 404
+
+
+def _chain_cache(depth=1000):
+    return {t: mock_kafka.fetch_recent(t, depth) for t in ("mpr-in", "agent-in", "agent-out")}
+
+
+def test_result_goes_from_earliest_and_links_request_to_response():
+    tr = kt.Trace(_chain_cache(), mock_kafka.mpr(1))
+    tr.run()
+    items = tr.result_items()
+    assert [it["timestamp"] for it in items] == sorted(it["timestamp"] for it in items)   # сверху вниз от раннего
+    assert [it["topic"] for it in items] == ["mpr-in", "agent-in", "agent-out", "agent-in", "agent-out", "agent-out"]
+    assert items[0]["parent"] == ""                                       # начало пути — без связи
+    assert items[1]["parent"] == items[0]["id"] and items[1]["link_value"] == mock_kafka.mpr(1)
+    ctx = mock_kafka.context_id(1)
+    # ответ в agent-out — на запрос в agent-in, по contextId
+    assert items[2]["parent"] == items[1]["id"] and items[2]["link_field"] == "contextId" and items[2]["link_value"] == ctx
+    assert all(it["parent"] == items[k]["id"] for k, it in enumerate(items[1:]))
+
+
+def test_fetch_more_mock_reads_older_portion():
+    have = mock_kafka.fetch_recent("agent-out", 10)
+    lo = min(m["offset"] for m in have)
+    more = mock_kafka.fetch_more("agent-out", {0: (lo, max(m["offset"] for m in have))}, 10)
+    assert len(more) == 10 and all(lo - 10 <= m["offset"] < lo for m in more)
+    assert mock_kafka.fetch_more("agent-out", {0: (0, 10_000)}, 10) == []   # всё прочитано
+
+
+def test_trace_more_reads_further_and_extends_the_path(tmp_path, monkeypatch):
+    c = _client(tmp_path, monkeypatch)
+    monkeypatch.setattr(ke.KafkaExplorerStore, "get_connection", staticmethod(lambda _id: {"id": _id}))
+    monkeypatch.setattr(ke.KafkaClient, "fetch_recent",
+                        classmethod(lambda cls, topic, limit=50, kafka_cfg=None: mock_kafka.fetch_recent(topic, limit)))
+    monkeypatch.setattr(ke.KafkaClient, "fetch_more",
+                        classmethod(lambda cls, topic, seen, limit=500, kafka_cfg=None: mock_kafka.fetch_more(topic, seen, limit)))
+
+    def wait(job_id):
+        for _ in range(100):
+            v = c.get(f"/api/kafka/trace/{job_id}").json()
+            if v["status"] != "running":
+                return v
+            time.sleep(0.05)
+        raise AssertionError("не закончилась")
+
+    # МПР из начала цепочки: в последние 10 сообщений топиков он не попадает
+    job_id = c.post("/api/kafka/trace", json={"connection_id": "c", "topics": ["mpr-in", "agent-in", "agent-out"],
+                                              "query": mock_kafka.mpr(33), "depth": 10}).json()["job_id"]
+    first = wait(job_id)
+    assert first["status"] == "done" and len(first["items"]) < 6
+    for _ in range(5):
+        assert c.post(f"/api/kafka/trace/{job_id}/more").status_code == 200
+        v = wait(job_id)
+        if len(v["items"]) == 6:
+            break
+    assert v["status"] == "done" and len(v["items"]) == 6 and v["more_rounds"] >= 1
+    assert v["scanned"] > first["scanned"] and any(s["text"].startswith("Дочитал") for s in v["steps"])
+    assert c.post("/api/kafka/trace/nope/more").status_code == 404

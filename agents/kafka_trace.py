@@ -116,6 +116,34 @@ def _msg_text(m: dict) -> str:
                     [f"{h[0]} {h[1]}" for h in (m.get("headers") or []) if len(h) > 1])
 
 
+LINK_LOOKBACK = 300     # насколько назад искать «родителя» сообщения
+
+
+def link_items(items: list[dict], link_keys: Iterable[str]) -> list[dict]:
+    """
+    Связи между найденными сообщениями (уже по времени): у сообщения «родитель» — ближайшее более раннее
+    сообщение, в котором есть то же значение ключа связи (contextId…) или значение, по которому оно найдено.
+    Так видно, что запрос ушёл в agent-in, а ответ на него пришёл в agent-out. Возвращает копии с полями
+    parent (id или ""), link_field, link_value.
+    """
+    keys = list(link_keys)
+    texts = [_msg_text(it).lower() for it in items]
+    out: list[dict] = []
+    for i, it in enumerate(items):
+        cands: list[tuple[str, str]] = list(link_candidates(it, keys))
+        via = str(it.get("via") or "").strip()
+        if len(via) >= MIN_TERM_LEN and all(v != via for _, v in cands):
+            cands.append((str(it.get("via_field") or "значение"), via))
+        parent, field, value = "", "", ""
+        for j in range(i - 1, max(-1, i - 1 - LINK_LOOKBACK), -1):
+            hit = next(((f, v) for f, v in cands if v.lower() in texts[j]), None)
+            if hit:
+                parent, (field, value) = items[j]["id"], hit
+                break
+        out.append({**it, "parent": parent, "link_field": field, "link_value": value})
+    return out
+
+
 class Trace:
     """Состояние одной трассировки. Пишет шаги в `steps` — их показывает чат как реплики агента."""
 
@@ -239,7 +267,9 @@ class Trace:
         return any(v.lower() not in known for it in new_items for _, v in link_candidates(it, self.link_keys))
 
     def result_items(self) -> list[dict]:
-        return sorted(list(self.items.values()), key=lambda m: (m.get("timestamp") or 0, m["topic"], m.get("offset") or 0))
+        """Сверху вниз от самого раннего; у каждого — связь с предыдущим сообщением того же процесса."""
+        items = sorted(self.items.values(), key=lambda m: (m.get("timestamp") or 0, m["topic"], m.get("offset") or 0))
+        return link_items(items, self.link_keys)
 
     def path_summary(self) -> str:
         items = self.result_items()

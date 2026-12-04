@@ -8,7 +8,7 @@
  */
 
 import { useSyncExternalStore } from "react";
-import { cancelKafkaTrace, getKafkaTrace, startKafkaTrace, type KafkaTraceParams, type KafkaTraceView } from "./kafkaApi";
+import { cancelKafkaTrace, getKafkaTrace, moreKafkaTrace, startKafkaTrace, type KafkaTraceParams, type KafkaTraceView } from "./kafkaApi";
 import { notify, onPage } from "./notifications";
 
 const KEY = "st_kafka_trace_chat";
@@ -98,6 +98,19 @@ export async function startTrace(params: KafkaTraceParams, templateName: string)
     poll(ex.id);
   } catch (e) {
     patch(ex.id, { error: e instanceof Error ? e.message : String(e) });
+  }
+}
+
+/** «Дочитать»: та же задача дочитывает топики; прежний результат виден, пока не придёт новый. */
+export async function moreTrace(id: string): Promise<void> {
+  const ex = find(id);
+  if (!ex?.jobId) return;
+  try {
+    await moreKafkaTrace(ex.jobId);
+    if (ex.view) patch(id, { view: { ...ex.view, status: "running" }, error: "" });
+    poll(id);
+  } catch (e) {
+    patch(id, { error: e instanceof Error ? e.message : String(e) });
   }
 }
 

@@ -15,6 +15,7 @@ REST:
   DELETE /api/kafka/trace-templates/{id}    — удалить шаблон
   POST   /api/kafka/trace                   — запустить трассировку параметра (фоновая задача)
   GET    /api/kafka/trace/{job_id}          — прогресс, шаги агента и найденные сообщения
+  POST   /api/kafka/trace/{job_id}/more     — дочитать топики (новые и более старые) и пройти цепочку заново
   POST   /api/kafka/trace/{job_id}/cancel   — остановить оставшуюся работу
 
 Это снапшот (НЕ realtime): читаем последние `limit` записей и фильтруем на сервере.
@@ -224,6 +225,8 @@ def _job_view(job: dict) -> dict:
         "steps": list(tr.steps) if tr else list(job.get("pre_steps", [])),
         "items": tr.result_items() if tr else [],
         "truncated": bool(tr and tr.truncated),
+        "scanned": sum(len(v) for v in (job.get("cache") or {}).values()),
+        "more_rounds": job.get("more_rounds", 0),
         "summary": job.get("summary", ""),
         "ai_summary": job.get("ai_summary", ""),
     }
@@ -241,6 +244,88 @@ def _llm_chooser(body: TraceBody):
         return kafka_trace.parse_json_answer(ask(kafka_trace.chooser_prompt(body.skill, ctx), 1200))
 
     return choose, ask
+
+
+def _trace_cache(job: dict, body: TraceBody, cancelled, live: bool = True) -> None:
+    """Пройти цепочку по уже прочитанному (job["cache"]): при первом чтении и после «Дочитать».
+    live=False — новый путь подменяет прежний только целиком: пока идёт поиск, виден последний результат."""
+    cache = job["cache"]
+    # порядок топиков — как выбрал пользователь (от него зависит цвет в чате)
+    ordered = {t["topic"]: cache[t["topic"]] for t in job["topics"] if t["topic"] in cache}
+    chooser, ask = _llm_chooser(body) if body.use_llm else (None, None)
+    tr = kafka_trace.Trace(ordered, body.query, body.link_keys, body.max_hops, chooser=chooser, cancelled=cancelled)
+    tr.steps.extend(job.get("pre_steps", []))
+    if live:
+        job["trace"] = tr
+    failed = [t["topic"] for t in job["topics"] if t["status"] == "error"]
+    if failed:
+        tr.step("warn", f"Не прочитаны топики: {', '.join(failed)} — путь может быть неполным.")
+    tr.run()
+    job["trace"] = tr
+    for t in job["topics"]:
+        t["matched"] = sum(1 for it in tr.items.values() if it["topic"] == t["topic"])
+    job["summary"] = tr.path_summary()
+    job["ai_summary"] = ""
+    if ask and tr.items and not cancelled():
+        try:
+            job["ai_summary"] = ask(kafka_trace.summary_prompt(body.skill, body.query, tr.result_items()), 800).strip()
+        except Exception as exc:  # noqa: BLE001
+            tr.step("warn", f"ИИ-слой не смог описать путь: {str(exc)[:160]}")
+
+
+def _seen_ranges(msgs: list[dict]) -> dict[int, tuple[int, int]]:
+    out: dict[int, tuple[int, int]] = {}
+    for m in msgs:
+        p, o = int(m.get("partition") or 0), int(m.get("offset") or 0)
+        lo, hi = out.get(p, (o, o))
+        out[p] = (min(lo, o), max(hi, o))
+    return out
+
+
+def _run_more(job: dict) -> None:
+    """«Дочитать»: по каждому топику — новые после прочитанного и порция более старых; затем цепочка заново."""
+    body: TraceBody = job["body"]
+    cancelled = lambda: job["cancel"]  # noqa: E731
+    cache: dict[str, list[dict]] = job["cache"]
+    added: dict[str, int] = {}
+
+    def read(row: dict) -> None:
+        if cancelled():
+            return
+        topic = row["topic"]
+        row.update(status="reading", error="")
+        try:
+            have = cache.get(topic, [])
+            seen = {(int(m.get("partition") or 0), int(m.get("offset") or 0)) for m in have}
+            more = [m for m in KafkaClient.fetch_more(topic, _seen_ranges(have), body.depth, job["cfg"])
+                    if (int(m.get("partition") or 0), int(m.get("offset") or 0)) not in seen]
+            cache[topic] = have + more
+            added[topic] = len(more)
+            row.update(status="done", scanned=len(cache[topic]))
+        except Exception as exc:  # noqa: BLE001 — ошибка одного топика не скрывает остальные
+            row.update(status="error", error=str(exc)[:300])
+
+    try:
+        before = len(job["trace"].items) if job.get("trace") else 0
+        with ThreadPoolExecutor(max_workers=_READ_WORKERS) as pool:
+            list(pool.map(read, job["topics"]))
+        if cancelled():
+            job["status"] = "cancelled"
+            return
+        job["more_rounds"] = job.get("more_rounds", 0) + 1
+        got = ", ".join(f"{t} +{n}" for t, n in added.items())
+        job.setdefault("pre_steps", []).append(
+            {"kind": "info", "text": f"Дочитал ({job['more_rounds']}): {got or 'нового нет'}." if sum(added.values())
+             else f"Дочитал ({job['more_rounds']}): новых сообщений в топиках нет — прочитано всё доступное."})
+        _trace_cache(job, body, cancelled, live=False)
+        diff = len(job["trace"].items) - before
+        job["trace"].step("info", f"После дочитывания в пути {'+' if diff >= 0 else ''}{diff} сообщ."
+                                  f" (всего {len(job['trace'].items)}).")
+        job["status"] = "cancelled" if cancelled() else "done"
+    except Exception as exc:  # noqa: BLE001
+        job.update(status="error", error=str(exc)[:500])
+    finally:
+        job["finished_at"] = time.time()
 
 
 def _run_trace(job: dict, body: TraceBody, cfg: dict) -> None:
@@ -266,24 +351,10 @@ def _run_trace(job: dict, body: TraceBody, cfg: dict) -> None:
             job["status"] = "cancelled"
             return
         # порядок топиков — как выбрал пользователь (от него зависит цвет в чате)
-        ordered = {t["topic"]: cache[t["topic"]] for t in job["topics"] if t["topic"] in cache}
-        chooser, ask = _llm_chooser(body) if body.use_llm else (None, None)
-        tr = kafka_trace.Trace(ordered, body.query, body.link_keys, body.max_hops,
-                               chooser=chooser, cancelled=cancelled)
-        tr.steps.extend(job.get("pre_steps", []))
-        job["trace"] = tr
-        failed = [t["topic"] for t in job["topics"] if t["status"] == "error"]
-        if failed:
-            tr.step("warn", f"Не прочитаны топики: {', '.join(failed)} — путь может быть неполным.")
-        tr.run()
-        for t in job["topics"]:
-            t["matched"] = sum(1 for it in tr.items.values() if it["topic"] == t["topic"])
-        job["summary"] = tr.path_summary()
-        if ask and tr.items and not cancelled():
-            try:
-                job["ai_summary"] = ask(kafka_trace.summary_prompt(body.skill, body.query, tr.result_items()), 800).strip()
-            except Exception as exc:  # noqa: BLE001
-                tr.step("warn", f"ИИ-слой не смог описать путь: {str(exc)[:160]}")
+        job["cache"] = cache
+        job["body"] = body
+        job["cfg"] = cfg
+        _trace_cache(job, body, cancelled)
         job["status"] = "cancelled" if cancelled() else "done"
     except Exception as exc:  # noqa: BLE001
         job.update(status="error", error=str(exc)[:500])
@@ -327,6 +398,19 @@ def _require_job(job_id: str) -> dict:
 @router.get("/api/kafka/trace/{job_id}")
 def get_trace(job_id: str) -> dict:
     return _job_view(_require_job(job_id))
+
+
+@router.post("/api/kafka/trace/{job_id}/more")
+def more_trace(job_id: str) -> dict:
+    """Дочитать топики трассировки и пройти цепочку заново — та же задача, прежние сообщения остаются."""
+    job = _require_job(job_id)
+    if job["status"] == "running":
+        raise HTTPException(status_code=409, detail="Трассировка ещё идёт")
+    if "cache" not in job:
+        raise HTTPException(status_code=409, detail="Дочитывать нечего: топики не были прочитаны")
+    job.update(status="running", cancel=False, error="", finished_at=None)
+    threading.Thread(target=_run_more, args=(job,), daemon=True, name=f"kafka-trace-more-{job_id}").start()
+    return {"status": "running"}
 
 
 @router.post("/api/kafka/trace/{job_id}/cancel")

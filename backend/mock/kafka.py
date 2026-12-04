@@ -2,7 +2,7 @@
 Мок Kafka для «Просмотра Kafka» (`SHARK_MOCK=1`): брокер не нужен.
 
 kafka-python ходит по TCP, а не по HTTP, поэтому перехват requests/httpx его не ловит — подменяем
-`KafkaClient.list_topics` и `KafkaClient.fetch_recent`.
+`KafkaClient.list_topics`, `KafkaClient.fetch_recent` и `KafkaClient.fetch_more`.
 
 Сценарий — как у настоящей цепочки МПР: номер МПР приходит в `mpr-in`, ОДИН раз появляется в
 `agent-in` вместе с `contextId`, а дальше `agent-in` и `agent-out` обмениваются сообщениями только
@@ -87,9 +87,23 @@ def fetch_recent(topic: str, limit: int = 50) -> list[dict]:
     return msgs[:max(1, int(limit or 50))]
 
 
+def fetch_more(topic: str, seen: dict, limit: int = 500) -> list[dict]:
+    """Как KafkaClient.fetch_more: новые после прочитанного и порция более старых (одна партиция 0)."""
+    msgs = _messages(topic)
+    r = (seen or {}).get(0) or (seen or {}).get("0")
+    if not r:
+        out = msgs[-limit:]
+    else:
+        lo, hi = int(r[0]), int(r[1])
+        out = [m for m in msgs if m["offset"] > hi][-limit:] + [m for m in msgs if lo - limit <= m["offset"] < lo]
+    return sorted(out, key=lambda m: m["timestamp"], reverse=True)
+
+
 def install() -> None:
     from agents.kafka_client import KafkaClient
 
     KafkaClient.list_topics = classmethod(lambda cls, kafka_cfg=None: topics())  # type: ignore[method-assign]
     KafkaClient.fetch_recent = classmethod(  # type: ignore[method-assign]
         lambda cls, topic, limit=50, kafka_cfg=None: fetch_recent(topic, limit))
+    KafkaClient.fetch_more = classmethod(  # type: ignore[method-assign]
+        lambda cls, topic, seen, limit=500, kafka_cfg=None: fetch_more(topic, seen, limit))

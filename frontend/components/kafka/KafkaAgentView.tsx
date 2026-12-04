@@ -10,8 +10,8 @@
 
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Bot, Check, CheckCheck, ChevronDown, ChevronRight, Copy, Link2, Loader2, Pencil, Plus, Save, Search,
-  Send, Sparkles, Square, Trash2, TriangleAlert, X,
+  ArrowDownToLine, Bot, Check, CheckCheck, ChevronDown, ChevronRight, Copy, CornerDownRight, Link2, Loader2, Pencil, Plus,
+  Save, Search, Send, Sparkles, Square, Trash2, TriangleAlert, X,
 } from "lucide-react";
 import { Toggle } from "@/components/ui";
 import { useWorkspace } from "@/contexts/WorkspaceContext";
@@ -20,7 +20,7 @@ import {
   DEFAULT_LINK_KEYS, TRACE_DEPTH_MAX, TRACE_DEPTH_MIN, TRACE_HOPS_MAX,
   type KafkaConnection, type KafkaTraceItem, type KafkaTraceStep, type KafkaTraceTemplate,
 } from "@/lib/kafkaApi";
-import { cancelTrace, clearTraceChat, startTrace, useTraceChat, type TraceExchange } from "@/lib/kafkaTrace";
+import { cancelTrace, clearTraceChat, moreTrace, startTrace, useTraceChat, type TraceExchange } from "@/lib/kafkaTrace";
 
 const INPUT = "w-full rounded-lg border border-border-main bg-[var(--color-input-bg)] px-2.5 py-1.5 text-xs text-text-main " +
   "placeholder:text-text-muted/60 focus:outline-none focus:ring-2 focus:ring-primary/30 focus:border-primary/40";
@@ -130,6 +130,42 @@ function MessageBubble({ item, hue, terms }: { item: KafkaTraceItem; hue: number
   );
 }
 
+/* ── Связь сообщения с предыдущим: запрос ушёл в …-in, ответ пришёл в …-out ── */
+/** Роль топика по имени: …-in / request — запрос, …-out / response — ответ; иначе — просто топик. */
+function topicRole(topic: string): string {
+  if (/(^|[-_.])(in|input|req|request|requests)$/i.test(topic)) return "запрос";
+  if (/(^|[-_.])(out|output|resp|response|responses|reply)$/i.test(topic)) return "ответ";
+  return "";
+}
+const roleLabel = (topic: string) => (topicRole(topic) ? `${topicRole(topic)} ${topic}` : topic);
+
+function fmtDelta(ms: number): string {
+  if (ms < 1000) return `+${Math.max(0, ms)} мс`;
+  if (ms < 60_000) return `+${(ms / 1000).toLocaleString("ru-RU", { maximumFractionDigits: 1 })} с`;
+  return `+${Math.round(ms / 60_000)} мин`;
+}
+
+function LinkLine({ item, parent }: { item: KafkaTraceItem; parent: KafkaTraceItem | undefined }) {
+  if (!parent) return null;
+  const v = item.link_value ?? "";
+  return (
+    <div className="-mb-1.5 flex max-w-[78%] items-center gap-1 pl-2 text-[11px] text-text-muted">
+      <CornerDownRight className="h-3 w-3 shrink-0" />
+      <span><span className="text-text-main">{roleLabel(parent.topic)}</span> → <span className="text-text-main">{roleLabel(item.topic)}</span></span>
+      {v && <span className="truncate" title={`${item.link_field} = ${v}`}>· {item.link_field} = <span className="font-mono">{v.length > 18 ? `${v.slice(0, 17)}…` : v}</span></span>}
+      {item.timestamp > 0 && parent.timestamp > 0 && <span className="shrink-0 tabular-nums">· {fmtDelta(item.timestamp - parent.timestamp)}</span>}
+    </div>
+  );
+}
+
+/** Поиск по любому значению сообщения: тело, ключ, заголовки, топик. */
+function itemMatches(it: KafkaTraceItem, q: string): boolean {
+  if (!q) return true;
+  const n = q.toLowerCase();
+  return it.value.toLowerCase().includes(n) || String(it.key ?? "").toLowerCase().includes(n) || it.topic.toLowerCase().includes(n) ||
+    it.headers.some(([k, v]) => `${k} ${v ?? ""}`.toLowerCase().includes(n));
+}
+
 /* ── Шаги агента ──────────────────────────────────────────────── */
 function StepIcon({ kind }: { kind: KafkaTraceStep["kind"] }) {
   if (kind === "link") return <Link2 className="h-3 w-3 shrink-0 text-primary" />;
@@ -164,14 +200,28 @@ function AgentSteps({ steps, running }: { steps: KafkaTraceStep[]; running: bool
 }
 
 /* ── Один обмен: запрос → ответы ──────────────────────────────── */
-function Exchange({ ex, onCancel }: { ex: TraceExchange; onCancel: () => void }) {
+function Exchange({ ex, onCancel, onMore }: { ex: TraceExchange; onCancel: () => void; onMore: () => void }) {
   const v = ex.view;
   const running = !ex.error && (!v || v.status === "running");
+  const [search, setSearch] = useState("");
+  const [order, setOrder] = useState<"time" | "topic">("time");
+  const q = search.trim();
   const terms = useMemo(() => {
     const s = new Set<string>([ex.query]);
     for (const it of v?.items ?? []) s.add(it.via);
+    if (q) s.add(q);
     return [...s];
-  }, [ex.query, v?.items]);
+  }, [ex.query, v?.items, q]);
+  const all = useMemo(() => v?.items ?? [], [v?.items]);
+  const byId = useMemo(() => new Map(all.map((it) => [it.id, it])), [all]);
+  // Сверху вниз от самого раннего (так отдаёт бэкенд); «по топику» — по имени топика, внутри — по времени
+  const shown = useMemo(() => {
+    const list = all.filter((it) => itemMatches(it, q));
+    return order === "topic"
+      ? [...list].sort((a, b) => a.topic.localeCompare(b.topic) || (a.timestamp - b.timestamp))
+      : list;
+  }, [all, q, order]);
+  const canMore = !!v && !running && v.status !== "error" && !!ex.jobId;
 
   return (
     <div className="space-y-3">
@@ -207,9 +257,48 @@ function Exchange({ ex, onCancel }: { ex: TraceExchange; onCancel: () => void })
 
       {v && v.steps.length > 0 && <AgentSteps steps={v.steps} running={running} />}
 
-      {v?.items.map((it) => (
-        <MessageBubble key={it.id} item={it} hue={topicHue(ex.topics, it.topic)} terms={terms} />
+      {/* Поиск, порядок, «Дочитать» */}
+      {v && (all.length > 0 || canMore) && (
+        <div className="flex max-w-[78%] flex-wrap items-center gap-1.5 text-[11px]">
+          {all.length > 0 && <>
+            <div className="relative w-56">
+              <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-text-muted" />
+              <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Поиск по любому значению…"
+                aria-label="Поиск по сообщениям" className={`${INPUT} pl-7`} />
+            </div>
+            <div role="radiogroup" aria-label="Порядок сообщений" className="flex overflow-hidden rounded-lg border border-border-main">
+              {(["time", "topic"] as const).map((o) => (
+                <button key={o} type="button" role="radio" aria-checked={order === o} onClick={() => setOrder(o)}
+                  className={`px-2 py-1 ${order === o ? "bg-[var(--color-active-bg)] font-medium text-primary" : "text-text-muted hover:bg-bg-subtle"}`}>
+                  {o === "time" ? "По времени" : "По топику"}</button>
+              ))}
+            </div>
+            <span className="text-text-muted">{q ? `найдено ${shown.length} из ${all.length}` : `${all.length} сообщ.`}</span>
+          </>}
+          {(canMore || (running && (v.more_rounds ?? 0) > 0)) && (
+            <button type="button" onClick={onMore} disabled={running}
+              title="Прочитать новые сообщения после выгрузки и следующую порцию более старых — и пройти цепочку заново"
+              className="ml-auto flex items-center gap-1 rounded-lg border border-border-main px-2 py-1 text-text-main hover:border-primary/40 hover:text-primary disabled:opacity-50">
+              {running ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ArrowDownToLine className="h-3.5 w-3.5" />} Дочитать
+              {v.scanned ? <span className="text-text-muted">· прочитано {v.scanned}</span> : null}
+            </button>
+          )}
+        </div>
+      )}
+
+      {shown.map((it, i) => (
+        <Fragment key={it.id}>
+          {order === "topic" && (i === 0 || shown[i - 1].topic !== it.topic) && (
+            <div className="flex items-center gap-1.5 pt-1 text-[11px] font-semibold" style={hueStyle(topicHue(ex.topics, it.topic))}>
+              <span className="kt-dot h-2 w-2 rounded-full" /><span className="kt-label">{it.topic}</span>
+              <span className="font-normal text-text-muted">· {shown.filter((x) => x.topic === it.topic).length}</span>
+            </div>
+          )}
+          {order === "time" && it.parent && <LinkLine item={it} parent={byId.get(it.parent)} />}
+          <MessageBubble item={it} hue={topicHue(ex.topics, it.topic)} terms={terms} />
+        </Fragment>
       ))}
+      {q && shown.length === 0 && <p className="max-w-[78%] text-xs text-text-muted">По «{q}» среди найденных сообщений ничего нет.</p>}
 
       {/* Итог агента */}
       {v && !running && (
@@ -511,7 +600,7 @@ export default function KafkaAgentView({
               <p>Выберите топики (или шаблон) и введите параметр — номер МПР, телефон, id. Агент найдёт его, достанет ключи связи
                 (contextId и др.) и пройдёт по ним дальше, пока цепочка не закончится.</p>
             </div>
-          ) : chat.map((ex) => <Exchange key={ex.id} ex={ex} onCancel={() => void cancelTrace(ex.id)} />)}
+          ) : chat.map((ex) => <Exchange key={ex.id} ex={ex} onCancel={() => void cancelTrace(ex.id)} onMore={() => void moreTrace(ex.id)} />)}
         </div>
 
         <div className="shrink-0 border-t border-border-main p-2.5">

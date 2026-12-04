@@ -182,6 +182,10 @@ export interface KafkaTraceItem extends KafkaMessage {
   hop: number;
   via: string;
   via_field: string;
+  /** Связь с предыдущим сообщением того же процесса: id «родителя» ("" — начало пути) и общее значение. */
+  parent?: string;
+  link_field?: string;
+  link_value?: string;
 }
 
 export interface KafkaTraceTopicRow {
@@ -203,6 +207,9 @@ export interface KafkaTraceView {
   steps: KafkaTraceStep[];
   items: KafkaTraceItem[];
   truncated: boolean;
+  /** Сколько сообщений прочитано по всем топикам; растёт после «Дочитать». */
+  scanned?: number;
+  more_rounds?: number;
   summary: string;
   ai_summary: string;
 }
@@ -217,6 +224,11 @@ export function startKafkaTrace(params: KafkaTraceParams): Promise<{ job_id: str
 
 export function getKafkaTrace(jobId: string): Promise<KafkaTraceView> {
   return fetchJson(`/api/kafka/trace/${encodeURIComponent(jobId)}`);
+}
+
+/** Дочитать топики (новые после прочитанного и порцию более старых) и пройти цепочку заново. */
+export function moreKafkaTrace(jobId: string): Promise<{ status: string }> {
+  return fetchJson(`/api/kafka/trace/${encodeURIComponent(jobId)}/more`, { method: "POST" });
 }
 
 export function cancelKafkaTrace(jobId: string): Promise<{ status: string }> {

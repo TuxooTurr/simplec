@@ -142,12 +142,34 @@ export function xmlLayout(groupFolder: string, caseFolders: string[], xmlFolders
   return { cases, extra };
 }
 
+/**
+ * Путь с регистром существующих папок модели: «/Новая ТМ/рмс/Фича» при папке «/Новая ТМ/РМС» ляжет в неё,
+ * а не создаст рядом вторую. Папка фичи (и любая другая) создаётся, только если такой ещё нет.
+ */
+const lowerIndex = new WeakMap<Set<string>, Map<string, string>>();
+export function existingCase(path: string, existing: Set<string> | null | undefined): string {
+  if (!existing || !path) return path;
+  let index = lowerIndex.get(existing);
+  if (!index) {
+    index = new Map();
+    for (const p of existing) if (!index.has(p.toLowerCase())) index.set(p.toLowerCase(), p);
+    lowerIndex.set(existing, index);
+  }
+  let acc = "";
+  for (const name of path.split("/").filter(Boolean)) {
+    const next = `${acc}/${name}`;
+    acc = existing.has(next) ? next : index.get(next.toLowerCase()) ?? next;
+  }
+  return acc;
+}
+
 export const inModelFolder = (path: string, folder: string) => path === folder || path.startsWith(folder + "/");
 
-export function moveModelCases(groups: ModelGroup[], sent: Record<string, string>, destination: (path: string, id: string) => string) {
+export function moveModelCases(groups: ModelGroup[], sent: Record<string, string>, destination: (path: string, id: string) => string,
+  existing?: Set<string> | null) {
   return groups.map(group => ({ ...group, cases: group.cases.map(c => {
     if (sent[c.id]) return c;
-    const from = casePath(group, c);
+    const from = existingCase(casePath(group, c), existing);
     const to = cleanPath(destination(from, c.id));
     return from === to ? c : { ...c, destination: to };
   }) }));
@@ -182,12 +204,12 @@ export function stagingOf(groups: ModelGroup[], sent: Record<string, string>, ex
     const { folder: _f, caseType: _t, on: _o, destination: _d, scenario: _s, ...rest } = c;
     cases.push({
       ...rest, objective: linkedObjective(g, c.objective), issueLinks: g.task ? [g.task.key] : c.issueLinks ?? [],
-      target: ensure(casePath(g, c)),
+      target: ensure(existingCase(casePath(g, c), existing)),
     });
   }
   const keep: string[] = [];
   if (!Object.keys(sent).length) for (const g of groups) for (const p of extraPaths(g)) {
-    const t = ensure(p);
+    const t = ensure(existingCase(p, existing));
     if (t.kind === "new") keep.push(t.id);
   }
   return { source: "Генерация по задачам", createdAt: new Date().toISOString(), folders, cases, keep };
@@ -222,11 +244,11 @@ export function modelTree(groups: ModelGroup[], existing: Set<string> | null, se
   }
   for (const path of existing ?? []) ensure(path);
   if (!Object.keys(sent).length) for (const g of groups) for (const p of extraPaths(g)) {
-    for (let cur = p; cur; cur = cur.slice(0, cur.lastIndexOf("/"))) ensure(cur).keep = true;
+    for (let cur = existingCase(p, existing); cur; cur = cur.slice(0, cur.lastIndexOf("/"))) ensure(cur).keep = true;
   }
   const lockedFolders = new Set<string>();
   for (const group of groups) for (const c of group.cases) {
-    const path = casePath(group, c);
+    const path = existingCase(casePath(group, c), existing);
     ensure(path).cases.push({ group, c });
     for (let current = path; current; current = current.slice(0, current.lastIndexOf("/"))) {
       const node = nodes.get(current)!;

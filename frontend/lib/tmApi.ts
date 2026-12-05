@@ -106,6 +106,12 @@ export interface TmStart {
   batch?: string;
 }
 
+/** Префикс имени кейса «[W][Фича] »: ставит код (как tm_pipeline.case_name), а не модель. */
+export const casePrefix = (platform: string, feature: string) =>
+  `[${platform.toUpperCase().startsWith("M") ? "M" : "W"}][${feature.replace(/[[\]]/g, "").trim()}] `;
+/** Имя кейса без префикса в квадратных скобках. */
+export const nameRest = (name: string) => name.replace(/^(?:\s*\[[^\]]*\])+\s*/, "");
+
 const post = <T,>(path: string, body: unknown = {}) =>
   fetchJson<T>(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 
@@ -118,12 +124,15 @@ export const tmAccept = (id: string) => post<TmSession>(`/api/tm/sessions/${id}/
 export const tmRetry = (id: string) => post<TmSession>(`/api/tm/sessions/${id}/retry`);
 export const tmCancel = (id: string) => post<TmSession>(`/api/tm/sessions/${id}/cancel`);
 
-/** Правка папок принятого набора: create | rename | move | delete. Пути — без корня «Новая ТМ». */
+/** Правка размещения принятого набора до выгрузки. Пути — без корня «Новая ТМ», пустой путь — сам корень. */
 export type TmFolderOp =
   | { op: "create"; parent: string; name: string }
   | { op: "rename"; path: string; name: string }
   | { op: "move"; to: string; cases: number[] }
-  | { op: "delete"; path: string };
+  | { op: "move_folder"; path: string; to: string }
+  | { op: "delete"; path: string }
+  | { op: "rename_case"; cases: [number]; name: string }
+  | { op: "delete_case"; cases: [number] };
 export const tmFolders = (id: string, op: TmFolderOp) => post<TmSession>(`/api/tm/sessions/${id}/folders`, op);
 
 export interface TmXml { files: { id: string; feature: string; task: string; xml: string }[]; xml: string }

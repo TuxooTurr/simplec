@@ -15,8 +15,10 @@ const INPUT = "w-full rounded-lg border border-border-main bg-[var(--color-input
  * задача, какой прогон на неё создастся и что уже есть в модели. «Отправить» создаёт папки и кейсы (связь с задачей)
  * и НФ-прогоны. Обрыв посередине не задваивает: созданное запоминается, повтор отправляет только остаток.
  */
-export default function ModelPreviewModal({ open, project, groups: initial, onClose }: {
+export default function ModelPreviewModal({ open, project, groups: initial, onClose, readOnly = false }: {
   open: boolean; project: string; groups: ModelGroup[]; onClose: () => void;
+  /** Только предпросмотр раскладки: размещение набора ТМ правится до выгрузки, здесь — нет. */
+  readOnly?: boolean;
 }) {
   const [groups, setGroups] = useState<ModelGroup[]>(initial);
   const [plan, setPlan] = useState<TaskPlan | null>(null);
@@ -65,14 +67,14 @@ export default function ModelPreviewModal({ open, project, groups: initial, onCl
   const patch = (id: string, p: Partial<ModelGroup>) => setGroups(gs => gs.map(g => (g.id === id ? { ...g, ...p } : g)));
 
   function move(source: ModelMove, path: string) {
-    if (sending || !plan || !acceptsModelMove(source, path)) return;
+    if (readOnly || sending || !plan || !acceptsModelMove(source, path)) return;
     if (source.kind === "cases") {
       const ids = new Set(source.ids);
-      setGroups(current => moveModelCases(current, sent, (from, id) => ids.has(id) ? path : from));
+      setGroups(current => moveModelCases(current, sent, (from, id) => ids.has(id) ? path : from, existing));
       setSelection(current => new Set([...current].filter(id => !ids.has(id))));
     } else {
       const next = cleanPath(`${path}/${source.name}`);
-      setGroups(current => moveModelCases(current, sent, from => inModelFolder(from, source.path) ? next + from.slice(source.path.length) : from));
+      setGroups(current => moveModelCases(current, sent, from => inModelFolder(from, source.path) ? next + from.slice(source.path.length) : from, existing));
     }
     setMoveNotice(`Перемещено: ${source.name} → ${modelFolderName(path)}`);
     setMoving(null);
@@ -84,9 +86,9 @@ export default function ModelPreviewModal({ open, project, groups: initial, onCl
   }
 
   function removeFolder(node: ModelNode) {
-    if (!node.canMove || sending) return;
+    if (readOnly || !node.canMove || sending) return;
     const parent = node.path.slice(0, node.path.lastIndexOf("/"));
-    setGroups(current => moveModelCases(current, sent, from => inModelFolder(from, node.path) ? parent + from.slice(node.path.length) : from));
+    setGroups(current => moveModelCases(current, sent, from => inModelFolder(from, node.path) ? parent + from.slice(node.path.length) : from, existing));
     setRemoving(null);
   }
 
@@ -152,10 +154,12 @@ export default function ModelPreviewModal({ open, project, groups: initial, onCl
                   {g.reqNames.length > 0 && <p className="truncate text-xs text-text-muted" title={g.reqNames.join("; ")}>Требования: {g.reqNames.join("; ")}</p>}
                   {g.task && (
                     <>
-                      <label className="block text-[11px] text-text-muted">Папка фичи по умолчанию
-                        <input value={g.folder} onChange={e => patch(g.id, { folder: e.target.value })} list="model-folders" disabled={sending || made > 0}
-                          aria-label={`Папка фичи ${g.task.key}`} className={`mt-1 ${INPUT}`} />
-                      </label>
+                      {readOnly
+                        ? <p className="break-words text-[11px] text-text-muted">Папка фичи: <span className="font-mono text-text-main">{g.folder}</span></p>
+                        : <label className="block text-[11px] text-text-muted">Папка фичи по умолчанию
+                            <input value={g.folder} onChange={e => patch(g.id, { folder: e.target.value })} list="model-folders" disabled={sending || made > 0}
+                              aria-label={`Папка фичи ${g.task.key}`} className={`mt-1 ${INPUT}`} />
+                          </label>}
                       {!g.folder.trim() && <p className="text-[11px] text-red-600 dark:text-red-400">Укажите папку</p>}
                       <label className="flex cursor-pointer select-none items-center gap-2 text-xs text-text-main">
                         <input type="checkbox" checked={g.run} disabled={sending || !!run?.run} onChange={e => patch(g.id, { run: e.target.checked })} />
@@ -201,7 +205,8 @@ export default function ModelPreviewModal({ open, project, groups: initial, onCl
           </p>
           {planErr && <div className="flex items-center gap-2 text-xs tone-warning"><p>{planErr}</p>
             <Button variant="sm" onClick={() => setPlanAttempt(n => n + 1)}>Перечитать дерево</Button></div>}
-          {plan && <div className="flex min-h-8 flex-wrap items-center gap-2 text-xs">
+          {plan && readOnly && <p className="text-xs text-text-muted">Только просмотр: размещение правится в «Размещение папок и кейсов» до отправки. Существующие папки модели (без учёта регистра) переиспользуются.</p>}
+          {plan && !readOnly && <div className="flex min-h-8 flex-wrap items-center gap-2 text-xs">
             {selected?.kind === "cases" ? <>
               <span className="font-semibold text-primary">Выбрано для переноса: {selected.ids.length}</span>
               <Button variant="sm" disabled={sending} onClick={() => pickDestination(selected)}>Переместить</Button>
@@ -209,7 +214,7 @@ export default function ModelPreviewModal({ open, project, groups: initial, onCl
             </> : <p role="status" className="text-text-muted">{moveNotice || "Выберите кейсы и перетащите их за ручку на папку."}</p>}
           </div>}
           <div className="min-h-0 flex-1 overflow-y-auto rounded-lg border border-border-main py-1 scrollbar-thin">
-            <ModelPreviewTree tree={tree} batch={selected} sent={sent} disabled={sending || !plan} selected={selection} onToggle={toggle} onMove={move}
+            <ModelPreviewTree tree={tree} batch={selected} sent={sent} disabled={sending || !plan} locked={readOnly} selected={selection} onToggle={toggle} onMove={move}
               onSelect={id => setSelection(current => {
                 const next = new Set(current);
                 if (next.has(id)) next.delete(id);

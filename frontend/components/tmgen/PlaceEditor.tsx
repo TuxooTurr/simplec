@@ -8,11 +8,11 @@ import { listReqFolders, type ReqFolder } from "@/lib/api";
 import { dataFolderPath } from "@/lib/taskModel";
 
 /**
- * Место набора в модели: Блок / Раздел / Фича. Уровни правятся прямо в строке (фичи может не быть в дереве —
- * тогда её вписывают), «Из дерева» — выбрать папку «Данных». По месту строится иерархия папок в XML:
- * Новая ТМ / место / Пользовательский сценарий / Тип сценария.
+ * Путь до папки раздела: Блок / Раздел. Уровни правятся прямо в строке, «Из дерева» — выбрать папку «Данных».
+ * Папка фичи (feature) показывается последним уровнем и не правится здесь: её имя — название фичи.
+ * Иерархия папок: Новая ТМ / раздел / фича / Пользовательский сценарий / кейсы.
  */
-export default function PlaceEditor({ place, onChange, disabled }: { place: string[]; onChange: (p: string[]) => void; disabled?: boolean }) {
+export default function PlaceEditor({ place, feature, onChange, disabled }: { place: string[]; feature?: string; onChange: (p: string[]) => void; disabled?: boolean }) {
   const [pick, setPick] = useState(false);
   const [folders, setFolders] = useState<ReqFolder[]>([]);
   useEffect(() => { if (pick && !folders.length) listReqFolders().then(setFolders, () => {}); }, [pick, folders.length]);
@@ -34,6 +34,8 @@ export default function PlaceEditor({ place, onChange, disabled }: { place: stri
             {i < place.length - 1 && <span className="text-xs text-text-muted">/</span>}
           </span>
         ))}
+        {feature && <span className="inline-flex items-center gap-1 text-sm text-text-main"><span className="text-xs text-text-muted">/</span>
+          <span className="rounded-md bg-primary/10 px-1.5 py-0.5 text-primary" title="Папка фичи: есть в разделе — та же, нет — создастся">{feature}</span></span>}
         {!disabled && place.length < 3 && (
           <button type="button" onClick={() => onChange([...place, ""])} aria-label="Добавить уровень"
             className="rounded p-1 text-text-muted hover:text-primary"><Plus className="h-3.5 w-3.5" /></button>
@@ -45,7 +47,7 @@ export default function PlaceEditor({ place, onChange, disabled }: { place: stri
         )}
       </div>
       <Modal open={pick} onClose={() => setPick(false)} title="Место в дереве" size="max-w-lg">
-        <p className="mb-2 text-xs text-text-muted">Выберите папку фичи. Сценарии и типы сценариев лягут внутрь неё.</p>
+        <p className="mb-2 text-xs text-text-muted">Выберите папку раздела. Папка фичи ляжет внутрь неё (если такой ещё нет), в ней — папки сценариев с кейсами.</p>
         <DataTreePicker folders={folders} mode="folder" maxH="max-h-[55vh]"
           onPickFolder={f => { onChange(dataFolderPath(folders, f.id)); setPick(false); }} />
       </Modal>

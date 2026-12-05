@@ -34,8 +34,8 @@ def _tm(raw: str) -> str | None:
         kind = "FIX"
     line = lambda label: (re.search(label + r": (.*)", raw) or [None, ""])[1].strip()
     if kind == "PLAN":
-        hint = line("Место в дереве")
-        place = [p.strip() for p in hint.split("/")] if hint and not hint.startswith("не указано") else ["Инциденты", "Инциденты ИТ", "Шаблоны инцидентов"]
+        hint = line("Путь до раздела")
+        section = [p.strip() for p in hint.split("/")] if hint and not hint.startswith("не указан") else ["Инциденты", "Инциденты ИТ"]
         f = line("Фича") or "Фича"
         rows = [
             ("Создать инцидент по шаблону", "Позитивные сценарии", f"[W][{f}] Создание. По шаблону с заполнением полей", "W", True),
@@ -43,7 +43,7 @@ def _tm(raw: str) -> str | None:
             ("Найти шаблон", "Граничные сценарии", f"[W][{f}] Поиск шаблона. Пустой результат и длинный запрос", "W", False),
         ]
         return json.dumps({
-            "place": place, "place_note": "",
+            "section": section, "place_note": "",
             "scenarios": [{"scenario": a, "type": b, "name": c, "platform": d, "checks": "Заготовка мок-режима", "steps": 4, "critical": e}
                           for a, b, c, d, e in rows],
             "coverage": [{"item": "Создание по шаблону", "cases": [rows[0][2], rows[1][2]]}, {"item": "Поиск шаблона", "cases": [rows[2][2]]}],

@@ -9,7 +9,7 @@ import NotionRenderer from "@/components/NotionRenderer";
 import FolderEditor from "./FolderEditor";
 import PlaceEditor from "./PlaceEditor";
 import { useTmGen } from "@/contexts/TmGenContext";
-import { SCENARIO_TYPES, TM_RUNNING, TM_STATUS_LABEL, tmStep, type TmPlan, type TmRow, type TmSession } from "@/lib/tmApi";
+import { SCENARIO_TYPES, TM_RUNNING, TM_STATUS_LABEL, casePrefix, nameRest, tmStep, type TmPlan, type TmRow, type TmSession } from "@/lib/tmApi";
 
 const CELL = "w-full rounded-md border border-border-main bg-[var(--color-input-bg)] px-1.5 py-1 text-xs text-text-main focus:outline-none focus:ring-2 focus:ring-primary/30";
 const H = "text-xs font-semibold uppercase tracking-wide text-text-muted";
@@ -93,11 +93,14 @@ function PlanEditor({ s }: { s: TmSession }) {
   const add = () => setPlan(cur => ({
     ...cur, scenarios: [...cur.scenarios, {
       id: `n${Date.now().toString(36)}`, scenario: cur.scenarios[cur.scenarios.length - 1]?.scenario ?? "", type: SCENARIO_TYPES[0],
-      name: `[W][${s.feature}] `, platform: "W", checks: "", steps: 5, critical: false,
+      name: casePrefix("W", s.feature), platform: "W", checks: "", steps: 5, critical: false,
     }],
   }));
   const place = plan.place.map(p => p.trim()).filter(Boolean);
-  const bad = plan.scenarios.filter(r => !r.name.trim() || !r.scenario.trim());
+  // Место = путь до папки раздела + папка фичи (её имя — название фичи; есть в «Данных» — та же папка).
+  const leaf = place.length && place[place.length - 1].toLowerCase() === s.feature.toLowerCase() ? place[place.length - 1] : s.feature;
+  const section = place.length && place[place.length - 1].toLowerCase() === s.feature.toLowerCase() ? place.slice(0, -1) : place;
+  const bad = plan.scenarios.filter(r => !nameRest(r.name).trim() || !r.scenario.trim());
   const go = async () => {
     setBusy(true);
     try { await approve(s.id, { ...plan, place }, answers); } catch { /* текст ошибки — в шапке */ }
@@ -111,10 +114,11 @@ function PlanEditor({ s }: { s: TmSession }) {
         <p className={H}>1. Место в дереве</p>
         {s.source !== "free" && s.place.length
           ? <p className="text-sm text-text-main">{s.place.join(" / ")} <span className="text-xs text-text-muted">· папка в «Данных»</span></p>
-          : <PlaceEditor place={plan.place} onChange={p => setPlan(cur => ({ ...cur, place: p }))} />}
+          : <PlaceEditor place={section.length ? section : [""]} feature={leaf} onChange={p => setPlan(cur => ({ ...cur,
+            place: [...(p.length && p[p.length - 1].trim().toLowerCase() === leaf.toLowerCase() ? p.slice(0, -1) : p), leaf] }))} />}
         {plan.place_note && <p className="flex items-start gap-1.5 text-xs text-text-muted"><AlertTriangle className="mt-0.5 h-3.5 w-3.5 flex-shrink-0" />{plan.place_note}</p>}
         {plan.folder_warnings?.map(w => <p key={w} className="flex items-start gap-1.5 text-xs text-amber-600 dark:text-amber-400"><AlertTriangle className="mt-0.5 h-3.5 w-3.5 flex-shrink-0" />{w}</p>)}
-        <p className="text-[11px] text-text-muted">Папки в XML: Новая ТМ / {place.join(" / ") || "…"} / Пользовательский сценарий / Тип сценария</p>
+        <p className="text-[11px] text-text-muted">Папки: Новая ТМ / {section.join(" / ") || "…"} / {leaf} / Пользовательский сценарий / кейсы. Папка фичи создаётся, только если её ещё нет.</p>
       </section>
 
       <section className="space-y-2 rounded-xl border border-border-main bg-bg-card p-4">
@@ -146,9 +150,15 @@ function PlanEditor({ s }: { s: TmSession }) {
                       {SCENARIO_TYPES.map(t => <option key={t}>{t}</option>)}
                     </select>
                   </td>
-                  <td className="pr-1"><input value={r.name} maxLength={120} onChange={e => row(r.id, { name: e.target.value })} aria-label="Имя кейса" className={CELL} /></td>
                   <td className="pr-1">
-                    <select value={r.platform} onChange={e => row(r.id, { platform: e.target.value as "W" | "M" })} aria-label="Платформа" className={CELL}>
+                    <div className="flex items-center gap-1">
+                      <span className="flex-shrink-0 rounded bg-bg-subtle px-1 py-1 font-mono text-[11px] text-text-muted" title="Платформа и название фичи — подставляются автоматически">{casePrefix(r.platform, s.feature).trim()}</span>
+                      <input value={nameRest(r.name)} maxLength={120 - casePrefix(r.platform, s.feature).length}
+                        onChange={e => row(r.id, { name: casePrefix(r.platform, s.feature) + e.target.value })} aria-label="Имя кейса" className={CELL} />
+                    </div>
+                  </td>
+                  <td className="pr-1">
+                    <select value={r.platform} onChange={e => { const p = e.target.value as "W" | "M"; row(r.id, { platform: p, name: casePrefix(p, s.feature) + nameRest(r.name) }); }} aria-label="Платформа" className={CELL}>
                       <option>W</option><option>M</option>
                     </select>
                   </td>
@@ -210,9 +220,9 @@ function PlanEditor({ s }: { s: TmSession }) {
 
       <div className="flex flex-wrap items-center justify-end gap-2">
         {bad.length > 0 && <span className="mr-auto text-xs text-red-500">У {bad.length} строк нет сценария или имени кейса</span>}
-        {!place.length && <span className="mr-auto text-xs text-red-500">Укажите место в дереве</span>}
+        {!section.length && s.source === "free" && <span className="mr-auto text-xs text-red-500">Укажите путь до раздела</span>}
         <button type="button" onClick={() => void cancel(s.id)} className="rounded-lg border border-border-main px-3 py-2 text-sm text-text-muted hover:bg-bg-subtle">Отменить</button>
-        <button type="button" disabled={busy || !plan.scenarios.length || bad.length > 0 || !place.length} onClick={go}
+        <button type="button" disabled={busy || !plan.scenarios.length || bad.length > 0 || !place.length || (s.source === "free" && !section.length)} onClick={go}
           className="inline-flex items-center gap-2 rounded-lg bg-primary px-5 py-2 text-sm font-semibold text-white disabled:opacity-40">
           {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />} Утвердить и сгенерировать
         </button>

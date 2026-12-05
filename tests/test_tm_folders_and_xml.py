@@ -64,7 +64,7 @@ def test_new_case_from_review_goes_to_existing_folder_not_placeholder():
     fixed = tm.fix(llm, None, [{"what": "Не покрыта кнопка ЗПИ в карточке", "where": "карточка", "fix": "добавить кейс"}],
                    plan, "требования", "Инциденты на моих услугах", {})
     assert "Открыть детальную карточку инцидента" in llm.prompt  # модель видит папки набора
-    assert fixed["folder"].split("/")[-2] == "Открыть детальную карточку инцидента"
+    assert fixed["folder"].split("/")[-1] == "Открыть детальную карточку инцидента"   # без папки типа (05.12.2026)
 
 
 def test_layer_value_strips_duplicate_prefix_and_empty_layers():

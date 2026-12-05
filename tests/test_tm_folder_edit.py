@@ -50,15 +50,17 @@ def test_создать_папку_и_перенести_в_неё_кейс():
     assert cases[0]["folder"].endswith("Открыть карточку/Позитивные сценарии")
 
 
-def test_опустевшая_папка_остаётся_и_удаляется_только_пустой():
+def test_опустевшая_папка_остаётся_а_удаление_поднимает_содержимое_выше():
     cases = [_case("A"), _case("B", "Отфильтровать")]
     src = "РМС/Дашборд/Инциденты/Отфильтровать"
-    with pytest.raises(tm.FolderError, match="есть кейсы"):
-        tm.apply_folder_op(cases, [], PLACE, {"op": "delete", "path": src})
     cases, extra, _ = tm.apply_folder_op(cases, [], PLACE, {"op": "move", "to": "РМС/Дашборд/Инциденты/Открыть карточку/Позитивные сценарии", "cases": [1]})
     assert src in tm.folder_tree(cases, extra)  # видна пустой, а не пропала молча
     cases, extra, _ = tm.apply_folder_op(cases, extra, PLACE, {"op": "delete", "path": src})
     assert not any(p.startswith(src) for p in tm.folder_tree(cases, extra))
+    # Папка с кейсами: удаляется только папка, кейсы и вложенные папки — на уровень выше.
+    cases, extra, _ = tm.apply_folder_op(cases, extra, PLACE, {"op": "delete", "path": "РМС/Дашборд/Инциденты/Открыть карточку"})
+    assert [c["folder"] for c in cases] == ["РМС/Дашборд/Инциденты/Позитивные сценарии"] * 2
+    assert len(cases) == 2
 
 
 @pytest.mark.parametrize("op, err", [
@@ -138,7 +140,7 @@ def test_папки_правятся_только_у_принятого_набо
     assert r.status_code == 409
     s = _done()
     r = client.post(f"/api/tm/sessions/{s['id']}/folders", json={"op": "delete", "path": "РМС"})
-    assert r.status_code == 422 and "кейсы" in r.json()["detail"]
+    assert r.status_code == 422 and "папка фичи" in r.json()["detail"]
 
 
 def test_своё_название_фичи_при_выборе_документа_из_данных(client, monkeypatch):

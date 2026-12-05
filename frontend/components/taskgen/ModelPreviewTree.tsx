@@ -23,6 +23,8 @@ type Props = {
   sent: Record<string, string>;
   selected: ReadonlySet<string>;
   disabled: boolean;
+  /** Только предпросмотр: размещение не правится (у ТМ его правят до выгрузки), остаётся включение в отправку. */
+  locked?: boolean;
   onSelect: (id: string) => void;
   onToggle: (group: ModelGroup, testCase: ModelCase) => void;
   onMove: (source: ModelMove, destination: string) => void;
@@ -64,7 +66,7 @@ function Node({ node, depth, controls: c }: { node: ModelNode; depth: number; co
   const [expanded, setExpanded] = useState<boolean | null>(null);
   const open = expanded ?? (depth === 0 || node.count > 0);
   const folder: ModelMove = { kind: "folder", path: node.path, name: node.name };
-  const canMove = !c.disabled && node.canMove;
+  const canMove = !c.disabled && !c.locked && node.canMove;
   const target = !!c.drag && c.hover === node.path;
   const allowed = !!c.drag && !c.disabled && acceptsModelMove(c.drag, node.path);
   const sourceFolder = c.drag?.kind === "folder" && c.drag.path === node.path;
@@ -119,7 +121,8 @@ function Node({ node, depth, controls: c }: { node: ModelNode; depth: number; co
     {open && <ul>
       {node.children.map(child => <Node key={child.path} node={child} depth={depth + 1} controls={c} />)}
       {node.cases.map(({ group, c: testCase }) => {
-        const movable = !c.disabled && !c.sent[testCase.id];
+        const toggleable = !c.disabled && !c.sent[testCase.id];
+        const movable = toggleable && !c.locked;
         const selected = c.selected.has(testCase.id);
         const carrying = c.drag?.kind === "cases" && c.drag.ids.includes(testCase.id);
         const single: ModelMove = { kind: "cases", ids: [testCase.id], name: testCase.name, paths: [node.path] };
@@ -138,7 +141,7 @@ function Node({ node, depth, controls: c }: { node: ModelNode; depth: number; co
             className={"min-w-0 flex-1 truncate py-1 " + (movable ? "cursor-grab " : "") +
               (testCase.on ? "text-text-main" : "text-text-muted line-through")} title={testCase.name}>{testCase.name}</span>
           {group.task && <span className="shrink-0 font-mono text-[10px] text-text-muted">{group.task.key}</span>}
-          <input type="checkbox" checked={testCase.on} disabled={!movable} onChange={() => c.onToggle(group, testCase)}
+          <input type="checkbox" checked={testCase.on} disabled={!toggleable} onChange={() => c.onToggle(group, testCase)}
             title="Включить в отправку" aria-label={"Отправить кейс " + testCase.name} />
           {c.sent[testCase.id] && <span className="shrink-0 font-mono text-[10px] tone-success-text">{c.sent[testCase.id]}</span>}
           {movable && <Button variant="icon" title={"Переместить кейс " + testCase.name} onClick={() => c.onPickDestination(source)} icon={<MoveRight className="h-3.5 w-3.5" />} />}
@@ -184,7 +187,7 @@ export default function ModelPreviewTree({ tree, ...props }: Props) {
           title={hover !== null ? modelFolderName(hover) : undefined}>
           {hover === null ? "Выберите папку" : allowed ? `В: ${folderLeaf(hover)}` : `Недоступно: ${folderLeaf(hover)}`}
         </span>
-      </> : "Слева — выбор для переноса. Справа — включение в отправку."}
+      </> : props.locked ? "Предпросмотр: галочка справа — включить кейс в отправку." : "Слева — выбор для переноса. Справа — включение в отправку."}
     </div>
     <ul>{tree.map(node => <Node key={node.path} node={node} depth={0} controls={controls} />)}</ul>
   </>;

@@ -176,7 +176,7 @@ export default function GenerationSection() {
   const [taskFiles, setTaskFiles] = useState<TaskFile[] | null>(null);
   const [taskExporting, setTaskExporting] = useState(false);
   const [taskExportErr, setTaskExportErr] = useState("");
-  const [preview, setPreview] = useState<{ project: string; groups: ModelGroup[] } | null>(null);
+  const [preview, setPreview] = useState<{ project: string; groups: ModelGroup[]; readOnly?: boolean } | null>(null);
   const [previewBusy, setPreviewBusy] = useState(false);
 
   const [stage, setStage]             = useState<Stage>("input");
@@ -459,7 +459,7 @@ export default function GenerationSection() {
         return { id: f.id, reqNames: [], folder: "", run: false, extra: xmlLayout("", parsed.cases.map(c => c.folder), parsed.folders).extra,
           cases: parsed.cases.map((c, i) => ({ ...c, id: `${f.id}:${i}`, on: true })) } as ModelGroup;
       }));
-      setPreview({ project, groups });
+      setPreview({ project, groups, readOnly: true });
     } catch (e) { setTmXmlErr((e as Error).message); }
     setTmXmlBusy("");
   };
@@ -615,7 +615,7 @@ export default function GenerationSection() {
     <>
       {/* Modal рендерится на уровне компонента (вне stage-блоков) */}
       <TaskPickerModal open={pickerOpen} picked={taskDrafts} onPick={pickTasks} onClose={() => setPickerOpen(false)} />
-      {preview && <ModelPreviewModal open project={preview.project} groups={preview.groups} onClose={() => setPreview(null)} />}
+      {preview && <ModelPreviewModal open project={preview.project} groups={preview.groups} readOnly={preview.readOnly} onClose={() => setPreview(null)} />}
       {batchMode && (stage === "input" || stage === "tm" || stage === "review") && (
         <TmBatchBar sessions={tm.sessions} current={tm.active?.id ?? null} onOpen={id => { tm.open(id); setStage("tm"); }} xml={tmXmlActions} />
       )}

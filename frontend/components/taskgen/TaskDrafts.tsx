@@ -53,6 +53,7 @@ export default function TaskDrafts({ tasks, available, onChange }: { tasks: Task
                 <label className="block text-xs text-text-muted">Название фичи — пойдёт в имена кейсов
                   <input value={t.feature} onChange={e => patch(t.key, { feature: e.target.value })}
                     className="mt-1 w-full rounded-lg border border-border-main bg-[var(--color-input-bg)] px-2.5 py-1.5 text-sm text-text-main focus:outline-none focus:ring-2 focus:ring-primary/30" />
+                  <span className="mt-1 block text-[11px]">Имя кейса: <code className="rounded bg-bg-subtle px-1">[W][{t.feature.trim() || "Фича"}] Группа проверок. Описание</code> · папка фичи в разделе — с этим названием</span>
                 </label>
                 <div>
                   <p className="mb-1 text-xs text-text-muted">Приложенные требования</p>

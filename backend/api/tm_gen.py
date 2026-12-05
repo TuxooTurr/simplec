@@ -136,7 +136,8 @@ async def _do_plan(sid: str):
     from db.requirements_store import RequirementsStore
     s = _get(sid)
     _upd(sid, status="planning", error=None, progress=None)
-    structure = tm.structure_text(RequirementsStore.list_folders())
+    folders = RequirementsStore.list_folders()
+    structure = tm.structure_text(folders)
     from agents.pixso_mcp import design_context, source_links
     from backend.api.requirements import linked_context
     from urllib.parse import urlsplit
@@ -173,7 +174,7 @@ async def _do_plan(sid: str):
     used = used_design + [doc["url"] for doc in used_docs]
     _upd(sid, requirement=requirement, source_links_used=used, service_catalog_live=bool(mapped), service_index=index)
     plan = await _call(tm.plan, _llm(s["provider"]), requirement, s["feature"], s.get("platforms", "W"),
-                       s.get("place") or [], structure)
+                       s.get("place") or [], structure, folders)
     _upd(sid, status="plan_ready", plan=plan)
 
 
@@ -333,12 +334,15 @@ class ApproveBody(BaseModel):
 @router.post("/api/tm/sessions/{sid}/approve")
 async def approve(sid: str, body: ApproveBody) -> dict:
     from agents import tm_pipeline as tm
+    from db.requirements_store import RequirementsStore
     s = _get(sid)
     if s["status"] != "plan_ready":
         raise HTTPException(status_code=409, detail="План уже утверждён или ещё не готов")
     chosen_place = [str(p).strip() for p in body.plan.get("place", []) if str(p).strip()]
     # Папки при утверждении — как их оставил человек: без привязки к списку folders, который предложила модель.
-    plan = tm.normalize_plan({**body.plan, "folders": []}, s.get("place") or chosen_place, s["feature"])
+    # Место: путь до раздела + папка фичи (существующая в «Данных» — её имя, иначе новая).
+    plan = tm.normalize_plan({**body.plan, "folders": []}, s.get("place") or chosen_place, s["feature"],
+                             RequirementsStore.list_folders())
     if not plan["scenarios"]:
         raise HTTPException(status_code=422, detail="В карте нет ни одного кейса")
     s = _upd(sid, plan=plan, answers={str(k): str(v)[:2000] for k, v in body.answers.items()}, cases=[], qa_doc="",
@@ -410,18 +414,19 @@ def cancel(sid: str) -> dict:
 
 
 class FolderOp(BaseModel):
-    op: str = Field(pattern="^(create|rename|move|delete)$")
-    path: str = Field(default="", max_length=1000)     # rename, delete
+    op: str = Field(pattern="^(create|rename|move|move_folder|delete|rename_case|delete_case)$")
+    path: str = Field(default="", max_length=1000)     # rename, move_folder, delete
     parent: str = Field(default="", max_length=1000)   # create; пусто — в корне «Новая ТМ»
-    name: str = Field(default="", max_length=150)      # create, rename
-    to: str = Field(default="", max_length=1000)       # move
-    cases: list[int] = Field(default_factory=list, max_length=500)
+    name: str = Field(default="", max_length=150)      # create, rename, rename_case
+    to: str = Field(default="", max_length=1000)       # move, move_folder (пусто — корень)
+    cases: list[int] = Field(default_factory=list, max_length=500)   # move; rename_case и delete_case — один номер
 
 
 @router.post("/api/tm/sessions/{sid}/folders")
 def edit_folders(sid: str, body: FolderOp) -> dict:
-    """Папки принятого набора до выгрузки: создать, переименовать, переложить кейсы, удалить пустую.
-    Правка сохраняется в сессии — по ней собираются и XML, и отправка в Zephyr."""
+    """Размещение принятого набора до выгрузки (единственное место правки): папки — создать, переименовать,
+    перетащить, удалить (содержимое поднимается выше); кейсы — перетащить, переименовать, удалить.
+    Правка сохраняется в сессии — по ней собираются и XML, и отправка в Zephyr (там только предпросмотр)."""
     from agents import tm_pipeline as tm
     s = _get(sid)
     if s.get("status") != "done":

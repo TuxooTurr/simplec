@@ -67,7 +67,7 @@ from backend.api import (
     revisor, autotests_gen, autotest_runs, app_settings,
     testdata, jobs, logs, mcp_logs, kafka_explorer, jira_defects, jira_views, jira_tool, zephyr, confluence, people, stands, backup, xlsx_export, model_bench, requirements,
     datagen, hub_tiles, incident_gen, corp_auth, aqa_tracking, tm_gen, dashboard, jira_edit, ether_connect, pixso,
-    ui_check,
+    ui_check, mpr_gen,
 )
 
 # Веб-коннекторы (Playwright) и MCP-сервер для GigaCode временно отключены.
@@ -237,6 +237,7 @@ app.include_router(datagen.router)
 app.include_router(pixso.router)
 app.include_router(requirements.router)
 app.include_router(incident_gen.router)
+app.include_router(mpr_gen.router)
 app.include_router(corp_auth.router)
 app.include_router(aqa_tracking.router)
 app.include_router(ui_check.router)

@@ -7,6 +7,9 @@ kafka-python ходит по TCP, а не по HTTP, поэтому перехв
 Сценарий — как у настоящей цепочки МПР: номер МПР приходит в `mpr-in`, ОДИН раз появляется в
 `agent-in` вместе с `contextId`, а дальше `agent-in` и `agent-out` обмениваются сообщениями только
 по `contextId`. Поиск по номеру МПР находит 2 сообщения; режим «Агент» по ключу связи — весь путь.
+
+Отправка (генераторы инцидентов и МПР) тоже без брокера: `KafkaClient._build_producer` отдаёт MockProducer —
+сообщения копятся в памяти процесса (SENT) и видны в «Просмотре Kafka» в своих топиках.
 """
 from __future__ import annotations
 
@@ -32,8 +35,46 @@ def _ms(dt: datetime) -> int:
     return int(dt.timestamp() * 1000)
 
 
+# Отправленное через MockProducer: топик → сообщения в формате fetch_recent. Живёт до перезапуска бэкенда.
+SENT: dict[str, list[dict]] = {}
+
+
+class _Meta:
+    def __init__(self, topic: str, partition: int, offset: int, timestamp: int):
+        self.topic, self.partition, self.offset, self.timestamp = topic, partition, offset, timestamp
+
+
+class _Future:
+    def __init__(self, meta: _Meta):
+        self._meta = meta
+
+    def get(self, timeout=None) -> _Meta:
+        return self._meta
+
+
+class MockProducer:
+    """Как KafkaProducer: send → future с partition/offset. Значение должно быть bytes, иначе ошибка, как у настоящего."""
+
+    def send(self, topic: str, value=None, key=None, partition=None, headers=None):
+        if value is not None and not isinstance(value, (bytes, bytearray)):
+            raise TypeError("value must be bytes")
+        box = SENT.setdefault(topic, [])
+        msg = {"offset": len(box), "partition": int(partition or 0), "timestamp": _ms(datetime.now(timezone.utc)),
+               "key": key.decode("utf-8") if isinstance(key, (bytes, bytearray)) else key,
+               "value": value.decode("utf-8") if value is not None else None,
+               "headers": [[k, v.decode("utf-8", "replace") if isinstance(v, (bytes, bytearray)) else v] for k, v in headers or []]}
+        box.append(msg)
+        return _Future(_Meta(topic, msg["partition"], msg["offset"], msg["timestamp"]))
+
+    def flush(self, timeout=None) -> None:
+        pass
+
+    def close(self, timeout=None) -> None:
+        pass
+
+
 def topics() -> list[str]:
-    return sorted(CHAIN_TOPICS + NOISE_TOPICS)
+    return sorted(set(CHAIN_TOPICS + NOISE_TOPICS) | set(SENT))
 
 
 def _events(n: int) -> list[tuple[str, int, dict, list]]:
@@ -63,6 +104,8 @@ def _events(n: int) -> list[tuple[str, int, dict, list]]:
 
 
 def _messages(topic: str) -> list[dict]:
+    if topic in SENT:
+        return list(SENT[topic])
     raw: list[dict] = []
     for n in range(CONTEXTS):
         base = _START + timedelta(minutes=2 * n)
@@ -107,3 +150,4 @@ def install() -> None:
         lambda cls, topic, limit=50, kafka_cfg=None: fetch_recent(topic, limit))
     KafkaClient.fetch_more = classmethod(  # type: ignore[method-assign]
         lambda cls, topic, seen, limit=500, kafka_cfg=None: fetch_more(topic, seen, limit))
+    KafkaClient._build_producer = staticmethod(lambda kafka_cfg=None: MockProducer())  # type: ignore[method-assign]

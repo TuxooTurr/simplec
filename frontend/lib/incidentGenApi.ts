@@ -2,7 +2,8 @@ import { authHeaders } from "./authApi";
 
 const BASE = process.env.NEXT_PUBLIC_API_URL ?? "";
 
-async function call<T>(path: string, method = "GET", body?: unknown): Promise<T> {
+/** Запрос к API генераторов: JSON или FormData, текст ошибки — из detail. Общий с генератором МПР (mprGenApi.ts). */
+export async function call<T>(path: string, method = "GET", body?: unknown): Promise<T> {
   const headers = new Headers(authHeaders());
   const init: RequestInit = { method, headers };
   if (body instanceof FormData) init.body = body;

@@ -2,13 +2,14 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { BarChart2, Bell, ChevronLeft, CircleCheck, FolderPlus, Globe, Pencil, Play, Siren, Trash2, Users, X } from "lucide-react";
+import { BarChart2, Bell, ChevronLeft, CircleCheck, FolderPlus, Globe, Pencil, Play, ShieldAlert, Siren, Trash2, Users, X } from "lucide-react";
 import type { ComponentType } from "react";
 
 import MetricsSection from "./MetricsSection";
 import TcsGeneratorSection from "./TcsGeneratorSection";
 import JobsSection from "./JobsSection";
 import IncidentGenSection from "@/components/incidents/IncidentGenSection";
+import MprGenSection from "@/components/mpr/MprGenSection";
 import WebConnectorsSection from "./WebConnectorsSection";
 import { WEB_CONNECTORS_ENABLED } from "@/lib/features";
 import AlertsSection from "./AlertsSection";
@@ -70,6 +71,15 @@ const GENERATORS: Generator[] = [
     Icon: Siren,
     color: "red",
     Component: IncidentGenSection,
+    superuserOnly: true,
+  },
+  {
+    id: "mpr",
+    title: "Генератор МПР",
+    subtitle: "Тестовые мероприятия по риску в Sber911 через топики репликации ПКАП: КЭ серверов, связи, МПР",
+    Icon: ShieldAlert,
+    color: "orange",
+    Component: MprGenSection,
     superuserOnly: true,
   },
 ];

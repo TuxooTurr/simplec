@@ -50,6 +50,21 @@ export interface Release {
 
 export const RELEASES: Release[] = [
   {
+    id: "2026-12-07-shark-bridge-model-choice",
+    version: "2.012.07",
+    date: "7 декабря 2026",
+    title: "Выбор модели моста GigaCode",
+    summary: "Модель моста выбирается в «Настройки → LLM-провайдеры» из списка GigaCode и сразу действует на все вызовы LLM.",
+    sections: [
+      { area: "Настройки", subtitle: "LLM-провайдеры", entries: [
+        { kind: "new", title: "Выбор модели моста",
+          text: "Список моделей берётся у самого моста, выбор сохраняется на сервере и применяется ко всем вызовам LLM, включая фоновые, без перезапуска. Пункт «Из shark-corp.env» возвращает модель из GIGACODE_BRIDGE_MODEL.",
+          before: "модель только в shark-corp.env, смена — правка файла и перезапуск",
+          after: "выбор из списка в окне, сразу для всех разделов" },
+      ] },
+    ],
+  },
+  {
     id: "2026-12-07-shark-mcp-servers-chat-tm-resume-jira-model",
     version: "2.012.07",
     date: "7 декабря 2026",

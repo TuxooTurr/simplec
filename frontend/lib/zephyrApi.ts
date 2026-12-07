@@ -235,6 +235,8 @@ export interface ReleaseBoard {
   jiraLinked?: Record<string, string[]>;
   /** Ссылки на стори в Jira старого вида (вели в плеер) — «Записать привязки в Jira» перепишет их на страницу прогона. */
   jiraLinksStale?: boolean;
+  /** Стори → прогоны, где стори подтверждённо стоит в отслеживании самого прогона Zephyr (проверено чтением). */
+  traced?: Record<string, string[]>;
 }
 
 /** Итог записи в Jira по каждой стори: "ok" или текст ошибки. */
@@ -261,9 +263,11 @@ export const editNfRuns = (key: string, project: string, edit: { add?: string; r
 export const detachRegress = (key: string, project: string, run: string) =>
   postJson<{ detached: string[] }>(`/api/zephyr/release/${encodeURIComponent(key)}/regress-detach`, "POST", { project, run });
 
-/** Прикрепить имеющийся прогон к стори: связь в Shark и ссылка на прогон на стори в Jira (jira — итог по стори). */
+/** Прикрепить имеющийся прогон к стори: стори — в отслеживание прогона Zephyr (trace — итог по стори, "ok" после
+ *  проверки чтением), связь в Shark и ссылка на прогон на стори в Jira (jira — итог по стори). */
 export const attachRun = (key: string, project: string, stories: string[], run: string) =>
-  postJson<{ attached: Record<string, string[]>; jiraLinked: Record<string, string[]>; jira: JiraLinkResult }>(
+  postJson<{ attached: Record<string, string[]>; jiraLinked: Record<string, string[]>; jira: JiraLinkResult;
+    trace: JiraLinkResult; traced: Record<string, string[]> }>(
     `/api/zephyr/release/${encodeURIComponent(key)}/attach`, "POST", { project, stories, run });
 
 /** Открепить прогон от стори: в Shark и ссылку на стори в Jira (jira — "ok" или ошибка). */
@@ -281,10 +285,17 @@ export const getStoryCases = (key: string, project: string, stories: string[]) =
   fetchJson<{ cases: Record<string, string[]>; type: string }>(
     `/api/zephyr/release/${encodeURIComponent(key)}/story-cases?${q({ project, stories: stories.join(",") })}`);
 
-/** НФ-прогон на каждую стори: стори в отслеживании, кейсы — привязанные к стори. */
-export const createStoryRuns = (key: string, project: string, stories: { key: string; summary: string }[], folder: string, type: string) =>
-  postJson<{ results: { story: string; run?: string; cases?: number; error?: string; warnings?: string[] }[]; created: number }>(
-    `/api/zephyr/release/${encodeURIComponent(key)}/story-runs`, "POST", { project, stories, folder, type });
+/** НФ-прогоны стори: mode "each" — прогон на каждую стори; "one" — один прогон на все, все стори в отслеживании
+ *  (trace у строки — итог записи в отслеживание). Кейсы — привязанные к стори. */
+export const createStoryRuns = (key: string, project: string, stories: { key: string; summary: string }[], folder: string, type: string,
+                                mode: "each" | "one" = "each", name = "") =>
+  postJson<{ results: { story: string; run?: string; cases?: number; error?: string; warnings?: string[]; trace?: string }[];
+    created: number; run?: string }>(
+    `/api/zephyr/release/${encodeURIComponent(key)}/story-runs`, "POST", { project, stories, folder, type, mode, name });
+
+/** Прогоны тестовых моделей задач: задача → прогоны (свежие первыми). Задачи без модели в ответе нет. */
+export const getTaskModels = (project: string, keys: string[]) =>
+  postJson<{ models: Record<string, { run: string; name: string; url: string }[]> }>("/api/zephyr/task-models", "POST", { project, keys });
 
 export const getReleaseBoard = (project: string, key: string) =>
   fetchJson<ReleaseBoard>(`/api/zephyr/release/${encodeURIComponent(key)}/board?${q({ project })}`);

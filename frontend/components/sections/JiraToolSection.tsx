@@ -14,6 +14,8 @@ import {
 import FieldPicker, { type PickOption } from "@/components/jiratool/FieldPicker";
 import ListEditModal from "@/components/jiratool/ListEditModal";
 import { getJiraSettings } from "@/lib/jiraApi";
+import { getTaskModels } from "@/lib/zephyrApi";
+import { zephyrProject } from "@/lib/tmApi";
 import ListTable, { sortIssues, type SortState } from "@/components/jiratool/ListTable";
 import type { FilterOption } from "@/components/jiratool/ColumnFilter";
 import ReqAssignModal, { type ReqAssignMode } from "@/components/jiratool/ReqAssignModal";
@@ -48,7 +50,7 @@ import LoadRowView from "@/components/jiratool/LoadRowView";
 import { getPeople, savePeople, saveJiraPeopleFields, type JiraPeopleFields } from "@/lib/peopleApi";
 import { copyToClipboard } from "@/lib/clipboard";
 import {
-  BLOCK_COL, DEFAULT_COLUMNS, DEFAULT_PROJECT, DEFECTS_COL, addView, auditLists, applySourceCheck, composeRelease, deleteView, listViews, newId, renameView, switchView, releaseKeys, upsertSource, withoutMark, moveIssues, LOAD_COL, REQ_COL, MS_COL, msOverlaps, chartDateValue, chatReport, chatFieldLines, CHAT_FIXED_COLS, checklistReport, folderSections, loadSkip,
+  BLOCK_COL, DEFAULT_COLUMNS, DEFAULT_PROJECT, DEFECTS_COL, addView, auditLists, applySourceCheck, composeRelease, deleteView, listViews, newId, renameView, switchView, releaseKeys, upsertSource, withoutMark, moveIssues, LOAD_COL, REQ_COL, MS_COL, MODEL_COL, msOverlaps, type TaskModelRun, chartDateValue, chatReport, chatFieldLines, CHAT_FIXED_COLS, checklistReport, folderSections, loadSkip,
   type ReportSection, listFromTemplate, templateOf, ROLE_COLS, defaultLoadRange, fmtMinutes, getTimeFmt, setTimeFmt, setTimeDay, type TimeFmt, listLoad, FOLDER_COL, OWN_TYPE_LABEL, PARTICIPANT_COL, STAGE_COL, colLabel,
   NO_FOLDER, liveLists, setArchived, startList, applyGroupMove, categoryOf, colValues, setFolder, defectIndex, draftKey, emptyList, flattenStructure, listFields, loadState,
   epicLinkId, makeDefectsOf, moveItem, replaceDraft, fmtJiraDate, jiraDateKind, setCatalog,
@@ -457,6 +459,19 @@ export default function JiraToolSection() {
     render: onClose => <JiraListAudit list={list} onClose={onClose} />,
   } : null, [list]);
   usePanelAudit(audit);
+  // «Модель (st)»: прогоны тестовых моделей задач списка — сопоставляются на сервере сами (сгенерировали по задаче и
+  // сохранили прогон — ссылка появляется). Грузим, только когда колонка видна; ошибка не стирает прежние ссылки.
+  const [models, setModels] = useState<Record<string, TaskModelRun[]> | null>(null);
+  const modelKeys = list && list.columns.includes(MODEL_COL) ? list.keys.join(",") : "";
+  useEffect(() => {
+    if (!modelKeys) return;
+    let live = true;
+    const load = () => getTaskModels(zephyrProject(), modelKeys.split(","))
+      .then(r => { if (live) setModels(r.models); }, () => undefined);
+    void load();
+    const t = window.setInterval(load, 60_000);
+    return () => { live = false; window.clearInterval(t); };
+  }, [modelKeys]);
   /** Изменений людей, ждущих записи в Jira (уйдут при обновлении). */
   const pendingPeople = state?.jiraPending?.length ?? 0;
 
@@ -656,6 +671,7 @@ export default function JiraToolSection() {
     list, participants: state.participants, stageOf, defectsOf,
     reqsOf: key => (state.reqLinks[key] ?? []).map(id => reqName.get(id) ?? "удалён"),
     msOf: key => state.msLinks[key] ?? [],
+    modelsOf: key => (models ? models[key] ?? [] : undefined),
   } : null;
 
   /* ── Колонки и группировка: поля проекта списка ── */
@@ -664,7 +680,7 @@ export default function JiraToolSection() {
   const fieldOptions: PickOption[] = list ? [
     // Поля, которые считает Shark, — с пометкой (st): рядом с настоящим «Статусом» из Jira
     // стоит «Статус (st)», и их не перепутать.
-    ...[STAGE_COL, DEFECTS_COL, BLOCK_COL, PARTICIPANT_COL, ...ROLE_COLS, LOAD_COL, REQ_COL, MS_COL, ...(hasFolders ? [FOLDER_COL] : [])]
+    ...[STAGE_COL, DEFECTS_COL, BLOCK_COL, PARTICIPANT_COL, ...ROLE_COLS, LOAD_COL, REQ_COL, MS_COL, MODEL_COL, ...(hasFolders ? [FOLDER_COL] : [])]
       .map(c => ({ value: c, label: colLabel(c, list), group: "Поля Shark", hint: "st" })),
     ...list.ownFields.map(f => ({ value: `own:${f.id}`, label: f.name, group: "Свои поля списка", hint: `st · ${OWN_TYPE_LABEL[f.type]}` })),
     ...listFields(list, projectFieldIds[list.project] ?? null).map(f => ({ value: `jira:${f.id}`, label: f.name, group: f.custom ? `Пользовательские поля ${list.project}` : "Поля Jira",

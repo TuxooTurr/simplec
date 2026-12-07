@@ -1,5 +1,6 @@
 """Zephyr Tool, этап 1 (чтение): разбор форматов ответа, перебор вариантов запроса, дерево папок, отчёт проверки."""
 
+import re
 import pytest
 from fastapi import HTTPException
 
@@ -15,6 +16,7 @@ def jira(monkeypatch, tmp_path):
     monkeypatch.setattr(z, "_load_cfg", lambda db: CFG)
     monkeypatch.setattr(z, "_INDEX_DIR", tmp_path / "zephyr_index")
     monkeypatch.setattr(z, "_RELEASES_FILE", tmp_path / "zephyr_releases.json")
+    monkeypatch.setattr(z, "_TASK_RUNS_FILE", tmp_path / "zephyr_task_runs.json")
     z._working.clear(); z._project_ids.clear(); z._index.clear(); z._locks.clear(); z._no_fields.clear(); z._failed.clear(); z._trace_tql.clear()
 
     def req(cfg, method, path, params=None, json_body=None, timeout=30, **kw):
@@ -1335,3 +1337,84 @@ def test_другая_500_не_прячется(monkeypatch):
 def test_мультивыбор_для_создания_строкой():
     assert z.cf_out({"Домен": ["Sigma", {"name": "Omega"}], "Крит. регресс": False, "АС": ""}) == \
         {"Домен": "Sigma, Omega", "Крит. регресс": False, "АС": ""}
+
+
+# ── Несколько стори в отслеживании одного прогона (07.12.2026) ────────────────
+
+def _trace_routes(jira, monkeypatch, existing=(501,), accept=True):
+    """Прогон SBER911-C3 (id 777): отслеживание читается tracelinks/issue, пишется bulk/create; Jira даёт id задач."""
+    state = {"links": [{"issueId": i, "type": {"id": 3}} for i in existing], "written": []}
+    jira["routes"]["/rest/atm/1.0/testrun/SBER911-C3"] = {**_run("SBER911-C3", "SBER911-11", "Новый функционал"),
+                                                          "name": "НФ общий", "id": 777}
+    jira["routes"]["/rest/tests/1.0/testrun/777/tracelinks/issue"] = lambda p: list(state["links"])
+    jira["routes"]["/rest/api/2/search"] = lambda p: {"issues": [
+        {"key": k, "id": str(500 + int(k.split("-")[1]) - 10)} for k in re.findall(r"SBER911-\d+", p["jql"])]}
+
+    def write(p):
+        if not accept:
+            raise HTTPException(403, "Jira: нет прав на операцию (403)")
+        return {}
+    jira["routes"]["/rest/tests/1.0/tracelink/testrun/bulk/create"] = write
+    orig = z._jira_request
+
+    def req(cfg, method, path, params=None, json_body=None, timeout=30, **kw):
+        if method == "POST" and path.endswith("bulk/create") and accept:
+            state["written"].extend(json_body)
+            state["links"].extend({"issueId": r["issueId"], "type": {"id": r["typeId"]}} for r in json_body)
+        return orig(cfg, method, path, params=params, json_body=json_body, timeout=timeout)
+    monkeypatch.setattr(z, "_jira_request", req)
+    return state
+
+
+def test_прикрепить_прогон_ставит_все_стори_в_отслеживание_zephyr(jira, monkeypatch):
+    _release_route(jira); _nf_search(jira)
+    for k in ("SBER911-11", "SBER911-12", "SBER911-13"):
+        jira["routes"][f"/rest/api/2/issue/{k}/remotelink"] = {}
+    st = _trace_routes(jira, monkeypatch)
+    r = z.release_attach("SBER911-100", z.StoriesAttach(project="SBER911", stories=["SBER911-11", "SBER911-12", "SBER911-13"],
+                                                         run="SBER911-C3"), db=None)
+    # 11 уже был в отслеживании (основная задача) — не дублируется; 12 и 13 дописаны тем же типом связи и подтверждены чтением
+    assert r["trace"] == {"SBER911-11": "ok", "SBER911-12": "ok", "SBER911-13": "ok"}
+    assert st["written"] == [{"testRunId": 777, "issueId": 502, "typeId": 3}, {"testRunId": 777, "issueId": 503, "typeId": 3}]
+    assert r["traced"] == {k: ["SBER911-C3"] for k in ("SBER911-11", "SBER911-12", "SBER911-13")}
+    assert z.release_board("SBER911-100", project="SBER911", db=None)["traced"]["SBER911-13"] == ["SBER911-C3"]
+
+
+def test_стенд_не_дал_записать_отслеживание_это_видно_по_стори(jira, monkeypatch):
+    _release_route(jira); _nf_search(jira)
+    jira["routes"]["/rest/api/2/issue/SBER911-12/remotelink"] = {}
+    _trace_routes(jira, monkeypatch, accept=False)
+    r = z.release_attach("SBER911-100", z.StoriesAttach(project="SBER911", stories=["SBER911-12"], run="SBER911-C3"), db=None)
+    assert "403" in r["trace"]["SBER911-12"] and r["traced"] == {}
+    assert r["jira"] == {"SBER911-12": "ok"} and r["attached"] == {"SBER911-12": ["SBER911-C3"]}   # связь в Shark и ссылка в Jira остаются
+
+
+def test_один_нф_прогон_на_несколько_стори(jira, monkeypatch):
+    _release_route(jira); _nf_search(jira)
+    jira["routes"]["/rest/atm/1.0/testcase/search"] = lambda p: [
+        {"key": "T1", "issueLinks": ["SBER911-11"]}, {"key": "T2", "issueLinks": ["SBER911-12", "SBER911-11"]}] if p["startAt"] == 0 else []
+    made = []
+    monkeypatch.setattr(z, "create_run", lambda body, db: made.append(body) or
+                        {"key": "SBER911-C3", "id": "777", "url": "u", "issueKey": body.issueKey, "warnings": []})
+    calls = []
+    monkeypatch.setattr(z, "add_trace_links", lambda cfg, run, stories, run_id="": calls.append((run, stories, run_id))
+                        or {s: "ok" for s in stories})
+    r = z.release_story_runs("SBER911-100", z.StoryRunsCreate(project="SBER911", mode="one", stories=[
+        {"key": "SBER911-11", "summary": "А"}, {"key": "SBER911-12", "summary": "Б"}, {"key": "SBER911-13", "summary": "Без кейсов"}]), db=None)
+    assert r["created"] == 1 and len(made) == 1
+    assert (made[0].issueKey, made[0].caseKeys) == ("SBER911-11", ["T1", "T2"])            # кейсы всех стори без повторов
+    assert calls == [("SBER911-C3", ["SBER911-12", "SBER911-13"], "777")]                  # остальные — в отслеживание
+    assert r["trace"] == {"SBER911-11": "ok", "SBER911-12": "ok", "SBER911-13": "ok"}
+    b = z.release_board("SBER911-100", project="SBER911", db=None)
+    assert b["attached"] == {k: ["SBER911-C3"] for k in ("SBER911-11", "SBER911-12", "SBER911-13")}
+
+
+def test_колонка_модель_задача_получает_свой_прогон(jira, monkeypatch):
+    monkeypatch.setattr(z, "create_run", lambda body, db: {"key": "SBER911-C9", "url": "u", "warnings": []})
+    jira["routes"]["/rest/atm/1.0/testrun/search"] = HTTPException(404, "нет")
+    z.task_runs(z.TaskRunsBody(project="SBER911", tasks=[z.TaskRun(key="SBER911-1", summary="Задача", caseKeys=["T1"])]), db=None)
+    m = z.task_models(z.TaskModelsBody(project="sber911", keys=["SBER911-1", "SBER911-2"]), db=None)["models"]
+    assert list(m) == ["SBER911-1"]                                        # нет модели — задачи нет в ответе (в колонке «—»)
+    assert m["SBER911-1"][0]["run"] == "SBER911-C9" and m["SBER911-1"][0]["url"].endswith("#/testRun/SBER911-C9")
+    assert m["SBER911-1"][0]["name"] == "НФ-SBER911-1 · Задача"
+

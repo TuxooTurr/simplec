@@ -66,6 +66,22 @@ export function JiraCell({ id, issue, typeIconOnly = false }: { id: string; issu
 }
 
 /**
+ * Тестовая модель задачи — прогон Zephyr, сохранённый после генерации по задаче. Подставляется сам; нет — прочерк.
+ * undefined — ещё загружается (тоже прочерк, без мигания «нет модели»).
+ */
+export function ModelCell({ runs }: { runs: { run: string; name: string; url: string }[] | undefined }) {
+  if (!runs?.length) return <span className="text-text-muted/50">—</span>;
+  return (
+    <span className="flex flex-wrap gap-x-2 gap-y-0.5">
+      {runs.map(r => (
+        <a key={r.run} href={r.url} target="_blank" rel="noreferrer" title={r.name || "Прогон тестовой модели в Zephyr"}
+          className="text-primary hover:underline whitespace-nowrap">{r.run}</a>
+      ))}
+    </span>
+  );
+}
+
+/**
  * Сумма активных дефектов задачи (всё, кроме «Подтверждение исправления», «Исключено», «Отложен» и «Закрыт»);
  * по клику — окно со списком. У самих дефектов поля нет.
  */

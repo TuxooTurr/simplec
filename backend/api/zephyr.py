@@ -1272,7 +1272,8 @@ def release_board(key: str, project: str = Query(..., min_length=1), db: Session
             "storyRuns": {k: order(v) for k, v in story_runs.items()}, "traceSource": source,
             "nfRuns": order(r for r in nf_runs if r), "attached": attached,
             "jiraLinked": {s_: list(v) for s_, v in (stored.get("jiraLinks") or {}).items()},
-            "jiraLinksStale": _links_stale(stored)}
+            "jiraLinksStale": _links_stale(stored),
+            "traced": {s_: list(v) for s_, v in (stored.get("traced") or {}).items()}}
 
 
 # ── НФ-прогоны релиза и прогоны стори — у нас, а не в API ────────────────────
@@ -1427,6 +1428,122 @@ def jira_unlink_run(cfg: dict, story: str, run: str) -> None:
             raise
 
 
+# ── Отслеживание прогона: несколько стори в одном прогоне ────────────────────
+#
+# Публичный v1 ставит в отслеживание одну задачу и только при создании. Остальные стори пишутся тем же внутренним
+# API, через который их добавляет страница прогона в Zephyr (её блок отслеживания читает /rest/tests/1.0/testrun/
+# {id}/tracelinks/issue — это подтверждено проверкой API). Путь записи у версий Zephyr разный, поэтому перебор
+# вариантов; итог по каждой стори подтверждается обратным чтением: «ok» — только если стори видна в отслеживании.
+# Не вышло (403, нет запроса) — текст ошибки в ответе, ссылка на прогон на стори в Jira всё равно стоит.
+
+TRACE_TYPE_DEFAULT = 3       # тип связи «прогон ↔ задача», если в прогоне ещё нет ни одной связи, чтобы взять её тип
+
+
+def run_numeric_id(cfg: dict, run: str, known: str = "") -> str:
+    """Числовой id прогона (нужен внутреннему API): из ответа создания, публичного testrun/{ключ}, внутреннего
+    testrun/{ключ} или внутреннего поиска по ключу."""
+    if str(known).isdigit():
+        return str(known)
+    for path, params in ((f"{ATM}/testrun/{run}", {}), (f"{TESTS}/testrun/{run}", {"fields": "id,key"})):
+        try:
+            d = _jira_request(cfg, "GET", path, params=params)
+            if isinstance(d, dict) and str(d.get("id") or "").isdigit():
+                return str(d["id"])
+        except HTTPException as e:
+            if e.status_code == 401:
+                raise
+    project = run.split("-", 1)[0]
+    try:
+        pid = str(_jira_request(cfg, "GET", f"/rest/api/2/project/{project}").get("id") or "")
+        d = _jira_request(cfg, "GET", f"{TESTS}/testrun/search", params={
+            "query": f'testRun.projectId IN ({pid}) AND testRun.key IN ("{run}")', "fields": "id,key", "maxResults": 1})
+        items = _items(d)
+        if items and str(items[0].get("id") or "").isdigit():
+            return str(items[0]["id"])
+    except HTTPException as e:
+        if e.status_code == 401:
+            raise
+    return ""
+
+
+def run_trace_links(cfg: dict, run_id: str) -> list[dict]:
+    return _items(_jira_request(cfg, "GET", f"{TESTS}/testrun/{run_id}/tracelinks/issue",
+                                params={"fields": "id,issueId,type(id,systemKey),testRunId"}))
+
+
+def _issue_ids(cfg: dict, keys: list[str]) -> dict[str, str]:
+    """Ключи задач → числовые id Jira (внутренний API Zephyr связывает по id)."""
+    if not keys:
+        return {}
+    d = _jira_request(cfg, "GET", "/rest/api/2/search",
+                      params={"jql": f"key in ({','.join(keys)})", "fields": "summary", "maxResults": len(keys)})
+    return {str(i.get("key", "")).upper(): str(i.get("id", "")) for i in (d.get("issues") or []) if isinstance(i, dict)}
+
+
+def add_trace_links(cfg: dict, run: str, stories: list[str], run_id: str = "") -> dict[str, str]:
+    """Поставить стори в отслеживание прогона. Ответ: {стори: "ok" | текст, почему не записано}."""
+    stories = list(dict.fromkeys(s.upper() for s in stories if s))
+    if not stories:
+        return {}
+    try:
+        rid = run_numeric_id(cfg, run, run_id)
+        if not rid:
+            return {s: "Zephyr не отдал числовой id прогона — отслеживание не записать, стоит только ссылка в Jira"
+                    for s in stories}
+        ids = _issue_ids(cfg, stories)
+        existing = run_trace_links(cfg, rid)
+    except HTTPException as e:
+        if e.status_code == 401:
+            raise
+        return {s: f"отслеживание прогона недоступно: {e.detail}" for s in stories}
+    have = {str(x.get("issueId")) for x in existing}
+    type_id = next((int(x["type"]["id"]) for x in existing if isinstance(x.get("type"), dict)
+                    and str(x["type"].get("id", "")).isdigit()), TRACE_TYPE_DEFAULT)
+    out: dict[str, str] = {}
+    todo = []
+    for s in stories:
+        if not ids.get(s):
+            out[s] = "задача не найдена в Jira"
+        elif ids[s] in have:
+            out[s] = "ok"
+        else:
+            todo.append(s)
+    if todo:
+        rows = [{"testRunId": int(rid), "issueId": int(ids[s]), "typeId": type_id} for s in todo]
+        try:
+            _write_variants(cfg, "testrun-tracelink", "POST", [
+                (f"{TESTS}/tracelink/testrun/bulk/create", rows),
+                (f"{TESTS}/tracelink/bulk/create", rows),
+                (f"{TESTS}/testrun/{rid}/tracelinks/issue", [{"issueId": r["issueId"], "typeId": type_id} for r in rows]),
+            ])
+        except HTTPException as e:
+            if e.status_code == 401:
+                raise
+            for s in todo:
+                out[s] = f"Zephyr не принял запись отслеживания ({e.status_code}): {str(e.detail)[:200]}"
+            todo = []
+    if todo:
+        try:
+            now = {str(x.get("issueId")) for x in run_trace_links(cfg, rid)}
+        except HTTPException as e:
+            now = None
+            logger.warning("Zephyr: отслеживание %s записано, но не перечитано: %s", run, e.detail)
+        for s in todo:
+            out[s] = "ok" if now is None or ids[s] in now else "запрос принят, но стори не появилась в отслеживании прогона"
+    return out
+
+
+def _mark_trace(nf: dict, trace: dict[str, str], run: str) -> None:
+    """Стори → прогоны, где стори подтверждённо стоит в отслеживании Zephyr."""
+    traced = nf.setdefault("traced", {})
+    for st, res in trace.items():
+        cur = [x for x in traced.get(st, []) if x != run] + ([run] if res == "ok" else [])
+        if cur:
+            traced[st] = cur
+        else:
+            traced.pop(st, None)
+
+
 def _mark_jira(nf: dict, story: str, run: str, on: bool) -> None:
     links = nf.setdefault("jiraLinks", {})
     if on and not links:                    # первая ссылка релиза — сразу нового вида
@@ -1459,9 +1576,12 @@ def release_attach(key: str, body: StoriesAttach, db: Session = Depends(get_db))
             jira[st] = "ok"
         except HTTPException as e:
             jira[st] = str(e.detail)
+    # Главное для покрытия: стори — в самом отслеживании прогона Zephyr, а не только ссылкой в Jira.
+    trace = add_trace_links(cfg, run, stories)
     with _releases_lock:
         data = _rel_load()
         nf = _rel_nf(_rel_project(data, project), rel)
+        _mark_trace(nf, trace, run)
         for st in stories:
             runs_ = nf.setdefault("attached", {}).setdefault(st, [])
             if run not in runs_:
@@ -1472,7 +1592,12 @@ def release_attach(key: str, body: StoriesAttach, db: Session = Depends(get_db))
         nf["removed"] = [x for x in nf["removed"] if x != run]
         nf["runInfo"][run] = info
         _rel_save(data)
-        return {"attached": nf["attached"], "jiraLinked": nf["jiraLinks"], "jira": jira}
+    for st in stories:
+        _remember_task_run(project, st, run, info.get("name", ""), cfg["base_url"])
+    with _releases_lock:
+        nf = _rel_nf(_rel_project(_rel_load(), project), rel)
+        return {"attached": nf["attached"], "jiraLinked": nf["jiraLinks"], "jira": jira, "trace": trace,
+                "traced": nf["traced"]}
 
 
 class StoryDetach(BaseModel):
@@ -1580,6 +1705,8 @@ class StoryRunsCreate(BaseModel):
     stories: list[dict] = Field(..., min_length=1, max_length=100)   # [{key, summary}]
     folder: str = ""
     type: str = ""
+    mode: str = Field(default="each", pattern="^(each|one)$")      # each — прогон на стори; one — один на все
+    name: str = Field(default="", max_length=255)                   # имя общего прогона (mode=one)
 
 
 @router.post("/api/zephyr/release/{key}/story-runs")
@@ -1591,6 +1718,8 @@ def release_story_runs(key: str, body: StoryRunsCreate, db: Session = Depends(ge
     cfg = _load_cfg(db)
     rel, project = _issue_key(key, "Номер релиза"), body.project.strip().upper()
     run_type = body.type.strip() or nf_type_value(cfg, project)
+    if body.mode == "one":
+        return _story_run_shared(cfg, db, rel, project, body, run_type)
     results = []
     for st in body.stories:
         story = _issue_key(str(st.get("key", "")), "Номер стори")
@@ -1616,8 +1745,114 @@ def release_story_runs(key: str, body: StoryRunsCreate, db: Session = Depends(ge
             if r["key"] not in runs_:
                 runs_.append(r["key"])
             _rel_save(data)
+        _remember_task_run(project, story, r["key"], name, cfg["base_url"])
         results.append({"story": story, "run": r["key"], "cases": len(cases_), "warnings": r.get("warnings", [])})
     return {"results": results, "created": sum(1 for x in results if x.get("run"))}
+
+
+def _story_run_shared(cfg: dict, db: Session, rel: str, project: str, body: StoryRunsCreate, run_type: str) -> dict:
+    """Один НФ-прогон на все выбранные стори: кейсы всех стори, первая стори — в отслеживании при создании,
+    остальные — дописываются в отслеживание (add_trace_links). Итог по каждой стори — в results."""
+    stories = [(_issue_key(str(st.get("key", "")), "Номер стори"), str(st.get("summary") or "")) for st in body.stories]
+    cases_by = {k: story_cases(cfg, project, k) for k, _ in stories}
+    cases_ = list(dict.fromkeys(c for k, _ in stories for c in cases_by[k]))
+    if not cases_:
+        return {"results": [{"story": k, "error": "к стори не привязано ни одного кейса"} for k, _ in stories], "created": 0}
+    first = next(k for k, _ in stories if cases_by[k]) if any(cases_by.values()) else stories[0][0]
+    name = (body.name.strip() or f"НФ-{rel} · " + ", ".join(k for k, _ in stories))[:255]
+    r = create_run(RunCreate(project=project, name=name, issueKey=first, caseKeys=cases_, folder=body.folder, type=run_type), db)
+    run = r["key"]
+    trace = {first: "ok" if r.get("issueKey") == first else "Zephyr не поставил стори в отслеживание при создании"}
+    trace.update(add_trace_links(cfg, run, [k for k, _ in stories if k != first], r.get("id", "")))
+    with _releases_lock:
+        data = _rel_load()
+        nf = _rel_nf(_rel_project(data, project), rel)
+        if run not in nf["runs"]:
+            nf["runs"].append(run)
+        nf["runInfo"][run] = {"name": name, "issueKey": first, "type": run_type}
+        for k, _ in stories:
+            runs_ = nf.setdefault("attached", {}).setdefault(k, [])
+            if run not in runs_:
+                runs_.append(run)
+        _mark_trace(nf, trace, run)
+        _rel_save(data)
+    for k, _ in stories:
+        _remember_task_run(project, k, run, name, cfg["base_url"])
+    results = [{"story": k, "run": run, "cases": len(cases_by[k]), "trace": trace.get(k, ""),
+                **({"warnings": r.get("warnings", [])} if k == first else {})} for k, _ in stories]
+    return {"results": results, "created": 1, "run": run, "url": r.get("url", ""), "trace": trace}
+
+
+# ── Поле «Модель» в Jira tool: задача → её прогон ────────────────────────────
+#
+# Модель, сгенерированная по задаче и сохранённая прогоном, сама попадает в колонку «Модель (st)» списков Jira tool.
+# Источники без запросов в Jira: прогоны, созданные Shark (task-runs, НФ-прогоны стори — data/zephyr_task_runs.json),
+# прогоны, прикреплённые к стори в релизе, и загруженный индекс прогонов (задача — основная в отслеживании).
+
+_TASK_RUNS_FILE = DATA_DIR / "zephyr_task_runs.json"
+_task_runs_lock = threading.Lock()
+
+
+def _remember_task_run(project: str, task: str, run: str, name: str, base_url: str) -> None:
+    with _task_runs_lock:
+        try:
+            data = json.loads(_TASK_RUNS_FILE.read_text("utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        lst = data.setdefault(project, {}).setdefault(task.upper(), [])
+        lst[:] = [x for x in lst if x.get("run") != run] + [{"run": run, "name": name, "at": int(time.time())}]
+        _TASK_RUNS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = _TASK_RUNS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
+        tmp.replace(_TASK_RUNS_FILE)
+
+
+def _cached_runs(cfg: dict, project: str) -> list[dict]:
+    """Индекс прогонов из памяти или с диска — без загрузки из Jira (колонка не должна запускать обход модели)."""
+    key = (cfg["base_url"], _runs_key(project))
+    if key in _index:
+        return list(_index[key]["cases"].values())
+    f = _index_file(*key)
+    try:
+        return [c for c in json.loads(f.read_text("utf-8")).get("cases", []) if c.get("key")] if f.exists() else []
+    except (OSError, ValueError):
+        return []
+
+
+class TaskModelsBody(BaseModel):
+    project: str = Field(..., min_length=1)
+    keys: list[str] = Field(default_factory=list, max_length=2000)
+
+
+@router.post("/api/zephyr/task-models")
+def task_models(body: TaskModelsBody, db: Session = Depends(get_db)) -> dict:
+    """Задача → прогоны её тестовой модели [{run, name, url}], свежие первыми. Нет прогона — задачи нет в ответе."""
+    cfg = _load_cfg(db)
+    project = body.project.strip().upper()
+    want = {k.strip().upper() for k in body.keys if k.strip()}
+    found: dict[str, dict[str, dict]] = {}
+
+    def add(task: str, run: str, name: str = "") -> None:
+        if task in want and run:
+            cur = found.setdefault(task, {})
+            if run not in cur or (name and not cur[run]["name"]):
+                cur[run] = {"run": run, "name": name, "url": run_url(cfg["base_url"], run)}
+
+    try:
+        stored = json.loads(_TASK_RUNS_FILE.read_text("utf-8")).get(project, {})
+    except (OSError, ValueError):
+        stored = {}
+    for task, runs_ in stored.items():
+        for r in sorted(runs_, key=lambda x: -int(x.get("at") or 0)):
+            add(task, r.get("run", ""), r.get("name", ""))
+    for nf in (_rel_project(_rel_load(), project).get("nf") or {}).values():
+        info = nf.get("runInfo") or {}
+        for st, runs_ in {**(nf.get("attached") or {}), **(nf.get("traced") or {})}.items():
+            for run in runs_:
+                add(st.upper(), run, (info.get(run) or {}).get("name", ""))
+    for r in _cached_runs(cfg, project):
+        add(str(r.get("issueKey") or "").upper(), r.get("key", ""), r.get("name", ""))
+    return {"models": {k: list(v.values()) for k, v in found.items()}}
 
 
 # ── Задача → кейсы → прогон: тестовая модель из генерации ────────────────────
@@ -1689,6 +1924,7 @@ def task_runs(body: TaskRunsBody, db: Session = Depends(get_db)) -> dict:
                 raise
             results.append({"task": key, "error": str(e.detail)[:300]})
             continue
+        _remember_task_run(project, key, r["key"], name, cfg["base_url"])
         results.append({"task": key, "run": r["key"], "url": r["url"], "name": name, "cases": len(t.caseKeys), "warnings": r.get("warnings", [])})
     return {"results": results, "created": sum(1 for x in results if x.get("run"))}
 
@@ -1925,7 +2161,8 @@ def create_run(body: RunCreate, db: Session = Depends(get_db)) -> dict:
     if issue and tracked != issue:
         warnings.append(f"Прогон создан, но Zephyr не поставил {issue} в отслеживание (там: {tracked or 'пусто'}) — "
                         "добавьте релиз в отслеживание прогона в Zephyr вручную.")
-    return {"key": key, "url": run_url(cfg["base_url"], key), "issueKey": tracked, "warnings": warnings}
+    return {"key": key, "id": str((data or {}).get("id") or ""), "url": run_url(cfg["base_url"], key), "issueKey": tracked,
+            "warnings": warnings}
 
 
 class StepResult(BaseModel):

@@ -267,8 +267,13 @@ export const LOAD_COL: ColRef = "load";
 export const REQ_COL: ColRef = "reqs";
 /** Микросервисы задачи (справочник микросервисов Shark — тот же, что на графике стендов); общие на все списки. */
 export const MS_COL: ColRef = "ms";
+/** Тестовая модель задачи — ссылка на прогон Zephyr, сохранённый после генерации по задаче (сопоставляется сам). */
+export const MODEL_COL: ColRef = "model";
 
-export const ST_COLS: ColRef[] = [STAGE_COL, DEFECTS_COL, BLOCK_COL, PARTICIPANT_COL, ...ROLE_COLS, LOAD_COL, REQ_COL, MS_COL, FOLDER_COL];
+/** Прогон модели задачи (POST /api/zephyr/task-models). */
+export interface TaskModelRun { run: string; name: string; url: string }
+
+export const ST_COLS: ColRef[] = [STAGE_COL, DEFECTS_COL, BLOCK_COL, PARTICIPANT_COL, ...ROLE_COLS, LOAD_COL, REQ_COL, MS_COL, MODEL_COL, FOLDER_COL];
 
 /**
  * Норма по умолчанию для расчёта нагрузки: будни 9:00–18:00 минус час обеда и час утренних встреч —
@@ -933,6 +938,8 @@ export interface ColCtx {
   reqsOf?: (key: string) => string[];
   /** Микросервисы задачи (поле «Микросервисы (st)»). */
   msOf?: (key: string) => string[];
+  /** Прогоны тестовой модели задачи (поле «Модель (st)»); undefined — ещё не загружены. */
+  modelsOf?: (key: string) => TaskModelRun[] | undefined;
 }
 
 /** Дефекты задачи по индексу из defectIndex(); у самих дефектов — null. */
@@ -963,6 +970,7 @@ export function colLabel(ref: ColRef, list: TaskList): string {
   if (ref === LOAD_COL) return "Нагрузка (st)";
   if (ref === REQ_COL) return "Требования (st)";
   if (ref === MS_COL) return "Микросервисы (st)";
+  if (ref === MODEL_COL) return "Модель (st)";
   if (isRoleCol(ref)) return `${ROLE_FIELDS.find(f => roleCol(f.id) === ref)?.label ?? ref.slice(5)} (st)`;
   if (ref.startsWith("jira:")) return FIELD_BY_ID[ref.slice(5)]?.name ?? ref.slice(5);
   if (ref.startsWith("own:")) return list.ownFields.find(f => f.id === ref.slice(4))?.name ?? "Удалённое поле";
@@ -988,6 +996,9 @@ export function colValues(ref: ColRef, issue: Issue, ctx: ColCtx): string[] {
     v = d === null ? null : blockersOf(d).length ? "Есть блокирующие" : "Нет";
   } else if (ref === REQ_COL) {
     v = ctx.reqsOf?.(issue.key) ?? null;
+  } else if (ref === MODEL_COL) {
+    const runs = ctx.modelsOf?.(issue.key);
+    v = runs?.length ? runs.map(r => r.run) : null;
   } else if (ref === MS_COL) {
     v = ctx.msOf?.(issue.key) ?? null;
   } else if (ref === LOAD_COL) {

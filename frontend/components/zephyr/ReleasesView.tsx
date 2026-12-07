@@ -97,10 +97,11 @@ function NfRunsModal({ board, project, baseUrl, onOpenRun, onChanged, onClose }:
 const runFolders = (runs: ZRun[]) => [...new Set(runs.map(r => r.folder).filter(Boolean))].sort((a, b) => a.localeCompare(b, "ru"));
 
 /**
- * Прогон для выбранных стори. API Zephyr не дописывает отслеживание в готовый прогон, поэтому два пути:
- *  • «Создать НФ-прогоны» — на каждую стори свой прогон: стори в отслеживании (ставится при создании), кейсы —
- *    привязанные к стори, вид — НФ, папка — на выбор; прогон сразу в НФ релиза и у стори;
- *  • «Прикрепить имеющийся» — выбрать прогон из списка (по папкам); связь хранится в Shark, красит маркеры.
+ * Прогон для выбранных стори — так, чтобы стори реально стояли в отслеживании прогона Zephyr (покрытие):
+ *  • «Создать НФ-прогоны» — на каждую стори свой прогон или один на все выбранные: кейсы всех стори, первая стори
+ *    в отслеживании при создании, остальные дописываются внутренним API Zephyr; вид — НФ, папка — на выбор;
+ *  • «Прикрепить имеющийся» — все выбранные стори дописываются в отслеживание выбранного прогона.
+ * Итог по каждой стори проверяется чтением отслеживания; не записалось — видно, почему, и стоит ссылка в Jira.
  */
 function StoryRunsModal({ board, project, stories: picked, onChanged, onClose }: {
   board: ReleaseBoard; project: string; stories: ZLinked[]; onChanged: () => void; onClose: () => void;
@@ -109,6 +110,8 @@ function StoryRunsModal({ board, project, stories: picked, onChanged, onClose }:
   // Стори — на момент открытия: после создания отметки снимаются, а итог должен показывать, для кого создавали.
   const [stories] = useState(picked);
   const [tab, setTab] = useState<"create" | "attach">("create");
+  const [mode, setMode] = useState<"each" | "one">(picked.length > 1 ? "one" : "each");
+  const [runName, setRunName] = useState("");
   const [runs, setRuns] = useState<ZRun[] | null>(null);
   const [cases, setCases] = useState<Record<string, string[]> | null>(null);
   const [type, setType] = useState("");
@@ -133,10 +136,14 @@ function StoryRunsModal({ board, project, stories: picked, onChanged, onClose }:
   const create = async () => {
     setBusy(true); setErr("");
     try {
-      const r = await createStoryRuns(rel, project, withCases.map(s => ({ key: s.key, summary: s.summary })), folder, type);
-      setDone(r.results.map(x => (x.run
-        ? { ok: true, text: `${x.story} → прогон ${x.run} (кейсов ${x.cases})${x.warnings?.length ? `. ${x.warnings.join(" ")}` : ""}` }
-        : { ok: false, text: `${x.story}: ${x.error}` })));
+      // Один прогон — все выбранные стори (и без своих кейсов: они встают в отслеживание), иначе — только с кейсами.
+      const list = mode === "one" ? stories : withCases;
+      const r = await createStoryRuns(rel, project, list.map(s => ({ key: s.key, summary: s.summary })), folder, type, mode, runName);
+      setDone(r.results.map(x => (!x.run
+        ? { ok: false, text: `${x.story}: ${x.error}` }
+        : x.trace !== undefined && x.trace !== "ok"
+          ? { ok: false, text: `${x.story} → прогон ${x.run}: в отслеживание Zephyr не записана — ${x.trace}. Ссылка на прогон стоит на стори в Jira.` }
+          : { ok: true, text: `${x.story} → прогон ${x.run} (кейсов стори ${x.cases})${x.trace === "ok" ? ", в отслеживании" : ""}${x.warnings?.length ? `. ${x.warnings.join(" ")}` : ""}` })));
       onChanged();
     } catch (e) { setErr((e as Error).message); }
     setBusy(false);
@@ -146,9 +153,12 @@ function StoryRunsModal({ board, project, stories: picked, onChanged, onClose }:
     try {
       const r = await attachRun(rel, project, stories.map(s => s.key), pick);
       const bad = Object.entries(r.jira).filter(([, v]) => v !== "ok");
+      const traced = stories.filter(s => r.trace?.[s.key] === "ok").map(s => s.key);
+      const untraced = stories.filter(s => r.trace?.[s.key] !== "ok");
       setDone([
-        { ok: true, text: `Прогон ${pick} прикреплён к стори: ${stories.map(s => s.key).join(", ")}.${bad.length < stories.length ? " Ссылка на прогон поставлена на стори в Jira." : ""}` },
-        ...bad.map(([st, err]) => ({ ok: false, text: `${st}: в Jira ссылка не встала — ${err}. Привязка в Shark есть, ссылку можно дописать кнопкой «Записать привязки в Jira».` })),
+        ...(traced.length ? [{ ok: true, text: `В отслеживании прогона ${pick} (проверено в Zephyr): ${traced.join(", ")}.` }] : []),
+        ...untraced.map(s => ({ ok: false, text: `${s.key}: в отслеживание прогона ${pick} не записана — ${r.trace?.[s.key] ?? "нет ответа"}. Привязка в Shark есть.` })),
+        ...bad.map(([st, err]) => ({ ok: false, text: `${st}: в Jira ссылка не встала — ${err}. Её можно дописать кнопкой «Записать привязки в Jira».` })),
       ]);
       onChanged();
     } catch (e) { setErr((e as Error).message); }
@@ -174,8 +184,16 @@ function StoryRunsModal({ board, project, stories: picked, onChanged, onClose }:
           </>
         ) : tab === "create" ? (
           <>
-            <p className="text-xs text-text-muted">На каждую стори — свой прогон: стори в отслеживании, кейсы — привязанные к стори в Zephyr,
-              «Вид тестирования» — НФ. Прогон сразу появится в НФ релиза и у стори. Стори без кейсов не создаются — им прикрепите имеющийся прогон.</p>
+            <div className="flex gap-4 text-sm" role="radiogroup" aria-label="Сколько прогонов">
+              <label className="flex items-center gap-1.5 cursor-pointer"><input type="radio" checked={mode === "one"} onChange={() => setMode("one")} />
+                Один прогон на все выбранные стори</label>
+              <label className="flex items-center gap-1.5 cursor-pointer"><input type="radio" checked={mode === "each"} onChange={() => setMode("each")} />
+                Прогон на каждую стори</label>
+            </div>
+            <p className="text-xs text-text-muted">{mode === "one"
+              ? "Один прогон: кейсы всех выбранных стори без повторов, все стори — в отслеживании прогона Zephyr (покрытие закрывается одним прогоном). «Вид тестирования» — НФ."
+              : "На каждую стори — свой прогон: стори в отслеживании, кейсы — привязанные к стори в Zephyr, «Вид тестирования» — НФ. Стори без кейсов не создаются."}
+              {" "}Прогон сразу появится в НФ релиза и у стори.</p>
             <ul className="max-h-56 overflow-y-auto scrollbar-thin divide-y divide-border-main border border-border-main rounded-lg">
               {stories.map(s => {
                 const n = cases?.[s.key]?.length;
@@ -197,18 +215,24 @@ function StoryRunsModal({ board, project, stories: picked, onChanged, onClose }:
                 </select></label>
               <label className="space-y-1"><span className="block text-xs text-text-muted">Вид тестирования</span>
                 <input value={type} onChange={e => setType(e.target.value)} className={`${INPUT} w-full`} /></label>
+              {mode === "one" && (
+                <label className="col-span-2 space-y-1"><span className="block text-xs text-text-muted">Название прогона</span>
+                  <input value={runName} onChange={e => setRunName(e.target.value)} placeholder={`НФ-${rel} · ${stories.map(s => s.key).join(", ")}`.slice(0, 120)}
+                    className={`${INPUT} w-full`} /></label>
+              )}
             </div>
             {err && <p className="text-red-600 dark:text-red-400">{err}</p>}
             <div className="flex justify-end gap-2">
               <button type="button" onClick={onClose} disabled={busy} className={BTN}>Отмена</button>
               <button type="button" onClick={create} disabled={busy || !withCases.length} className={BTN_PRIMARY}>
-                {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Rocket className="w-4 h-4" />} Создать прогоны ({withCases.length})</button>
+                {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Rocket className="w-4 h-4" />}
+                {mode === "one" ? ` Создать прогон на ${stories.length} стори` : ` Создать прогоны (${withCases.length})`}</button>
             </div>
           </>
         ) : (
           <>
-            <p className="text-xs text-text-muted">Выберите прогон — он прикрепится ко всем выбранным стори и встанет в НФ релиза. На каждой стори в Jira
-              появится ссылка на прогон (раздел «Ссылки»). Отслеживание самого прогона в Zephyr API менять не даёт.</p>
+            <p className="text-xs text-text-muted">Выберите прогон — все выбранные стори встанут в его отслеживание в Zephyr (проверяется чтением после записи),
+              прогон — в НФ релиза, на каждой стори в Jira появится ссылка на прогон. Если стенд не даст записать отслеживание, это будет видно по каждой стори.</p>
             <div className="flex gap-2">
               <label className="min-w-0 flex-1 flex items-center gap-2 px-2.5 py-1.5 rounded-lg border border-border-main bg-[var(--color-input-bg)]">
                 <Search className="w-3.5 h-3.5 text-text-muted" />
@@ -370,6 +394,12 @@ function ReleaseRow({ project, baseUrl, relKey, st, open, onToggle, onReload, on
                           <button type="button" onClick={() => onOpenRun(r.key)}
                             title={`${r.name} — открыть на вкладке «Прогоны»${r.attached ? " · прикреплён в Shark" : " · стори в отслеживании прогона"}`}
                             className="flex items-center gap-1 font-mono text-[11px] text-primary hover:underline">{r.key}{r.attached && <Link2 className="w-3 h-3" />}<RunTypeChip type={r.type} /></button>
+                          {r.attached && (b.traced?.[s.key] ?? []).includes(r.key) && (
+                            <span className="rounded bg-green-100 dark:bg-green-950/50 px-1 text-[10px] text-green-800 dark:text-green-300" title="Стори стоит в отслеживании прогона Zephyr (проверено чтением) — покрытие засчитано">Zephyr</span>
+                          )}
+                          {r.attached && !(b.traced?.[s.key] ?? []).includes(r.key) && (
+                            <span className="rounded bg-amber-100 dark:bg-amber-950/50 px-1 text-[10px] text-amber-800 dark:text-amber-300" title="Стори не подтверждена в отслеживании прогона Zephyr — прикрепите прогон ещё раз, чтобы дописать">не в отслеживании</span>
+                          )}
                           {r.attached && (b.jiraLinked?.[s.key] ?? []).includes(r.key) && (
                             <span className="rounded bg-green-100 dark:bg-green-950/50 px-1 text-[10px] text-green-800 dark:text-green-300" title="Ссылка на прогон стоит на стори в Jira">Jira</span>
                           )}

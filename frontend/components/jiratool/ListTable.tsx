@@ -4,7 +4,7 @@ import { Fragment, useEffect, useRef, useState, type Ref } from "react";
 import { ArrowDown, ArrowUp, ChevronRight, Folder, GripVertical, MoreHorizontal, Pencil, Pin, PinOff, Trash2, WrapText, X } from "lucide-react";
 import {
   BLOCK_COL, DEFECTS_COL, EMPTY_GROUP, fmtJiraDate, fmtMinutes, jiraDateKind, FIELD_BY_ID, FOLDER_COL, NO_FOLDER, PARTICIPANT_COL, STAGE_COL, colLabel, colValues, folderSections,
-  LOAD_COL, REQ_COL, MS_COL, ruleResult, DRAG_ISSUES, TESTING, inDirection, categoryOf, groupIssues, isRoleCol, loadSkip, isWritableGroupRef, orderIndex,
+  LOAD_COL, REQ_COL, MS_COL, MODEL_COL, ruleResult, DRAG_ISSUES, TESTING, inDirection, categoryOf, groupIssues, isRoleCol, loadSkip, isWritableGroupRef, orderIndex,
   type ColCtx, type ColRef, type GroupLevel, type GroupNode, type Issue, type Participant, type RoleValue, type TimeFmt,
 } from "@/lib/jiraTool";
 import { stageText, type Stage } from "@/lib/jiraStages";
@@ -13,7 +13,7 @@ import type { ReqOption } from "./ListCells";
 import ColumnFilter, { type FilterOption } from "./ColumnFilter";
 import IssueTypeToggle from "./IssueTypeToggle";
 import { useIssueTypeDisplay } from "@/lib/issueTypeDisplay";
-import { BlockCell, DefectsCell, JiraCell, MsCell, OwnCell, ParticipantCell, LoadCell, PlanCell, ReqCell, RoleCell, StageCell, Tag } from "./ListCells";
+import { BlockCell, DefectsCell, JiraCell, ModelCell, MsCell, OwnCell, ParticipantCell, LoadCell, PlanCell, ReqCell, RoleCell, StageCell, Tag } from "./ListCells";
 
 export type SortState = { col: ColRef; dir: 1 | -1 } | null;
 export type Place = "before" | "after";
@@ -54,6 +54,7 @@ export function defaultWidth(ref: ColRef, ctx: ColCtx): number {
   if (ref === LOAD_COL) return 150;
   if (ref === REQ_COL) return 220;
   if (ref === MS_COL) return 220;
+  if (ref === MODEL_COL) return 150;
   if (ref.startsWith("own:")) {
     const t = ctx.list.ownFields.find(f => f.id === ref.slice(4))?.type;
     return t === "link" ? 90 : t === "datetime" ? 200 : t === "date" ? 150 : t === "multiselect" ? 190 : 170;
@@ -470,6 +471,8 @@ export default function ListTable({
             ) : c === MS_COL ? (
               <MsCell value={msLinks[cellIssue.key] ?? []} catalog={msCatalog} info={msInfo} shared={msShared} self={cellIssue.key}
                 onChange={names => onMs(cellIssue.key, names)} onCreate={onCreateMs} />
+            ) : c === MODEL_COL ? (
+              <ModelCell runs={ctx.modelsOf?.(cellIssue.key)} />
             ) : c === LOAD_COL ? (
               <LoadCell skip={loadSkip(list, cellIssue, ctx.stageOf)} stage={stageText(ctx.stageOf(cellIssue))} onChange={v => onNoLoad(cellIssue.key, v)} />
             ) : isRoleCol(c) ? (

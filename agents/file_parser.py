@@ -9,7 +9,7 @@ import subprocess
 MAX_FILE_SIZE = 50 * 1024 * 1024  # 50 MB
 ALLOWED_EXTENSIONS = {
     ".pdf", ".docx", ".doc", ".xlsx", ".xls",
-    ".xml", ".png", ".jpg", ".jpeg", ".txt", ".log", ".json", ".md", ".markdown"
+    ".xml", ".png", ".jpg", ".jpeg", ".txt", ".log", ".json", ".md", ".markdown", ".yaml", ".yml"
 }
 
 
@@ -54,7 +54,7 @@ def parse_file(data: bytes, filename: str, markdown: bool = False) -> str:
         return _parse_xml(data)
     elif ext in ("png", "jpg", "jpeg"):
         return _parse_image(data)
-    elif ext in ("txt", "log", "json", "md", "markdown"):   # Markdown — как есть: разметку отрисует интерфейс
+    elif ext in ("txt", "log", "json", "md", "markdown", "yaml", "yml"):   # Markdown и OpenAPI (YAML) — как есть
         return _parse_txt(data)
     else:
         return data.decode("utf-8", errors="ignore")

@@ -9,7 +9,7 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { notify, onPage } from "@/lib/notifications";
 import {
-  TM_RUNNING, tmAccept, tmApprove, tmCancel, tmFix, tmGet, tmRecheck, tmRetry, tmStart, tmFolders,
+  TM_RUNNING, tmAccept, tmApprove, tmAttach, tmCancel, tmDetach, tmFix, tmGet, tmRecheck, tmRetry, tmStart, tmFolders,
   type TmFolderOp, type TmPlan, type TmSession, type TmStart, type TmStatus,
 } from "@/lib/tmApi";
 
@@ -32,6 +32,8 @@ interface Ctx {
   retry: (id: string) => Promise<void>;
   cancel: (id: string) => Promise<void>;
   editFolders: (id: string, op: TmFolderOp) => Promise<void>;
+  attach: (id: string, questionId: string, file: File) => Promise<void>;
+  detach: (id: string, attachmentId: string) => Promise<void>;
   clear: () => void;
   error: string;
 }
@@ -130,6 +132,8 @@ export function TmGenProvider({ children }: { children: ReactNode }) {
     retry: id => wrap(() => tmRetry(id)),
     cancel: id => wrap(() => tmCancel(id)),
     editFolders: (id, op) => wrap(() => tmFolders(id, op)),
+    attach: (id, q, file) => wrap(() => tmAttach(id, q, file)),
+    detach: (id, a) => wrap(() => tmDetach(id, a)),
     clear: () => { setIds([]); setActiveId(null); setError(""); },
     error,
   };

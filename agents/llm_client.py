@@ -177,6 +177,14 @@ def bridge_config() -> dict:
     }
 
 
+def bridge_timeout() -> float:
+    """Сколько мост ждёт ответ GigaCode (как TIMEOUT в scripts/gigacode_bridge.py)."""
+    try:
+        return max(30.0, float((os.getenv("GIGACODE_BRIDGE_TIMEOUT") or "300").strip() or "300"))
+    except ValueError:
+        return 300.0
+
+
 def bridge_status() -> dict:
     cfg = bridge_config()
     ready = bool(cfg["api_key"])
@@ -572,6 +580,10 @@ class LLMClient:
         cert = (client_cert, client_key) if client_cert and client_key else (client_cert or None)
         # Модели с обязательным рассуждением отвечают дольше: длинный документ QA не должен обрываться таймаутом.
         default_timeout = 600.0 if _always_thinking_fixed_sampling(self.model) else 180.0
+        if self.provider == BRIDGE_ID:
+            # Мост сам ждёт GigaCode GIGACODE_BRIDGE_TIMEOUT (300 с) и отвечает 504 с понятным текстом. Клиент с
+            # прежними 180 с обрывал длинный ответ thinking-модели раньше моста — ReadTimeout на больших промтах ТМ.
+            default_timeout = max(default_timeout, bridge_timeout() + 30.0)
         # Локальный мост на 127.0.0.1 не должен уходить в прокси из переменных окружения,
         # иначе проверки статуса и запросы к нему падают или висят до таймаута.
         loopback = self.base_url.startswith(("http://127.0.0.1", "http://localhost",
@@ -760,6 +772,31 @@ class LLMClient:
     # ========================================================
     # ERROR CLASSIFIER — friendly messages for LLM errors
     # ========================================================
+    @staticmethod
+    def is_transient(e: BaseException) -> bool:
+        """Обрыв, который лечится повтором того же запроса: таймаут, разрыв соединения, 429, 5xx шлюза или моста.
+        Авторизация, квота, переполнение контекста и ошибки самих данных — не транзиентные."""
+        try:
+            import httpx
+            if isinstance(e, httpx.TimeoutException | httpx.TransportError):
+                return True
+            if isinstance(e, httpx.HTTPStatusError):
+                code = e.response.status_code
+                return code == 429 or code >= 500
+        except ImportError:   # pragma: no cover — httpx есть всегда
+            pass
+        if isinstance(e, TimeoutError | ConnectionError):
+            return True
+        msg = str(e).lower()
+        if any(x in msg for x in ("context_length", "context length", "too many tokens", "401", "403", "402",
+                                  "unauthorized", "forbidden", "quota", "insufficient", "invalid api key")):
+            return False
+        return any(x in msg for x in ("timeout", "timed out", "не ответил за", "connection reset", "connection refused",
+                                      "connection error", "peer closed", "server disconnected", "remoteprotocol",
+                                      "remote protocol", "incomplete chunked", "incomplete read", "chunked encoding",
+                                      "429", "too many requests", "rate limit", "502", "503", "504",
+                                      "bad gateway", "service unavailable", "gateway timeout"))
+
     @staticmethod
     def classify_error(e: Exception) -> tuple[bool, str]:
         """Returns (is_llm_error, friendly_russian_message)."""

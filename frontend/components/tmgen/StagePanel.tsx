@@ -1,15 +1,17 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
-  AlertCircle, AlertTriangle, CheckCircle2, ChevronDown, Download, FileText, ListChecks, Loader2, Plus, RefreshCw,
-  Send, ShieldCheck, Sparkles, StopCircle, Trash2, Wrench,
+  AlertCircle, AlertTriangle, CheckCircle2, ChevronDown, Download, FileText, ListChecks, Loader2, Paperclip, Plus, RefreshCw,
+  Send, ShieldCheck, Sparkles, StopCircle, Trash2, Wrench, X,
 } from "lucide-react";
 import NotionRenderer from "@/components/NotionRenderer";
 import FolderEditor from "./FolderEditor";
 import PlaceEditor from "./PlaceEditor";
 import { useTmGen } from "@/contexts/TmGenContext";
-import { SCENARIO_TYPES, TM_RUNNING, TM_STATUS_LABEL, casePrefix, nameRest, tmStep, type TmPlan, type TmRow, type TmSession } from "@/lib/tmApi";
+import {
+  SCENARIO_TYPES, TM_ATTACH_ACCEPT, TM_RUNNING, TM_STATUS_LABEL, casePrefix, nameRest, tmStep, type TmPlan, type TmRow, type TmSession,
+} from "@/lib/tmApi";
 
 const CELL = "w-full rounded-md border border-border-main bg-[var(--color-input-bg)] px-1.5 py-1 text-xs text-text-main focus:outline-none focus:ring-2 focus:ring-primary/30";
 const H = "text-xs font-semibold uppercase tracking-wide text-text-muted";
@@ -75,8 +77,50 @@ function Progress({ s }: { s: TmSession }) {
         <>
           <div className="h-1.5 overflow-hidden rounded-full bg-bg-subtle"><div className="h-full bg-primary transition-all" style={{ width: `${pct}%` }} /></div>
           <p className="truncate text-xs text-text-muted">{p.current} из {p.total} · {p.name}</p>
+          {p.note && <p className="flex items-center gap-1.5 text-xs text-text-muted"><RefreshCw className="h-3.5 w-3.5 animate-spin" />{p.note}</p>}
         </>
       )}
+    </div>
+  );
+}
+
+const kb = (n: number) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} МБ` : `${Math.max(1, Math.round(n / 1024))} КБ`);
+
+/** Файлы к ответу на вопрос (OpenAPI, ТЗ, выгрузка): сервер разбирает их, текст получает модель при генерации и проверке. */
+function QuestionFiles({ s, questionId }: { s: TmSession; questionId: string }) {
+  const { attach, detach } = useTmGen();
+  const input = useRef<HTMLInputElement>(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const files = (s.attachments ?? []).filter(a => a.question_id === questionId);
+  const pick = async (list: FileList | null) => {
+    if (!list?.length) return;
+    setBusy(true); setErr("");
+    for (const f of Array.from(list)) {
+      try { await attach(s.id, questionId, f); } catch (e) { setErr((e as Error).message); }
+    }
+    setBusy(false);
+    if (input.current) input.current.value = "";
+  };
+  return (
+    <div className="flex flex-wrap items-center gap-1.5">
+      {files.map(a => (
+        <span key={a.id} className="inline-flex max-w-full items-center gap-1 rounded-md bg-bg-subtle px-2 py-0.5 text-[11px] text-text-main"
+          title={a.truncated ? "Файл большой: модель получит первые 400 000 символов текста" : undefined}>
+          <FileText className="h-3 w-3 flex-shrink-0 text-text-muted" />
+          <span className="truncate">{a.name}</span>
+          <span className="text-text-muted">· {kb(a.size)}{a.truncated ? " · обрезан" : ""}</span>
+          <button type="button" onClick={() => void detach(s.id, a.id).catch(e => setErr((e as Error).message))}
+            aria-label={`Убрать файл ${a.name}`} className="text-text-muted hover:text-red-500"><X className="h-3 w-3" /></button>
+        </span>
+      ))}
+      <input ref={input} type="file" multiple accept={TM_ATTACH_ACCEPT} className="hidden" onChange={e => void pick(e.target.files)} />
+      <button type="button" disabled={busy} onClick={() => input.current?.click()}
+        title="OpenAPI (yaml, json), docx, pdf, md, txt и др. — модель прочитает содержимое при генерации и проверке"
+        className="inline-flex items-center gap-1 text-[11px] text-primary hover:underline disabled:opacity-50">
+        {busy ? <Loader2 className="h-3 w-3 animate-spin" /> : <Paperclip className="h-3 w-3" />} Приложить файл
+      </button>
+      {err && <span className="w-full text-[11px] text-red-500">{err}</span>}
     </div>
   );
 }
@@ -199,6 +243,7 @@ function PlanEditor({ s }: { s: TmSession }) {
             {(q.unknown || q.where) && <p className="text-[11px] text-text-muted">{[q.unknown, q.where].filter(Boolean).join(" · ")}</p>}
             <textarea value={answers[q.id] ?? ""} onChange={e => setAnswers(a => ({ ...a, [q.id]: e.target.value }))} rows={1}
               placeholder="Ответ — без ответа в кейсе останется ⚠" aria-label={`Ответ: ${q.question}`} className={`${CELL} resize-y text-sm`} />
+            <QuestionFiles s={s} questionId={q.id} />
           </div>
         ))}
       </section>

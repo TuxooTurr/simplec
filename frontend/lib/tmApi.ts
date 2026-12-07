@@ -45,6 +45,11 @@ export interface TmReview {
   questions: { question: string; priority: string }[];
 }
 
+export interface TmAttachment { id: string; question_id: string; name: string; size: number; chars: number; truncated?: boolean }
+
+/** Форматы, которые разбирает бэкенд (agents/file_parser.py). */
+export const TM_ATTACH_ACCEPT = ".yaml,.yml,.json,.md,.markdown,.txt,.log,.pdf,.docx,.doc,.xlsx,.xls,.xml,.png,.jpg,.jpeg";
+
 export interface TmTask { key: string; summary: string; project: string; reqNames: string[]; dataPath: string[] }
 
 export interface TmCase {
@@ -82,7 +87,10 @@ export interface TmSession {
   review: (TmReview & { fixed?: TmRemark[] }) | null;
   source_links_used?: string[];
   service_catalog_live?: boolean;
-  progress: { current: number; total: number; name: string } | null;
+  /** resume/note — этап сам продолжается после обрыва вызова модели (готовое сохранено). */
+  progress: { current: number; total: number; name: string; resume?: number; note?: string } | null;
+  /** Файлы, приложенные к ответам на вопросы плана: их текст получает модель при генерации и проверке. */
+  attachments?: TmAttachment[];
   error: string | null;
   failed_stage: string | null;
   elapsed: number;
@@ -123,6 +131,15 @@ export const tmRecheck = (id: string) => post<TmSession>(`/api/tm/sessions/${id}
 export const tmAccept = (id: string) => post<TmSession>(`/api/tm/sessions/${id}/accept`);
 export const tmRetry = (id: string) => post<TmSession>(`/api/tm/sessions/${id}/retry`);
 export const tmCancel = (id: string) => post<TmSession>(`/api/tm/sessions/${id}/cancel`);
+/** Файл к ответу на вопрос плана (OpenAPI, ТЗ, выгрузка): разбирается на сервере, текст уходит модели. */
+export function tmAttach(id: string, questionId: string, file: File) {
+  const body = new FormData();
+  body.append("question_id", questionId);
+  body.append("file", file);
+  return fetchJson<TmSession>(`/api/tm/sessions/${id}/attachments`, { method: "POST", body });
+}
+export const tmDetach = (id: string, attachmentId: string) =>
+  fetchJson<TmSession>(`/api/tm/sessions/${id}/attachments/${attachmentId}`, { method: "DELETE" });
 
 /** Правка размещения принятого набора до выгрузки. Пути — без корня «Новая ТМ», пустой путь — сам корень. */
 export type TmFolderOp =

@@ -18,7 +18,14 @@ REST:
   POST /api/tm/sessions/{id}/accept        — принять набор (done)
   POST /api/tm/sessions/{id}/retry         — повторить упавший этап
   POST /api/tm/sessions/{id}/cancel        — остановить
-  POST /api/tm/xml                         — готовый XML принятых наборов: по файлу на сессию и общий
+  POST /api/tm/sessions/{id}/attachments   — файл к ответу на вопрос плана (OpenAPI, docx, pdf, md, txt…)
+  DELETE /api/tm/sessions/{id}/attachments/{aid} — убрать файл
+  POST /api/tm/xml
+
+Обрывы (таймаут вызова модели, 5xx моста, ответ не тем форматом) не роняют этап: работа сохраняется после каждого
+вызова (кейс, страница карты, порция проверки, исправленная группа), и этап сам дозапускается с места обрыва —
+повторяется только недоделанная часть. Таймаут одного вызова — у HTTP-клиента (llm_client, мост + запас), общий
+бюджет этапа — STAGE_BUDGET. Исчерпан бюджет или ошибка не транзиентная (ключ, квота) — статус error, данные целы.                         — готовый XML принятых наборов: по файлу на сессию и общий
 """
 
 from __future__ import annotations
@@ -29,7 +36,7 @@ import threading
 import time
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from backend.api.auth import require_user
 from pydantic import BaseModel, Field
 
@@ -43,6 +50,11 @@ _tasks: dict[str, asyncio.Task] = {}
 _llm_gate: Optional[asyncio.Semaphore] = None
 
 RUNNING = {"planning", "writing", "reviewing", "fixing"}
+
+# Автодозапуск этапа после обрыва: паузы между попытками (сек) и общий бюджет этапа. Тесты ставят паузы в ноль.
+RESUME_DELAYS = (5, 10, 20, 40, 60, 60, 60, 60)
+STAGE_BUDGET = 3 * 3600
+RESTART_RESUMES = 3       # сколько раз подхватывать этап, прерванный перезапуском сервера
 
 
 def _gate() -> asyncio.Semaphore:
@@ -77,6 +89,17 @@ def _upd(sid: str, **fields):
     return _store().update_session(sid, **fields)
 
 
+def _resumable(e: BaseException) -> bool:
+    """Обрыв, после которого этап продолжается сам: транзиентная ошибка связи с моделью или ответ не тем форматом."""
+    from agents.llm_client import LLMClient
+    from agents.tm_pipeline import ModelFormatError
+    return isinstance(e, ModelFormatError) or LLMClient.is_transient(e)
+
+
+def _stage_fn(status: str, default):
+    return {"planning": _do_plan, "writing": _do_write, "reviewing": _do_review, "fixing": _do_fix}.get(status, default)
+
+
 def _launch(sid: str, coro_fn):
     old = _tasks.pop(sid, None)
     if old and not old.done():
@@ -84,8 +107,27 @@ def _launch(sid: str, coro_fn):
 
     async def runner():
         t0 = time.time()
+        fn, attempt = coro_fn, 0
         try:
-            await coro_fn(sid)
+            while True:
+                try:
+                    await fn(sid)
+                    break
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:     # noqa: BLE001 — решаем ниже: дозапуск или ошибка
+                    if not _resumable(e) or attempt >= len(RESUME_DELAYS) or time.time() - t0 > STAGE_BUDGET:
+                        raise
+                    attempt += 1
+                    s = _store().get_session(sid) or {}
+                    logger.warning("tm %s: обрыв на этапе %s, дозапуск %d: %s", sid, s.get("status"), attempt, e)
+                    # Продолжаем тот этап, на котором оборвались (генерация могла уже перейти к проверке), с чекпоинта.
+                    fn = _stage_fn(s.get("status", ""), coro_fn)
+                    prog = s.get("progress") or {"current": 1, "total": 1, "name": ""}
+                    _upd(sid, resumes=int(s.get("resumes") or 0) + 1, last_resume_reason=str(e)[:300],
+                         progress={**prog, "resume": attempt,
+                                   "note": "Связь с моделью прервалась — продолжаю с места остановки, готовое сохранено"})
+                    await asyncio.sleep(RESUME_DELAYS[attempt - 1])
         except asyncio.CancelledError:
             _upd(sid, status="cancelled", progress=None)
             raise
@@ -131,13 +173,40 @@ def _service_catalog():
         return markdown
 
 
+PLAN_SOURCES_LIMIT = 400_000   # символов источников планирования: больше — уже не модель фичи, а выгрузка пространства
+
+
 async def _do_plan(sid: str):
     from agents import tm_pipeline as tm
     from db.requirements_store import RequirementsStore
     s = _get(sid)
-    _upd(sid, status="planning", error=None, progress=None)
+    _upd(sid, status="planning", error=None)
     folders = RequirementsStore.list_folders()
     structure = tm.structure_text(folders)
+    if not s.get("sources_ready"):
+        await _plan_sources(sid, s)
+        s = _get(sid)
+    # Карта — страницами (по PLAN_PAGE_ROWS строк) и порциями требований; черновик в сессии — чекпоинт.
+    requirement = s["requirement"]
+    draft = s.get("plan_draft") or {}
+    if draft.get("key") != tm.plan_draft(requirement)["key"]:
+        draft = tm.plan_draft(requirement)
+    llm = _llm(s["provider"])
+    while not draft.get("done"):
+        rows = len(tm._known_names(draft.get("pages") or []))
+        _upd(sid, progress={"current": int(draft.get("part") or 0) + 1, "total": int(draft.get("parts") or 1),
+                            "name": f"Карта сценариев: строк {rows}" + (f" · порция требований {int(draft.get('part') or 0) + 1}"
+                                                                      if (draft.get("parts") or 1) > 1 else "")})
+        draft = await _call(tm.plan_next, llm, requirement, s["feature"], s.get("platforms", "W"), s.get("place") or [],
+                            structure, draft)
+        _upd(sid, plan_draft=draft)
+    plan = tm.plan_merge(draft, s.get("place") or [], s["feature"], folders)
+    _upd(sid, status="plan_ready", plan=plan, plan_draft=None, progress=None)
+
+
+async def _plan_sources(sid: str, s: dict):
+    """Требование + связанные страницы, макеты и справочник сервисов → поле requirement (один раз за сессию)."""
+    from agents import tm_pipeline as tm
     from agents.pixso_mcp import design_context, source_links
     from backend.api.requirements import linked_context
     from urllib.parse import urlsplit
@@ -168,14 +237,14 @@ async def _do_plan(sid: str):
     version = f"\nОбласть проверки, выбранная пользователем: {requested}\n" if requested else ""
     context = dsl + linked + mapping
     intro = version + service_info
-    if len(context) > 32500:
-        raise ValueError("Источники превышают объём планирования. Уточните нужные страницы и узлы макетов.")
+    # Прежний потолок 32 500 символов ронял планирование большой модели. Теперь большие источники идут порциями
+    # (tm.plan_next), кейсу и арбитру — относящиеся к ним фрагменты (tm.fit_text); остаётся только защита от выгрузки.
+    if len(context) + len(base) > PLAN_SOURCES_LIMIT:
+        raise ValueError("Источники больше 400 000 символов — это уже не одна фича. Уточните страницы и узлы макетов.")
     requirement = intro + context + "\n\n=== ИСХОДНОЕ ТРЕБОВАНИЕ ===\n" + base if context or intro else base
     used = used_design + [doc["url"] for doc in used_docs]
-    _upd(sid, requirement=requirement, source_links_used=used, service_catalog_live=bool(mapped), service_index=index)
-    plan = await _call(tm.plan, _llm(s["provider"]), requirement, s["feature"], s.get("platforms", "W"),
-                       s.get("place") or [], structure, folders)
-    _upd(sid, status="plan_ready", plan=plan)
+    _upd(sid, requirement=requirement, source_links_used=used, service_catalog_live=bool(mapped), service_index=index,
+         sources_ready=True)
 
 
 async def _do_write(sid: str):
@@ -183,6 +252,7 @@ async def _do_write(sid: str):
     s = _get(sid)
     plan, answers = s["plan"], s.get("answers") or {}
     llm = _llm(s["provider"])
+    materials = _materials(s)
     rows = plan["scenarios"]
     done = {c.get("plan_id") for c in s.get("cases") or []}
     cases = [c for c in s.get("cases") or [] if c.get("plan_id") in {r["id"] for r in rows}]
@@ -191,7 +261,7 @@ async def _do_write(sid: str):
         if row["id"] in done:
             continue
         _upd(sid, progress={"current": i + 1, "total": len(rows), "name": row["name"][:80]})
-        c = await _call(tm.case, llm, row, plan, s["requirement"], s["feature"], answers)
+        c = await _call(tm.case, llm, row, plan, s["requirement"], s["feature"], answers, materials)
         cases.append(tm.set_service_metadata(c, row, s.get("service_index") or {}, s.get("microservices") or []))
         order = {r["id"]: k for k, r in enumerate(rows)}
         cases.sort(key=lambda x: order.get(x.get("plan_id"), 999))
@@ -204,13 +274,30 @@ async def _do_review(sid: str):
     from agents import tm_pipeline as tm
     s = _get(sid)
     llm = _llm(s["provider"])
-    _upd(sid, status="reviewing", error=None, progress={"current": 1, "total": 1, "name": "Проверка набора"})
-    rev = await _call(tm.review, llm, s["requirement"], s["feature"], s["plan"], s.get("cases") or [])
+    cases = s.get("cases") or []
+    materials = _materials(s)
+    batches = tm.review_batches(cases)
+    key = tm.review_key(cases)
+    draft = s.get("review_draft") or {}
+    if draft.get("key") != key:
+        draft = {"key": key, "parts": []}
+    _upd(sid, status="reviewing", error=None)
+    # Порции кейсов — отдельные вызовы; готовые ответы порций в review_draft переживают обрыв и дозапуск.
+    for n, batch in enumerate(batches, 1):
+        if n <= len(draft["parts"]):
+            continue
+        _upd(sid, progress={"current": n, "total": len(batches),
+                            "name": "Проверка набора" + (f": кейсы {batch[0] + 1}–{batch[-1] + 1}" if len(batches) > 1 else "")})
+        part = await _call(tm.review_part, llm, s["requirement"], s["feature"], s["plan"], cases, batch, n, len(batches),
+                           materials)
+        draft = {**draft, "parts": [*draft["parts"], part]}
+        _upd(sid, review_draft=draft)
+    rev = tm.review_merge(draft["parts"], cases)
     prev = (s.get("review") or {}).get("remarks") or []
     rev["fixed"] = [r for r in prev if r.get("status") == "fixed"]
     # Документ QA при генерации кейсов больше не пишется (решение владельца 29.11.2026): он ведётся в «Данных»
     # по требованиям и версиям, а отдельный вызов модели здесь только удлинял генерацию.
-    _upd(sid, review=rev, status="review_ready", progress=None)
+    _upd(sid, review=rev, review_draft=None, status="review_ready", progress=None)
 
 
 async def _do_fix(sid: str):
@@ -219,6 +306,7 @@ async def _do_fix(sid: str):
     rev = s.get("review") or {}
     picked = [r for r in rev.get("remarks", []) if r.get("status") == "picked"]
     llm = _llm(s["provider"])
+    materials = _materials(s)
     cases = list(s.get("cases") or [])
     _upd(sid, status="fixing", error=None)
     groups: dict[str, list[dict]] = {}
@@ -227,7 +315,8 @@ async def _do_fix(sid: str):
     for n, (cname, rs) in enumerate(groups.items(), 1):
         _upd(sid, progress={"current": n, "total": len(groups), "name": cname if not cname.startswith("__new__") else "Новый кейс"})
         target = next((c for c in cases if c.get("name") == cname), None)
-        new = await _call(tm.fix, llm, target, rs, s["plan"], s["requirement"], s["feature"], s.get("answers") or {})
+        new = await _call(tm.fix, llm, target, rs, s["plan"], s["requirement"], s["feature"], s.get("answers") or {},
+                          materials)
         row = next((r for r in s["plan"]["scenarios"] if r["id"] == (target or {}).get("plan_id")), {})
         new = tm.set_service_metadata(new, row, s.get("service_index") or {}, s.get("microservices") or [])
         if target:
@@ -240,6 +329,82 @@ async def _do_fix(sid: str):
         rev["remarks"] = [{**r, "status": "fixed"} if r["id"] in ids else r for r in rev.get("remarks", [])]
         _upd(sid, cases=cases, review=rev)
     _upd(sid, status="review_ready", progress=None)
+
+
+# ── Файлы к ответам на вопросы ──────────────────────────────────────────────
+# Модель просит OpenAPI, ТЗ, выгрузку — в поле ответа такое не вставить. Файл разбирается тем же парсером, что и
+# загрузка требований (agents/file_parser.py: PDF и DOCX — в Markdown), текст лежит рядом с сессиями, в сессии —
+# только описание. Генерация, проверка и правки получают содержимое (tm.materials_block — фрагменты по теме кейса).
+
+ATTACH_MAX_FILES = 20
+ATTACH_MAX_CHARS = 400_000    # символов текста одного файла (OpenAPI крупного сервиса — 100–300 тыс.)
+
+
+def _attach_dir(sid: str):
+    from db.paths import DATA_DIR
+    return DATA_DIR / "tm_attachments" / "".join(ch for ch in sid if ch.isalnum() or ch in "-_")
+
+
+def _materials(s: dict) -> list[dict]:
+    """Приложенные файлы сессии с текстом: [{"name", "question_id", "question", "text"}]. Пропавший файл пропускаем."""
+    questions = {q["id"]: q.get("question", "") for q in (s.get("plan") or {}).get("questions", [])}
+    out = []
+    for a in s.get("attachments") or []:
+        try:
+            text = (_attach_dir(s["id"]) / f"{a['id']}.txt").read_text(encoding="utf-8")
+        except OSError:
+            logger.warning("tm %s: нет текста вложения %s", s["id"], a.get("name"))
+            continue
+        out.append({"name": a.get("name", ""), "question_id": a.get("question_id", ""),
+                    "question": questions.get(a.get("question_id", ""), ""), "text": text})
+    return out
+
+
+@router.post("/api/tm/sessions/{sid}/attachments")
+async def add_attachment(sid: str, question_id: str = Form(...), file: UploadFile = File(...)) -> dict:
+    import uuid
+    from agents.file_parser import parse_file, validate_file
+    s = _get(sid)
+    if s["status"] != "plan_ready":
+        raise HTTPException(status_code=409, detail="Файлы прикладываются к ответам до утверждения плана")
+    if question_id not in {q["id"] for q in (s.get("plan") or {}).get("questions", [])}:
+        raise HTTPException(status_code=422, detail="Вопрос не найден — обновите страницу")
+    attachments = list(s.get("attachments") or [])
+    if len(attachments) >= ATTACH_MAX_FILES:
+        raise HTTPException(status_code=422, detail=f"Не больше {ATTACH_MAX_FILES} файлов на сессию")
+    name = (file.filename or "файл").replace("/", "_").replace("\\", "_")[:200]
+    data = await file.read()
+    try:
+        validate_file(data, name)
+        text = await asyncio.to_thread(parse_file, data, name, True)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception:      # noqa: BLE001 — битый файл: человеку понятный текст, подробности в лог
+        logger.exception("tm %s: не разобран файл %s", sid, name)
+        raise HTTPException(status_code=400, detail=f"Не удалось прочитать «{name}»: файл повреждён или защищён")
+    text = (text or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail=f"В «{name}» нет текста")
+    aid = uuid.uuid4().hex[:12]
+    folder = _attach_dir(sid)
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"{aid}.txt").write_text(text[:ATTACH_MAX_CHARS], encoding="utf-8")
+    attachments.append({"id": aid, "question_id": question_id, "name": name, "size": len(data),
+                        "chars": min(len(text), ATTACH_MAX_CHARS), "truncated": len(text) > ATTACH_MAX_CHARS})
+    return _upd(sid, attachments=attachments)
+
+
+@router.delete("/api/tm/sessions/{sid}/attachments/{aid}")
+def remove_attachment(sid: str, aid: str) -> dict:
+    s = _get(sid)
+    if s["status"] != "plan_ready":
+        raise HTTPException(status_code=409, detail="Файлы меняются до утверждения плана")
+    attachments = [a for a in s.get("attachments") or [] if a.get("id") != aid]
+    try:
+        (_attach_dir(sid) / f"{''.join(ch for ch in aid if ch.isalnum())}.txt").unlink(missing_ok=True)
+    except OSError:
+        pass
+    return _upd(sid, attachments=attachments)
 
 
 # ── API ─────────────────────────────────────────────────────────────────────
@@ -308,21 +473,27 @@ async def start(body: StartBody, user=Depends(require_user)) -> dict:
 
 
 @router.get("/api/tm/sessions/{sid}")
-def get(sid: str) -> dict:
+async def get(sid: str) -> dict:
     s = _get(sid)
     if s.get("status") in RUNNING and sid not in _tasks:
-        # бэкенд перезапускался посреди этапа — задача потеряна, предлагаем повтор
+        # Бэкенд перезапускался посреди этапа — задача потеряна, но готовое сохранено в сессии: подхватываем этап
+        # с чекпоинта. Повторяющийся обрыв (сервер падает на этом этапе) — после RESTART_RESUMES уже ошибка.
+        n = int(s.get("restart_resumes") or 0)
+        if n < RESTART_RESUMES:
+            _upd(sid, restart_resumes=n + 1)
+            _launch(sid, _stage_fn(s["status"], _do_write))
+            return _get(sid)
         s = _upd(sid, status="error", error="Этап прерван перезапуском сервера — нажмите «Повторить»",
                  failed_stage=s.get("status"), progress=None)
     return s
 
 
 @router.get("/api/tm/batches/{batch}")
-def batch_sessions(batch: str) -> list[dict]:
+async def batch_sessions(batch: str) -> list[dict]:
     out = []
     for summary in _store().list_sessions(limit=50):
         if summary.get("kind") == "tm" and summary.get("batch") == batch:
-            out.append(get(summary["id"]))
+            out.append(await get(summary["id"]))
     return out
 
 
@@ -346,7 +517,7 @@ async def approve(sid: str, body: ApproveBody) -> dict:
     if not plan["scenarios"]:
         raise HTTPException(status_code=422, detail="В карте нет ни одного кейса")
     s = _upd(sid, plan=plan, answers={str(k): str(v)[:2000] for k, v in body.answers.items()}, cases=[], qa_doc="",
-             review=None, place=plan["place"])
+             review=None, review_draft=None, place=plan["place"])
     _launch(sid, _do_write)
     return _upd(sid, status="writing")
 
@@ -393,6 +564,7 @@ async def retry(sid: str) -> dict:
     if s["status"] not in ("error", "cancelled"):
         raise HTTPException(status_code=409, detail="Повторять нечего")
     stage = s.get("failed_stage") or "planning"
+    _upd(sid, restart_resumes=0)
     if stage == "planning" or not s.get("plan"):
         _launch(sid, _do_plan)
         return _upd(sid, status="planning", error=None)

@@ -3,7 +3,9 @@
 /**
  * Ответ ядра в виде мессенджера.
  *
- * Контакт = топик Kafka, куда ушло сообщение. В сообщении — тело и получатели;
+ * Как переписка: что отправили в Kafka — справа, что получили (ответ из mcp-out и
+ * других *-out топиков) — слева, с аватаром топика.
+ * Контакт = топик Kafka сообщения. В сообщении — тело и получатели;
  * технические детали (ключ, partition, offset, заголовки) спрятаны за кнопкой
  * «i», служебный вывод ячеек свёрнут в серые плашки. Сырой вывод целиком —
  * во вкладке «Лог». Разбор вывода — lib/kernelMessages.ts.
@@ -74,14 +76,22 @@ function MessageBubble({ m, showTopic }: { m: ChatMessage; showTopic: boolean })
     } catch { /* буфер недоступен — молча */ }
   };
 
+  const incoming = m.direction === "in";
+
   return (
-    <div className="flex justify-end">
-      <div className="max-w-[92%] min-w-0 rounded-2xl rounded-br-md border border-primary/20
-        bg-[var(--color-active-bg)] px-3.5 py-2.5 shadow-sm">
+    <div className={`flex items-end gap-2 ${incoming ? "justify-start" : "justify-end"}`}>
+      {/* Входящее — с аватаром топика слева, как собеседник в мессенджере. */}
+      {incoming && <Avatar topic={m.topic} />}
+      <div className={`max-w-[88%] min-w-0 rounded-2xl border px-3.5 py-2.5 shadow-sm ${incoming
+        ? "rounded-bl-md border-border-main bg-bg-card"
+        : "rounded-br-md border-primary/20 bg-[var(--color-active-bg)]"}`}>
 
         <div className="flex items-center gap-2 mb-1.5">
-          {showTopic && <Avatar topic={m.topic} size="sm" />}
-          {showTopic && <span className="text-xs font-semibold text-text-main truncate">{m.topic}</span>}
+          {showTopic && !incoming && <Avatar topic={m.topic} size="sm" />}
+          {(showTopic || incoming) && <span className="text-xs font-semibold text-text-main truncate">{m.topic}</span>}
+          <span className={`text-[10px] font-medium flex-shrink-0 ${incoming ? "text-emerald-600 dark:text-emerald-400" : "text-primary"}`}>
+            {incoming ? "получено" : "отправлено"}
+          </span>
           <span className="ml-auto text-[10px] tabular-nums text-text-muted flex-shrink-0">{m.ts}</span>
           {hasDetails && (
             <button type="button" onClick={() => setDetails(v => !v)}
@@ -120,8 +130,8 @@ function MessageBubble({ m, showTopic }: { m: ChatMessage; showTopic: boolean })
 
         {m.bodyText ? (
           <div className="relative group/body">
-            <pre className="text-[11px] leading-[1.45] font-mono text-text-main whitespace-pre-wrap break-all
-              bg-bg-card border border-border-main rounded-lg px-2.5 py-2 max-h-[60vh] overflow-y-auto scrollbar-thin">
+            <pre className={`text-[11px] leading-[1.45] font-mono text-text-main whitespace-pre-wrap break-all
+              ${incoming ? "bg-bg-subtle" : "bg-bg-card"} border border-border-main rounded-lg px-2.5 py-2 max-h-[60vh] overflow-y-auto scrollbar-thin`}>
               {shown}{!expanded && long ? "\n…" : ""}
             </pre>
             <button type="button" onClick={copy} aria-label="Скопировать тело"

@@ -6,7 +6,7 @@
  * не читают. Поэтому Shark после запуска находит эти id в выводе и запускает
  * в том же ядре короткое чтение mcp-out — с теми же брокерами и настройками Kafka,
  * что у скрипта (берутся из его producer / BROKERS). Найденный ответ печатается
- * маркером @@ST_MSG — чат показывает его сообщением от топика mcp-out.
+ * маркером @@ST_MSG с direction "in" — чат показывает его входящим (слева), как ответ в переписке.
  */
 
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
@@ -76,7 +76,7 @@ def __st_mcp_reply(ids, timeout=${timeout}, lookback=${LOOKBACK}):
                         continue
                     found.add(hit)
                     headers = {k: (v.decode("utf-8", "replace") if isinstance(v, bytes) else str(v)) for k, v in (r.headers or [])}
-                    print("@@ST_MSG " + _json.dumps({"topic": topic, "body": body, "key": key, "headers": headers,
+                    print("@@ST_MSG " + _json.dumps({"direction": "in", "topic": topic, "body": body, "key": key, "headers": headers,
                                                       "partition": r.partition, "offset": r.offset}, ensure_ascii=False))
                     print(f"📥 Ответ из {topic} по id {hit} получен")
     finally:

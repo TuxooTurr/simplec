@@ -6,7 +6,8 @@
  *
  * 1. Маркер — строка `@@ST_MSG {json}`. Скрипт печатает её сам:
  *      print("@@ST_MSG " + json.dumps({"topic": T, "body": B, "recipients": [...]}))
- *    Поля: topic (обязательно), body, recipients, headers, key, partition, offset.
+ *    Поля: topic (обязательно), body, recipients, headers, key, partition, offset,
+ *    direction: "out" — отправили мы (по умолчанию), "in" — получили (ответ из топика).
  *    Это точный путь — для новых скриптов.
  * 2. Узнавание по привычным строкам текущих скриптов:
  *    - доставка: «✅ → mcp-in partition=0 offset=5», «✅ Отправлено topic=X …»,
@@ -14,6 +15,9 @@
  *    - тело: последний JSON-блок перед строкой доставки (json.dumps(..., indent=2));
  *    - получатели: «Адресат: …», «MCP Server: …», поля recipient* в теле;
  *    - заголовки: блок «Заголовки:» со строками «имя   значение».
+ *
+ * Направление — как в переписке: отправленное (строка доставки, маркер без direction)
+ * справа, полученное (direction: "in" или топик вида *-out / *.out без direction) слева.
  *
  * Всё, что не стало сообщением, уходит в служебный вывод — он свёрнут в чате и
  * целиком виден во вкладке «Лог».
@@ -25,9 +29,13 @@ export interface KernelLine {
   text: string;
 }
 
+export type ChatDirection = "out" | "in";
+
 export interface ChatMessage {
   type:       "message";
   ts:         string;
+  /** out — отправили в топик (справа), in — получили из топика (слева). */
+  direction:  ChatDirection;
   topic:      string;
   body:       unknown;            // разобранный JSON или null
   bodyText:   string;             // как показать тело (JSON с отступами или текст)
@@ -62,6 +70,15 @@ const HEADERS_START_RE = /^\s*Заголовки\s*:\s*$/;
 const HEADER_LINE_RE = /^\s+(\S+)\s+(.+?)\s*$/;
 const ERROR_RE = /^(?:❌|Traceback|\w*Error:)/;
 const JSON_START_RE = /^(?:[[{]\s*$|\{"|\{\}|\[\{|\["|\[\])/;
+
+/** Топик ответов: mcp-out, agent-out, x.out — то, что приходит к нам, а не уходит от нас. */
+const REPLY_TOPIC_RE = /(?:^|[-_.])out$/i;
+
+/** Направление маркера: явное поле direction, иначе по имени топика. */
+export function markerDirection(direction: unknown, topic: string): ChatDirection {
+  if (direction === "in" || direction === "out") return direction;
+  return REPLY_TOPIC_RE.test(topic) ? "in" : "out";
+}
 
 /** Ключи тела, в которых лежат получатели. */
 const RECIPIENT_KEY_RE = /recipient|адресат|получател/i;
@@ -175,8 +192,10 @@ export function parseKernelOutput(lines: KernelLine[]): ChatItem[] {
               : m.recipients ? [String(m.recipients)] : [],
           );
           collectRecipients(m.body, recips);
+          const mTopic = String(m.topic ?? "без топика");
           pushMessage({
-            topic:      String(m.topic ?? "без топика"),
+            direction:  markerDirection(m.direction, mTopic),
+            topic:      mTopic,
             body:       m.body ?? null,
             bodyText:   bodyToText(m.body),
             recipients: [...recips],
@@ -222,6 +241,7 @@ export function parseKernelOutput(lines: KernelLine[]): ChatItem[] {
         const recips = new Set<string>(recipient ? [recipient] : []);
         collectRecipients(lastJson?.value, recips);
         pushMessage({
+          direction:  "out",
           topic,
           body:       lastJson?.value ?? null,
           bodyText:   lastJson ? bodyToText(lastJson.value) : "",

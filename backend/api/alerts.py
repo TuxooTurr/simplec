@@ -41,6 +41,8 @@ class DynamicParam(BaseModel):
     # пользователь вставляет при запуске (многострочный JSON).
     field_type:  Literal["text", "select", "multiselect", "dropdown", "dropdown_multi", "datetime", "json"] = "text"
     options:     list[str] = Field(default_factory=list)
+    # Необязательное поле: пустое не блокирует запуск, образец остаётся в коде (скрипт сам решает, что с ним делать).
+    optional:    bool = False
 
 
 class AlertScript(BaseModel):

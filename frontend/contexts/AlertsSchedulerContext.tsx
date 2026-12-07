@@ -163,11 +163,12 @@ function cellIsLoop(c: NotebookCell) { return c.type === "loop"; }
  * Не требуем заполнения:
  *  - параметров с пустым placeholder — они в подстановке не участвуют;
  *  - JSON-тел: это переопределение сгенерированного сообщения. Пустое поле
- *    означает «оставить генерацию скрипта», и это штатный режим работы.
+ *    означает «оставить генерацию скрипта», и это штатный режим работы;
+ *  - необязательных (optional): образец остаётся в коде, скрипт сам узнаёт пустое поле.
  */
 export function missingParams(params: DynamicParam[], values: Record<string, string>): DynamicParam[] {
   return params.filter(p =>
-    p.placeholder && p.field_type !== "json" && !(values[p.id] ?? "").trim());
+    p.placeholder && !p.optional && p.field_type !== "json" && !(values[p.id] ?? "").trim());
 }
 
 function defaultValues(params: DynamicParam[], prev: Record<string, string> = {}): Record<string, string> {

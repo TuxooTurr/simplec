@@ -93,6 +93,8 @@ export interface DynamicParam {
   placeholder: string;
   field_type:  ParamFieldType;
   options:     string[];
+  /** Необязательное: пустое поле не блокирует запуск, образец остаётся в коде как есть. */
+  optional?:   boolean;
 }
 
 export interface AlertFolder {

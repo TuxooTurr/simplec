@@ -780,6 +780,14 @@ function ScriptModal({ initial, initialJob, folders, defaultFolderId, onSave, on
                           <option key={k} value={k}>{v}</option>
                         ))}
                       </Select>
+                      {!isJsonParam(p) && (
+                        <label className="mt-1.5 flex items-center gap-1.5 text-xs text-text-muted cursor-pointer"
+                          title="Пустое поле не блокирует запуск: в коде остаётся «Значение в коде»">
+                          <input type="checkbox" checked={!!p.optional}
+                            onChange={e => updateParam(p.id, "optional", e.target.checked)} />
+                          Необязательное
+                        </label>
+                      )}
                     </div>
                     {(p.field_type === "select" || p.field_type === "multiselect" || p.field_type === "dropdown" || p.field_type === "dropdown_multi") && (
                       <div>
@@ -1502,13 +1510,14 @@ export default function AlertsSection({ folderId, onFolderDeleted }: {
                 {visibleRunParams.map(p => {
                   // JSON-тело необязательно: пустое поле = работает генерация скрипта,
                   // поэтому пометку «не заполнено» на него не вешаем.
-                  const isMissing = !!p.placeholder && !isJsonParam(p) && !(values[p.id] ?? "").trim();
+                  const isMissing = !!p.placeholder && !p.optional && !isJsonParam(p) && !(values[p.id] ?? "").trim();
                   return (
                     <div key={p.id}>
                       <label className={LABEL_CLS}>
                         {p.label || p.code_key || "Параметр"}
                         {p.code_key && <span className="ml-1.5 normal-case font-mono font-normal text-text-muted/70">.{p.code_key}</span>}
                         <span className="ml-1.5 normal-case font-normal text-text-muted/50">({FIELD_TYPE_LABELS[p.field_type || "text"]})</span>
+                        {p.optional && <span className="ml-1.5 normal-case font-normal text-text-muted/50">· необязательно</span>}
                         {isMissing && <span className="ml-1.5 normal-case font-normal text-amber-600 dark:text-amber-400">— не заполнено</span>}
                       </label>
                       <ParamInput

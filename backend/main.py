@@ -107,6 +107,12 @@ async def lifespan(app_: FastAPI):
         await autotest_runs.start_autorun_monitor()
     except Exception as _e:
         warnings.warn(f"Autotest autorun monitor failed to start: {_e}")
+    # Startup: папка «MCP-серверы» в «Генераторах событий» — из каталога, один раз на версию каталога
+    try:
+        from agents import mcp_scripts
+        mcp_scripts.seed()
+    except Exception as _e:
+        warnings.warn(f"MCP scripts seed failed: {_e}")
     from agents import stand_sync
     await stand_sync.start()
     await dashboard.start()

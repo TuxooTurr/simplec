@@ -3,7 +3,8 @@
 
 С 04.12.2026 (решение владельца) провайдер один — локальный мост GigaCode (BRIDGE_ID): OpenAI-совместимый
 API на 127.0.0.1:GIGACODE_BRIDGE_PORT, ключ GIGACODE_BRIDGE_KEY — из ~/.simpletest/shark-corp.env, в интерфейсе
-его заводить не нужно. Любой другой id (в том числе сохранённый в браузере «gigachat») уходит в мост.
+его заводить не нужно. Модель выбирается в «Настройки → LLM-провайдеры» из списка моста (/v1/models) и хранится
+в DATA_DIR/llm_bridge.json; не выбрана — GIGACODE_BRIDGE_MODEL, затем BRIDGE_DEFAULT_MODEL. Любой другой id (в том числе сохранённый в браузере «gigachat») уходит в мост.
 
 Код прежних провайдеров сохранён и включается LLM_ONLY_BRIDGE = False: три подключения GigaChat
 (GIGA_PROFILES: Giga Личный и Giga Corp по ключу, Giga IFT по клиентскому сертификату) и пользовательские
@@ -167,14 +168,70 @@ BRIDGE_NAME = "GigaCode (мост)"
 BRIDGE_DEFAULT_MODEL = "Qwen3.6-35B"          # как DEFAULT_MODEL в scripts/gigacode_bridge.py
 
 
+def _bridge_model_file():
+    from db.paths import DATA_DIR
+    return DATA_DIR / "llm_bridge.json"
+
+
+def saved_bridge_model() -> str:
+    """Модель моста, выбранная в «Настройки → LLM». Пусто — не выбиралась."""
+    try:
+        return str(json.loads(_bridge_model_file().read_text(encoding="utf-8")).get("model", "")).strip()
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
+def set_bridge_model(model: str) -> None:
+    """Сохранить выбор модели моста; пустая строка — вернуться к GIGACODE_BRIDGE_MODEL / модели по умолчанию."""
+    path = _bridge_model_file()
+    model = model.strip()
+    if not model:
+        path.unlink(missing_ok=True)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"model": model}, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
+
+
 def bridge_config() -> dict:
-    """Мост как chat/completions-провайдер: адрес, ключ и модель — из окружения (shark-corp.env)."""
+    """Мост как chat/completions-провайдер: адрес и ключ — из окружения (shark-corp.env). Модель: выбранная в
+    интерфейсе → GIGACODE_BRIDGE_MODEL → BRIDGE_DEFAULT_MODEL; model_source говорит, откуда она взята."""
     port = (os.getenv("GIGACODE_BRIDGE_PORT") or "8001").strip() or "8001"
+    env_model = (os.getenv("GIGACODE_BRIDGE_MODEL") or "").strip()
+    saved = saved_bridge_model()
+    model, source = (saved, "ui") if saved else (env_model, "env") if env_model else (BRIDGE_DEFAULT_MODEL, "default")
     return {
         "id": BRIDGE_ID, "name": BRIDGE_NAME, "base_url": f"http://127.0.0.1:{port}/v1",
-        "model": (os.getenv("GIGACODE_BRIDGE_MODEL") or "").strip() or BRIDGE_DEFAULT_MODEL,
+        "model": model, "model_source": source, "env_model": env_model or BRIDGE_DEFAULT_MODEL,
         "auth_type": "api_key", "api_key": (os.getenv("GIGACODE_BRIDGE_KEY") or "").strip(),
     }
+
+
+def list_bridge_models() -> list[dict]:
+    """Модели, которые мост реально отдаёт (GET /v1/models → список GigaCode): [{id, description}].
+    Ошибка — исключение с понятным текстом: мост не запущен, нет ключа или GigaCode не дал список."""
+    import httpx
+    cfg = bridge_config()
+    if not cfg["api_key"]:
+        raise RuntimeError("Нет GIGACODE_BRIDGE_KEY в ~/.simpletest/shark-corp.env — мост не запущен")
+    try:
+        r = httpx.get(cfg["base_url"] + "/models", headers={"Authorization": f"Bearer {cfg['api_key']}"},
+                      timeout=30.0, trust_env=False)
+    except httpx.HTTPError as e:
+        raise RuntimeError("Мост GigaCode не отвечает. Перезапустите Shark: bash scripts/restart.sh") from e
+    if r.status_code >= 400:
+        try:
+            detail = str(r.json().get("detail", ""))
+        except ValueError:
+            detail = r.text
+        raise RuntimeError(f"Мост вернул {r.status_code}: {detail[:200]}")
+    items = (r.json() or {}).get("data") or []
+    out = [{"id": str(m.get("id", "")).strip(), "description": str(m.get("description", "") or "").strip()}
+           for m in items if isinstance(m, dict) and str(m.get("id", "")).strip()]
+    if not out:
+        raise RuntimeError("Мост вернул пустой список моделей")
+    return out
 
 
 def bridge_timeout() -> float:

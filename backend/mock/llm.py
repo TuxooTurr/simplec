@@ -5,6 +5,8 @@ import json
 import time
 
 MODELS = ["GigaChat-2", "GigaChat-2-Pro", "GigaChat-2-Max"]
+# Как список GigaCode у моста (scripts/gigacode_bridge.py, /v1/models).
+BRIDGE_MODELS = ["Qwen3.6-35B", "Qwen3.8-Flash-Next", "GigaChat-3-Ultra"]
 
 _CASES = """## Тест-кейс 1. Создание инцидента оператором
 **Предусловия:** оператор авторизован в АС 911.
@@ -163,6 +165,7 @@ def install() -> None:
     lc._builtin_status = _status
     # Мост GigaCode в моке всегда «подключён»: ключа нет, а ответы и так подменены.
     lc.bridge_status = lambda: {"id": lc.BRIDGE_ID, "name": lc.BRIDGE_NAME, "status": "ready", "message": "OK (мок)"}
+    lc.list_bridge_models = lambda: [{"id": m, "description": f"{m} (мок)"} for m in BRIDGE_MODELS]
     lc.LLMClient._init_client = _init_client
     lc.LLMClient.chat = _chat
     lc.list_gigachat_models = lambda *a, **k: list(MODELS)

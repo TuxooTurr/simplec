@@ -1,7 +1,8 @@
 """
 Системные эндпоинты: healthz, providers, stats.
 """
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field
 
 router = APIRouter()
 
@@ -35,8 +36,43 @@ def get_config():
     cfg = bridge_config()
     # Ключ моста не отдаём — только факт, что он задан.
     bridge = {"id": cfg["id"], "name": cfg["name"], "base_url": cfg["base_url"], "model": cfg["model"],
+              "model_source": cfg["model_source"], "env_model": cfg["env_model"],
               "configured": bool(cfg["api_key"])}
     return {"gigachat_only": gigachat_only(), "only_bridge": LLM_ONLY_BRIDGE, "bridge": bridge}
+
+
+@router.get("/api/system/bridge/models")
+def bridge_models():
+    """Модели моста GigaCode для выбора в «Настройки → LLM» и текущая выбранная."""
+    from agents.llm_client import bridge_config, list_bridge_models
+    try:
+        models = list_bridge_models()
+    except RuntimeError as e:
+        raise HTTPException(502, str(e))
+    cfg = bridge_config()
+    return {"models": models, "model": cfg["model"], "model_source": cfg["model_source"]}
+
+
+class BridgeModelBody(BaseModel):
+    model: str = Field(default="", max_length=200)   # пусто — вернуть модель из shark-corp.env
+
+
+@router.put("/api/system/bridge/model")
+def set_bridge_model(body: BridgeModelBody):
+    """Выбрать модель моста для всех вызовов LLM в Shark. Модель проверяется по списку моста —
+    опечатка или модель, которой нет в GigaCode, не сохраняется."""
+    from agents import llm_client as lc
+    model = body.model.strip()
+    if model:
+        try:
+            known = {m["id"] for m in lc.list_bridge_models()}
+        except RuntimeError as e:
+            raise HTTPException(502, f"Не удалось проверить модель: {e}")
+        if model not in known:
+            raise HTTPException(400, f"Модель {model} недоступна в мосте. Доступные: {', '.join(sorted(known))}")
+    lc.set_bridge_model(model)
+    cfg = lc.bridge_config()
+    return {"model": cfg["model"], "model_source": cfg["model_source"]}
 
 
 @router.get("/api/system/stats")

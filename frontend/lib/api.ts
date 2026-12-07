@@ -55,7 +55,25 @@ export async function getStats(): Promise<Record<string, number>> {
 }
 
 /** Мост GigaCode — единственный провайдер (only_bridge): адрес и модель из shark-corp.env, ключ не отдаётся. */
-export interface BridgeInfo { id: string; name: string; base_url: string; model: string; configured: boolean }
+/** model_source: ui — выбрана в «Настройки → LLM», env — GIGACODE_BRIDGE_MODEL, default — модель по умолчанию. */
+export type BridgeModelSource = "ui" | "env" | "default";
+export interface BridgeInfo {
+  id: string; name: string; base_url: string; model: string; configured: boolean;
+  model_source?: BridgeModelSource; env_model?: string;
+}
+export interface BridgeModel { id: string; description: string }
+
+/** Модели, которые отдаёт мост GigaCode (GET /v1/models), и текущая. */
+export async function getBridgeModels(): Promise<{ models: BridgeModel[]; model: string; model_source: BridgeModelSource }> {
+  return fetchJson("/api/system/bridge/models");
+}
+
+/** Выбрать модель моста для всех вызовов LLM; пустая строка — вернуть модель из shark-corp.env. */
+export async function setBridgeModel(model: string): Promise<{ model: string; model_source: BridgeModelSource }> {
+  return fetchJson("/api/system/bridge/model", {
+    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ model }),
+  });
+}
 
 export async function getSystemConfig(): Promise<{ gigachat_only: boolean; only_bridge?: boolean; bridge?: BridgeInfo }> {
   return fetchJson("/api/system/config");

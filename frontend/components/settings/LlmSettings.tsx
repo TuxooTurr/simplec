@@ -7,7 +7,7 @@ import {
   CheckCircle2, XCircle, AlertTriangle, Play,
   Upload, RefreshCw,
 } from "lucide-react";
-import { Select } from "@/components/ui";
+import { RefreshButton, Select } from "@/components/ui";
 import {
   getSettings, saveSettings,
   getCustomLlmProviders, saveCustomLlmProvider, deleteCustomLlmProvider,
@@ -16,7 +16,8 @@ import {
 } from "@/lib/settingsApi";
 import {
   getGigachatModels, testGigachatChat, uploadGigachatCert,
-  getSystemConfig, type BridgeInfo,
+  getSystemConfig, getBridgeModels, setBridgeModel,
+  type BridgeInfo, type BridgeModel, type BridgeModelSource,
 } from "@/lib/api";
 import { useWorkspace } from "@/contexts/WorkspaceContext";
 
@@ -751,19 +752,57 @@ function UnifiedLlmProviders({
 // ═══════════════════════════════════════════════════════════════════════════════
 
 /**
- * Единственный провайдер — мост GigaCode (only_bridge, с 04.12.2026). Настраивать в интерфейсе нечего: адрес, ключ и
- * модель — в ~/.simpletest/shark-corp.env, мост поднимает bash scripts/restart.sh. Здесь — статус и проверка.
+ * Единственный провайдер — мост GigaCode (only_bridge, с 04.12.2026). Адрес и ключ — в ~/.simpletest/shark-corp.env,
+ * мост поднимает bash scripts/restart.sh. Здесь — статус, проверка и выбор модели из списка моста (GET /v1/models):
+ * выбор сохраняется на сервере и действует на все вызовы LLM в Shark, включая фоновые.
  */
-function BridgeProvider({ bridge }: { bridge: BridgeInfo }) {
+const SOURCE_LABEL: Record<BridgeModelSource, string> = {
+  ui: "выбрана здесь", env: "из GIGACODE_BRIDGE_MODEL", default: "по умолчанию",
+};
+
+function BridgeProvider({ bridge, onChanged }: { bridge: BridgeInfo; onChanged: () => Promise<void> }) {
   const [result, setResult] = useState<TestResult | null>(null);
   const [testing, setTesting] = useState(false);
+  const [models, setModels] = useState<BridgeModel[] | null>(null);
+  const [modelsErr, setModelsErr] = useState("");
+  const [loadingModels, setLoadingModels] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [saveErr, setSaveErr] = useState("");
+  const model = bridge.model;
+  const source: BridgeModelSource = bridge.model_source ?? "env";
+
   const test = useCallback(async () => {
     setTesting(true);
     try { setResult(await testLlmConnection(bridge.id)); }
     catch (e) { setResult({ status: "red", message: `Проверка не выполнена: ${e instanceof Error ? e.message : String(e)}`.slice(0, 120) }); }
     finally { setTesting(false); }
   }, [bridge.id]);
-  useEffect(() => { void test(); }, [test]);
+
+  const loadModels = useCallback(async () => {
+    setLoadingModels(true);
+    setModelsErr("");
+    try { setModels((await getBridgeModels()).models); }
+    catch (e) { setModelsErr(e instanceof Error ? e.message : String(e)); }   // прежний список не стираем
+    finally { setLoadingModels(false); }
+  }, []);
+
+  useEffect(() => { void test(); void loadModels(); }, [test, loadModels]);
+
+  const choose = async (next: string) => {
+    if (next === (source === "ui" ? model : "")) return;
+    setSaving(true);
+    setSaveErr("");
+    try {
+      await setBridgeModel(next);
+      await onChanged();
+      void test();
+    } catch (e) { setSaveErr(e instanceof Error ? e.message : String(e)); }
+    finally { setSaving(false); }
+  };
+
+  const current = models?.find(m => m.id === model);
+  const missing = models !== null && !current;   // модель из env/по умолчанию, которой нет в списке GigaCode
+
   return (
     <div className="space-y-3">
       <div className="rounded-lg border border-border-main bg-bg-card p-4 space-y-3">
@@ -771,22 +810,48 @@ function BridgeProvider({ bridge }: { bridge: BridgeInfo }) {
           <div className="min-w-0">
             <p className="text-sm font-semibold text-text-main">{bridge.name}</p>
             <p className="text-xs text-text-muted">
-              <code className="bg-bg-subtle px-1 py-0.5 rounded text-[11px]">{bridge.base_url}</code> · модель{" "}
-              <code className="bg-bg-subtle px-1 py-0.5 rounded text-[11px]">{bridge.model}</code>
+              <code className="bg-bg-subtle px-1 py-0.5 rounded text-[11px]">{bridge.base_url}</code>
             </p>
           </div>
           <TestButton onClick={test} loading={testing} label="Проверить" />
         </div>
         <StatusBadge result={result} loading={testing} />
+
+        <div>
+          <label className={LABEL_CLS} htmlFor="bridge-model">Модель</label>
+          <div className="flex items-center gap-2">
+            <Select
+              id="bridge-model"
+              className="flex-1"
+              value={source === "ui" ? model : ""}
+              onChange={v => void choose(v)}
+              disabled={saving || loadingModels || !models}
+              searchable={(models?.length ?? 0) > 8}
+              placeholder={loadingModels ? "Загрузка списка моделей…" : "Список моделей недоступен"}
+            >
+              <option value="">{`Из shark-corp.env — ${bridge.env_model || model}`}</option>
+              {(models ?? []).map(m => <option key={m.id} value={m.id}>{m.id}</option>)}
+            </Select>
+            <RefreshButton onClick={() => void loadModels()} busy={loadingModels} disabled={loadingModels} title="Обновить список моделей моста" />
+          </div>
+          <p className="mt-1 text-xs text-text-muted">
+            Сейчас: <code className="bg-bg-subtle px-1 py-0.5 rounded text-[11px]">{model}</code> · {SOURCE_LABEL[source]}
+            {saving && <> · сохраняю…</>}
+          </p>
+          {current?.description && <p className="mt-0.5 text-xs text-text-muted">{current.description}</p>}
+          {missing && <p className="mt-1 text-xs tone-danger-text">Модели {model} нет в списке GigaCode — запросы к ней мост отклонит. Выберите модель из списка.</p>}
+          {modelsErr && <p className="mt-1 text-xs tone-danger-text">{modelsErr}</p>}
+          {saveErr && <p className="mt-1 text-xs tone-danger-text">{saveErr}</p>}
+        </div>
       </div>
       <div className="bg-bg-subtle border border-border-main rounded-lg p-4 flex items-start gap-2.5">
         <Shield className="w-4 h-4 text-text-muted shrink-0 mt-0.5" />
         <div className="text-xs text-text-muted space-y-1">
-          <p>Shark работает только через локальный мост GigaCode. Настраивать здесь ничего не нужно.</p>
+          <p>Shark работает только через локальный мост GigaCode. Выбранная модель применяется ко всем вызовам LLM сразу, без перезапуска.</p>
           <p>
-            Ключ, порт и модель задаются в <code className="bg-bg-card px-1 py-0.5 rounded text-[11px]">~/.simpletest/shark-corp.env</code>:{" "}
-            <code className="text-[11px]">GIGACODE_BRIDGE_KEY</code>, <code className="text-[11px]">GIGACODE_BRIDGE_PORT</code> (по умолчанию 8001),{" "}
-            <code className="text-[11px]">GIGACODE_BRIDGE_MODEL</code>. Мост запускается вместе с Shark: <code className="text-[11px]">bash scripts/restart.sh</code>.
+            Ключ и порт задаются в <code className="bg-bg-card px-1 py-0.5 rounded text-[11px]">~/.simpletest/shark-corp.env</code>:{" "}
+            <code className="text-[11px]">GIGACODE_BRIDGE_KEY</code>, <code className="text-[11px]">GIGACODE_BRIDGE_PORT</code> (по умолчанию 8001).{" "}
+            <code className="text-[11px]">GIGACODE_BRIDGE_MODEL</code> — модель, если здесь ничего не выбрано. Мост запускается вместе с Shark: <code className="text-[11px]">bash scripts/restart.sh</code>.
           </p>
           {!bridge.configured && <p className="tone-danger-text">Ключ GIGACODE_BRIDGE_KEY не задан — мост не запустится.</p>}
         </div>
@@ -842,7 +907,7 @@ export function LlmProvidersPanel() {
     </div>
   );
 
-  if (bridge) return <BridgeProvider bridge={bridge} />;
+  if (bridge) return <BridgeProvider bridge={bridge} onChanged={afterChange} />;
 
   return (
     <UnifiedLlmProviders

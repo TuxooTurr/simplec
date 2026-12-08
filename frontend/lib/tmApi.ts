@@ -1,12 +1,17 @@
 /**
- * Тестовая модель по этапам (методика Sber911-QA): планирование → утверждение → генерация → проверка → правки.
+ * Тестовая модель по этапам (методика Sber911-QA): изучение требований → планирование (с автоответами) → утверждение →
+ * [изучение БД] → генерация → проверка → правки.
  * Бэкенд — backend/api/tm_gen.py, промты — agents/tm_pipeline.py.
  */
 
 import { fetchJson } from "./api";
 
-export type TmStatus = "planning" | "plan_ready" | "writing" | "reviewing" | "review_ready" | "fixing" | "done" | "error" | "cancelled";
-export const TM_RUNNING: TmStatus[] = ["planning", "writing", "reviewing", "fixing"];
+export type TmStatus = "studying" | "planning" | "plan_ready" | "db_study" | "writing" | "reviewing" | "review_ready" | "fixing"
+  | "done" | "error" | "cancelled";
+export const TM_RUNNING: TmStatus[] = ["studying", "planning", "db_study", "writing", "reviewing", "fixing"];
+
+/** Ответ на вопрос плана, найденный моделью в требованиях, и цитата-источник. */
+export interface TmAutoAnswer { answer: string; quote: string }
 
 export const SCENARIO_TYPES = ["Позитивные сценарии", "Негативные сценарии", "Граничные сценарии", "E2E"] as const;
 
@@ -82,6 +87,15 @@ export interface TmSession {
   batch: string;
   plan: TmPlan | null;
   answers: Record<string, string>;
+  /** Вопросы плана, закрытые текстом требований (предзаполняют поля ответов). */
+  auto_answers?: Record<string, TmAutoAnswer>;
+  /** «Целевое число кейсов», заданное при создании, например «15–20». */
+  target_range?: string;
+  /** Подключение «Тестовых данных», схему которого модель изучает перед генерацией; пусто — этап выключен. */
+  db_connection_id?: string;
+  db_map?: Record<string, unknown> | null;
+  /** Почему изучение БД прошло без схемы (подключение не ответило и т. п.) — генерация при этом идёт дальше. */
+  db_note?: string | null;
   cases: TmCase[];
   qa_doc: string;
   review: (TmReview & { fixed?: TmRemark[] }) | null;
@@ -112,6 +126,7 @@ export interface TmStart {
   version_hint?: string;
   microservices?: string[];
   batch?: string;
+  target_range?: string;
 }
 
 /** Префикс имени кейса «[W][Фича] »: ставит код (как tm_pipeline.case_name), а не модель. */
@@ -125,7 +140,8 @@ const post = <T,>(path: string, body: unknown = {}) =>
 
 export const tmStart = (b: TmStart) => post<TmSession>("/api/tm/sessions", b);
 export const tmGet = (id: string) => fetchJson<TmSession>(`/api/tm/sessions/${id}`);
-export const tmApprove = (id: string, plan: TmPlan, answers: Record<string, string>) => post<TmSession>(`/api/tm/sessions/${id}/approve`, { plan, answers });
+export const tmApprove = (id: string, plan: TmPlan, answers: Record<string, string>, dbConnectionId = "") =>
+  post<TmSession>(`/api/tm/sessions/${id}/approve`, { plan, answers, db_connection_id: dbConnectionId });
 export const tmFix = (id: string, remark_ids: string[]) => post<TmSession>(`/api/tm/sessions/${id}/fix`, { remark_ids });
 export const tmRecheck = (id: string) => post<TmSession>(`/api/tm/sessions/${id}/recheck`);
 export const tmAccept = (id: string) => post<TmSession>(`/api/tm/sessions/${id}/accept`);
@@ -162,8 +178,10 @@ export function zephyrProject(): string {
 }
 
 export const TM_STATUS_LABEL: Record<TmStatus, string> = {
+  studying: "Изучение требований…",
   planning: "Планирование…",
   plan_ready: "Ждёт утверждения",
+  db_study: "Изучение БД…",
   writing: "Генерация…",
   reviewing: "Проверка…",
   review_ready: "Замечания арбитра",
@@ -176,8 +194,21 @@ export const TM_STATUS_LABEL: Record<TmStatus, string> = {
 /** Этап на шкале «Планирование · Генерация · Проверка». */
 export function tmStep(s: TmStatus, failed?: string | null): 0 | 1 | 2 | 3 {
   const st = s === "error" || s === "cancelled" ? (failed as TmStatus | null) ?? "planning" : s;
-  if (st === "planning" || st === "plan_ready") return 0;
-  if (st === "writing") return 1;
+  if (st === "studying" || st === "planning" || st === "plan_ready") return 0;
+  if (st === "db_study" || st === "writing") return 1;
   if (st === "done") return 3;
   return 2;
 }
+
+/** Строка справочника «КЭ — сервисы»: file — agents/tm_rules/ke-services.md, shark — добавлена здесь, confluence — живая таблица. */
+export interface KeServiceRow { title: string; services: string[]; source: "file" | "shark" | "confluence"; replaced: boolean }
+export interface KeServicesView { rows: KeServiceRow[]; confluence: boolean }
+
+export const listKeServices = () => fetchJson<KeServicesView>("/api/tm/ke-services");
+export const addKeService = (title: string, services: string[]) => fetchJson<KeServicesView>("/api/tm/ke-services", {
+  method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title, services }),
+});
+export const deleteKeService = (title: string) => {
+  const code = /CI\d+/i.exec(title)?.[0] ?? title;
+  return fetchJson<KeServicesView>(`/api/tm/ke-services/${encodeURIComponent(code)}`, { method: "DELETE" });
+};

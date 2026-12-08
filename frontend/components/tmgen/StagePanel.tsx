@@ -2,9 +2,11 @@
 
 import { useEffect, useRef, useState } from "react";
 import {
-  AlertCircle, AlertTriangle, CheckCircle2, ChevronDown, Download, FileText, ListChecks, Loader2, Paperclip, Plus, RefreshCw,
-  Send, ShieldCheck, Sparkles, StopCircle, Trash2, Wrench, X,
+  AlertCircle, AlertTriangle, CheckCircle2, ChevronDown, Database, Download, FileText, ListChecks, Loader2, Paperclip, Plus,
+  Quote, RefreshCw, Send, ShieldCheck, Sparkles, StopCircle, Trash2, Wrench, X,
 } from "lucide-react";
+import { Select } from "@/components/ui";
+import { listTestDataConnections, type TestDataConnection } from "@/lib/api";
 import NotionRenderer from "@/components/NotionRenderer";
 import FolderEditor from "./FolderEditor";
 import PlaceEditor from "./PlaceEditor";
@@ -15,7 +17,7 @@ import {
 
 const CELL = "w-full rounded-md border border-border-main bg-[var(--color-input-bg)] px-1.5 py-1 text-xs text-text-main focus:outline-none focus:ring-2 focus:ring-primary/30";
 const H = "text-xs font-semibold uppercase tracking-wide text-text-muted";
-const STEPS = ["Планирование", "Генерация", "Проверка"];
+const STEPS = ["Планирование", "Генерация", "Проверка"];   // изучение требований — часть планирования, изучение БД — генерации
 
 /** Готовый XML: скачать файл или сразу в Zephyr (через предпросмотр структуры). Окна настроек экспорта нет. */
 export interface XmlActions {
@@ -69,7 +71,9 @@ function Progress({ s }: { s: TmSession }) {
   return (
     <div className="space-y-2 rounded-xl border border-border-main bg-bg-card p-4">
       <p className="flex items-center gap-2 text-sm text-text-main"><Loader2 className="h-4 w-4 animate-spin text-primary" />
-        {s.status === "planning" ? "Модель разбирает требования: место в дереве, карта сценариев, покрытие, вопросы"
+        {s.status === "studying" ? "Модель читает требование целиком и собирает справочник: инструменты, сущности, правила, таблицы БД"
+          : s.status === "planning" ? "Модель разбирает требования: место в дереве, карта сценариев, покрытие, вопросы"
+          : s.status === "db_study" ? "Модель сопоставляет строки карты со схемой базы: таблицы, поля и выборки для шагов"
           : s.status === "writing" ? "Кейсы пишутся строго по утверждённой карте"
           : s.status === "fixing" ? "Исправляются согласованные замечания"
           : "Арбитр проверяет набор и пишет документ QA"}</p>
@@ -126,12 +130,49 @@ function QuestionFiles({ s, questionId }: { s: TmSession; questionId: string }) 
 }
 
 /** Карта сценариев с правкой: строки можно менять, удалять и добавлять до утверждения. */
+/** Поля ответов: сначала автоответы модели (найдены в требованиях), поверх — ответы, сохранённые в сессии. */
+function initialAnswers(s: TmSession): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [qid, a] of Object.entries(s.auto_answers ?? {})) if (a?.answer) out[qid] = a.answer;
+  for (const [qid, v] of Object.entries(s.answers ?? {})) if (v) out[qid] = v;
+  return out;
+}
+
+/** Секция «Изучение БД»: подключение «Тестовых данных», схему которого модель сопоставит с картой до генерации. */
+function DbStudyPicker({ value, onChange }: { value: string; onChange: (id: string) => void }) {
+  const [conns, setConns] = useState<TestDataConnection[] | null>(null);
+  const [err, setErr] = useState("");
+  useEffect(() => {
+    let alive = true;
+    listTestDataConnections().then(c => { if (alive) setConns(c); }).catch(e => { if (alive) { setConns([]); setErr((e as Error).message); } });
+    return () => { alive = false; };
+  }, []);
+  return (
+    <section className="space-y-2 rounded-xl border border-border-main bg-bg-card p-4">
+      <p className={`${H} flex items-center gap-1.5`}><Database className="h-3.5 w-3.5" /> 6. Изучение БД · необязательно</p>
+      {conns === null ? <p className="flex items-center gap-1.5 text-xs text-text-muted"><Loader2 className="h-3.5 w-3.5 animate-spin" /> Подключения загружаются…</p>
+        : conns.length === 0
+          ? <p className="text-xs text-text-muted">{err ? `Список подключений не получен: ${err}. ` : ""}Подключения к БД не заведены (раздел «Тестовые данные») — этап будет пропущен.</p>
+          : (
+            <>
+              <Select value={value} onChange={onChange} aria-label="Подключение к БД для изучения схемы" className="max-w-xl">
+                <option value="">Без изучения БД — кейсы получат только требования</option>
+                {conns.map(c => <option key={c.id} value={c.id}>Живая схема: {c.display_name}</option>)}
+              </Select>
+              <p className="text-[11px] text-text-muted">Перед генерацией модель сопоставит строки карты со схемой базы — в шагах появятся реальные таблицы, поля и выборки.</p>
+            </>
+          )}
+    </section>
+  );
+}
+
 function PlanEditor({ s }: { s: TmSession }) {
   const { approve, cancel } = useTmGen();
   const [plan, setPlan] = useState<TmPlan>(s.plan!);
-  const [answers, setAnswers] = useState<Record<string, string>>(s.answers ?? {});
+  const [answers, setAnswers] = useState<Record<string, string>>(() => initialAnswers(s));
+  const [dbConn, setDbConn] = useState("");
   const [busy, setBusy] = useState(false);
-  useEffect(() => { setPlan(s.plan!); setAnswers(s.answers ?? {}); }, [s.id]);   // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { setPlan(s.plan!); setAnswers(initialAnswers(s)); setDbConn(""); }, [s.id]);   // eslint-disable-line react-hooks/exhaustive-deps
 
   const row = (id: string, p: Partial<TmRow>) => setPlan(cur => ({ ...cur, scenarios: cur.scenarios.map(r => (r.id === id ? { ...r, ...p } : r)) }));
   const add = () => setPlan(cur => ({
@@ -147,10 +188,11 @@ function PlanEditor({ s }: { s: TmSession }) {
   const bad = plan.scenarios.filter(r => !nameRest(r.name).trim() || !r.scenario.trim());
   const go = async () => {
     setBusy(true);
-    try { await approve(s.id, { ...plan, place }, answers); } catch { /* текст ошибки — в шапке */ }
+    try { await approve(s.id, { ...plan, place }, answers, dbConn); } catch { /* текст ошибки — в шапке */ }
     setBusy(false);
   };
   const crit = plan.scenarios.filter(r => r.critical).length;
+  const autoCount = plan.questions.filter(q => s.auto_answers?.[q.id]?.answer).length;
 
   return (
     <div className="space-y-4">
@@ -235,17 +277,29 @@ function PlanEditor({ s }: { s: TmSession }) {
       )}
 
       <section className="space-y-2 rounded-xl border border-border-main bg-bg-card p-4">
-        <p className={H}>4. Вопросы · {plan.questions.length}</p>
+        <p className={H}>4. Вопросы · {plan.questions.length}
+          {autoCount > 0 && <span className="ml-1.5 normal-case tracking-normal text-emerald-600 dark:text-emerald-400">· найдено в требованиях: {autoCount}</span>}</p>
         {!plan.questions.length && <p className="text-xs text-text-muted">Вопросов нет.</p>}
-        {plan.questions.map(q => (
-          <div key={q.id} className="space-y-1">
-            <p className="text-sm text-text-main">{q.question}</p>
-            {(q.unknown || q.where) && <p className="text-[11px] text-text-muted">{[q.unknown, q.where].filter(Boolean).join(" · ")}</p>}
-            <textarea value={answers[q.id] ?? ""} onChange={e => setAnswers(a => ({ ...a, [q.id]: e.target.value }))} rows={1}
-              placeholder="Ответ — без ответа в кейсе останется ⚠" aria-label={`Ответ: ${q.question}`} className={`${CELL} resize-y text-sm`} />
-            <QuestionFiles s={s} questionId={q.id} />
-          </div>
-        ))}
+        {plan.questions.map(q => {
+          const auto = s.auto_answers?.[q.id];
+          const untouched = !!auto?.answer && (answers[q.id] ?? "") === auto.answer;
+          return (
+            <div key={q.id} className="space-y-1">
+              <p className="text-sm text-text-main">{q.question}</p>
+              {(q.unknown || q.where) && <p className="text-[11px] text-text-muted">{[q.unknown, q.where].filter(Boolean).join(" · ")}</p>}
+              <textarea value={answers[q.id] ?? ""} onChange={e => setAnswers(a => ({ ...a, [q.id]: e.target.value }))} rows={1}
+                placeholder="Ответ — без ответа в кейсе останется ⚠" aria-label={`Ответ: ${q.question}`} className={`${CELL} resize-y text-sm`} />
+              {untouched && auto.quote && (
+                <p className="flex items-start gap-1.5 text-[11px] text-emerald-600 dark:text-emerald-400"
+                  title="Ответ найден моделью в требованиях — его можно переписать">
+                  <Quote className="mt-0.5 h-3 w-3 flex-shrink-0" />
+                  <span>Найдено в требованиях: «{auto.quote}»</span>
+                </p>
+              )}
+              <QuestionFiles s={s} questionId={q.id} />
+            </div>
+          );
+        })}
       </section>
 
       {plan.contradictions.length > 0 && (
@@ -262,6 +316,8 @@ function PlanEditor({ s }: { s: TmSession }) {
           </ul>
         </section>
       )}
+
+      <DbStudyPicker value={dbConn} onChange={setDbConn} />
 
       <div className="flex flex-wrap items-center justify-end gap-2">
         {bad.length > 0 && <span className="mr-auto text-xs text-red-500">У {bad.length} строк нет сценария или имени кейса</span>}
@@ -364,6 +420,12 @@ function ReviewView({ s, onOpenCases }: { s: TmSession; onOpenCases: () => void 
             className="inline-flex items-center gap-1.5 rounded-lg border border-primary px-3 py-2 text-sm font-medium text-primary hover:bg-primary/5 disabled:opacity-40">
             <Wrench className="h-4 w-4" /> Исправить отмеченные{sel.size ? ` (${sel.size})` : ""}</button>
         )}
+        {open.length > 0 && (
+          <button type="button" disabled={!!busy} onClick={() => run("fix", () => fix(s.id, open.map(r => r.id)))}
+            title="Все открытые замечания арбитра одним запуском, без отметок по одному"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-primary/10 px-3 py-2 text-sm font-medium text-primary hover:bg-primary/15 disabled:opacity-40">
+            <Wrench className="h-4 w-4" /> Исправить все ({open.length})</button>
+        )}
         <button type="button" disabled={!!busy} onClick={() => run("accept", () => accept(s.id))}
           className="inline-flex items-center gap-2 rounded-lg bg-primary px-5 py-2 text-sm font-semibold text-white disabled:opacity-40">
           <CheckCircle2 className="h-4 w-4" /> Принять набор</button>
@@ -394,6 +456,11 @@ export default function StagePanel({ session: s, onOpenCases, xml }: { session: 
       </div>
       <Stepper s={s} />
       {error && <p className="flex items-center gap-1.5 text-sm text-red-500"><AlertCircle className="h-4 w-4" />{error}</p>}
+      {s.db_note && (
+        <p className="flex items-start gap-1.5 text-xs text-amber-600 dark:text-amber-400" title="Изучение БД не получило схему — кейсы пишутся без блока БД">
+          <Database className="mt-0.5 h-3.5 w-3.5 flex-shrink-0" /> Изучение БД: {s.db_note}
+        </p>
+      )}
 
       {running && <Progress s={s} />}
       {running && s.cases.length > 0 && (

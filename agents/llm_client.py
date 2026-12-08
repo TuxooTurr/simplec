@@ -156,16 +156,23 @@ def _always_thinking_fixed_sampling(model: str) -> bool:
 def _reasoning_eats_completion_budget(model: str) -> bool:
     """Thinking-модели, у которых внутреннее рассуждение расходует тот же completion-бюджет, что и ответ:
     фиксированный max_tokens из Shark заканчивается на рассуждении — finish_reason=length, content пустой
-    (Qwen3.6, проверено 27.11.2026 на разборе логов PVS). temperature такие модели принимают — снимаем
-    только лимит ответа, бюджет задаёт провайдер."""
-    return model.strip().lower().startswith("qwen3.6")
+    (Qwen3.6, проверено 27.11.2026 на разборе логов PVS; GLM-5.3-Flash игнорирует флаги отключения рассуждения —
+    проверено 08.12.2026). temperature такие модели принимают — снимаем только лимит ответа, бюджет задаёт провайдер."""
+    return model.strip().lower().startswith(("qwen3.6", "glm-5.3", "qwen3.8-flash-next"))
+
+
+def _reasoning_disabled_by_template(model: str) -> bool:
+    """Thinking-модели, у которых шлюз GigaCode честно выключает рассуждение флагом шаблона
+    chat_template_kwargs={"enable_thinking": false} (Qwen3.8-Flash-Next: reasoning=0, ответ за секунды —
+    проверено 08.12.2026). Без флага контент пустой. Лимит ответа при этом сохраняется."""
+    return model.strip().lower().startswith("qwen3.8-flash-next")
 
 
 # ── Единственный провайдер — мост GigaCode ───────────────────────────────────
 LLM_ONLY_BRIDGE = True
 BRIDGE_ID = "gigacode"
 BRIDGE_NAME = "GigaCode (мост)"
-BRIDGE_DEFAULT_MODEL = "Qwen3.6-35B"          # как DEFAULT_MODEL в scripts/gigacode_bridge.py
+BRIDGE_DEFAULT_MODEL = "DeepSeek-V4.1-Flash-1017"   # как DEFAULT_MODEL в scripts/gigacode_bridge.py; Qwen3.6-35B выведена из ростера
 
 
 def _bridge_model_file():
@@ -792,6 +799,9 @@ class LLMClient:
             # оставили бы ответ пустым — берём лимит провайдера по умолчанию (131 072).
             payload.pop("temperature")
             payload.pop("max_tokens")
+        elif _reasoning_disabled_by_template(model):
+            # Qwen3.8-Flash-Next: рассуждение выключается флагом шаблона — лимит ответа оставляем.
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
         elif _reasoning_eats_completion_budget(model):
             payload.pop("max_tokens")
         import time

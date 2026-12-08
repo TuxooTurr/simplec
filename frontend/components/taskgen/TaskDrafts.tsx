@@ -3,13 +3,14 @@
 import { useState } from "react";
 import { AlertTriangle, ChevronRight, X } from "lucide-react";
 import { Select } from "@/components/ui";
-import { featureOf, type TaskDoc, type TaskDraft } from "@/lib/taskModel";
+import type { TaskDoc, TaskDraft } from "@/lib/taskModel";
 
 /**
- * Выбранные задачи в форме генерации: всё предзаполнено из задачи и её требований, у каждой можно поправить название
- * фичи и текст. Не из чего генерировать (нет ни требований, ни описания) — задача подсвечена и пропускается.
+ * Выбранные задачи в форме генерации: требования предзаполнены из задачи, у каждой можно задать своё название
+ * фичи и текст. Название фичи не угадывается: пусто — берётся общее из формы (`common`).
+ * Не из чего генерировать (нет ни требований, ни описания) — задача подсвечена и пропускается.
  */
-export default function TaskDrafts({ tasks, available, onChange }: { tasks: TaskDraft[]; available: TaskDoc[]; onChange: (tasks: TaskDraft[]) => void }) {
+export default function TaskDrafts({ tasks, available, common = "", onChange }: { tasks: TaskDraft[]; available: TaskDoc[]; common?: string; onChange: (tasks: TaskDraft[]) => void }) {
   const [open, setOpen] = useState<string | null>(null);
   const patch = (key: string, p: Partial<TaskDraft>) => onChange(tasks.map(t => (t.key === key ? { ...t, ...p } : t)));
   return (
@@ -29,6 +30,9 @@ export default function TaskDrafts({ tasks, available, onChange }: { tasks: Task
                 <ChevronRight className={`h-3.5 w-3.5 flex-shrink-0 text-text-muted transition-transform ${on ? "rotate-90" : ""}`} />
                 <span className="flex-shrink-0 font-mono text-xs text-primary">{t.key}</span>
                 <span className="truncate text-text-main">{t.summary}</span>
+                {!empty && (t.feature.trim() || common
+                  ? <span className="flex-shrink-0 truncate max-w-[14rem] rounded bg-bg-subtle px-1.5 text-[11px] text-text-muted" title="Фича в именах кейсов">[{t.feature.trim() || common}]</span>
+                  : <span className="flex-shrink-0 text-[11px] text-red-500">нет названия фичи</span>)}
               </button>
               {versioned.length > 0 && (
                 <Select sm className="w-32 flex-shrink-0" aria-label={`Что покрыть кейсами: ${t.key}`} title="Какие версии требований покрыть"
@@ -50,10 +54,11 @@ export default function TaskDrafts({ tasks, available, onChange }: { tasks: Task
             </div>
             {on && (
               <div className="space-y-2 border-t border-border-main bg-bg-subtle/40 px-3 py-2.5">
-                <label className="block text-xs text-text-muted">Название фичи — пойдёт в имена кейсов
+                <label className="block text-xs text-text-muted">Своё название фичи — пойдёт в имена кейсов
                   <input value={t.feature} onChange={e => patch(t.key, { feature: e.target.value })}
+                    placeholder={common ? `Общее: ${common}` : "Например: Оплата картой"}
                     className="mt-1 w-full rounded-lg border border-border-main bg-[var(--color-input-bg)] px-2.5 py-1.5 text-sm text-text-main focus:outline-none focus:ring-2 focus:ring-primary/30" />
-                  <span className="mt-1 block text-[11px]">Имя кейса: <code className="rounded bg-bg-subtle px-1">[W][{t.feature.trim() || "Фича"}] Группа проверок. Описание</code> · папка фичи в разделе — с этим названием</span>
+                  <span className="mt-1 block text-[11px]">Имя кейса: <code className="rounded bg-bg-subtle px-1">[W][{t.feature.trim() || common || "Фича"}] Группа проверок. Описание</code> · папка фичи в разделе — с этим названием</span>
                 </label>
                 <div>
                   <p className="mb-1 text-xs text-text-muted">Приложенные требования</p>
@@ -63,7 +68,7 @@ export default function TaskDrafts({ tasks, available, onChange }: { tasks: Task
                       <button type="button" className="p-0.5 hover:text-red-500" aria-label={"Убрать " + d.name} onClick={() => {
                         const docs = t.docs.filter(doc => doc.id !== d.id);
                         const dataPath = docs.find(doc => doc.dataPath.length)?.dataPath ?? [];
-                        patch(t.key, { docs, dataPath, feature: t.feature.trim() && t.feature !== featureOf(t) ? t.feature : featureOf({ ...t, docs, dataPath }) });
+                        patch(t.key, { docs, dataPath });
                       }}><X className="w-3.5 h-3.5" /></button>
                     </li>)}
                   </ul>
@@ -72,7 +77,7 @@ export default function TaskDrafts({ tasks, available, onChange }: { tasks: Task
                     if (!item) return;
                     const docs = [...t.docs, item];
                     const dataPath = docs.find(doc => doc.dataPath.length)?.dataPath ?? [];
-                    patch(t.key, { docs, dataPath, feature: t.feature.trim() && t.feature !== featureOf(t) ? t.feature : featureOf({ ...t, docs, dataPath }) });
+                    patch(t.key, { docs, dataPath });
                   }}>
                     <option value="">Добавить из «Данных»</option>
                     {available.filter(d => d.text.trim() && !t.docs.some(doc => doc.id === d.id)).map(d =>

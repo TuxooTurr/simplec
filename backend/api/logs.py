@@ -453,7 +453,11 @@ async def upload_analyze(
     if len(raw) > _UPLOAD_MAX_BYTES:
         raise HTTPException(400, f"Файл больше {_UPLOAD_MAX_BYTES // (1024 * 1024)} МБ — приложите фрагмент лога")
 
-    text = raw.decode("utf-8", errors="replace")
+    from agents.log_file_analysis import LogFileError, decode_log_bytes
+    try:
+        text = await asyncio.to_thread(decode_log_bytes, raw, file.filename or "logs")
+    except LogFileError as exc:
+        raise HTTPException(422, str(exc)) from exc
     excerpt, meta = _make_log_excerpt(text)
     prompt = _uploaded_analysis_prompt(file.filename or "logs", excerpt, meta)
 

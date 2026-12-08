@@ -193,3 +193,49 @@ def build_a2a_mpr_message(
     }
 
     return json.dumps(message, ensure_ascii=False), headers
+
+
+def a2a_headers(
+    sender:        str,
+    recipient:     str,
+    system_ci:     str,
+    sender_id_aef: str = "CI00213821",
+    jwt_secret:    Optional[str] = None,
+    now:           Optional[datetime] = None,
+) -> list[tuple[str, bytes]]:
+    """
+    Kafka-заголовки A2A ровно как в ноутбуке test_agent_incident_request.ipynb (чат по инциденту, канальный агент):
+    MessageToken без recipientIdAEF и agentModelVersion. exp — сутки от момента отправки (в ноутбуке — давно истёкший).
+    """
+    import jwt as pyjwt  # PyJWT
+
+    secret = jwt_secret or os.getenv("A2A_JWT_SECRET", "SBER911_SECRET_KEY")
+    alg = "HS256"
+    now = now or datetime.now(timezone.utc)
+    ms = int(now.timestamp() * 1000)
+    auth = {
+        "iss": "https://sber911.sberbank.ru/",
+        "sub": "Тех. пользователь Sber911",
+        "upn": "CI02000001IFTsber911",
+        "exp": str(ms + 24 * 3600 * 1000),
+        "iat": str(ms),
+        "pid": "CI02000001IFTsber911",
+        "jti": str(uuid.uuid4()),
+    }
+    meta = {
+        "senderAgentName": sender,
+        "recipientAgentName": recipient,
+        "senderIdAEF": sender_id_aef,
+        "a2aSessionId": "none",
+        "gigaChatSessionId": "none",
+        "systemCi": system_ci,
+    }
+    jwt_headers = {"alg": alg, "typ": "JWT"}
+    return [
+        ("Authorization", ("Bearer " + pyjwt.encode(auth, secret, algorithm=alg, headers=jwt_headers)).encode("utf-8")),
+        ("MessageToken", pyjwt.encode(meta, secret, algorithm=alg, headers=jwt_headers).encode("utf-8")),
+        ("SenderAgentName", sender.encode("utf-8")),
+        ("RecipientAgentName", recipient.encode("utf-8")),
+        ("SystemCi", system_ci.encode("utf-8")),
+        ("Timestamp", now.strftime("%Y-%m-%dT%H:%M:%SZ").encode("utf-8")),
+    ]

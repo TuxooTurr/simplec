@@ -2,7 +2,7 @@
 # Единая точка запуска Shark для людей и агентов (ГигаКод):
 #   bash scripts/restart.sh          — перезапуск: мост (если есть ключ) + API + фронт + проверка статусов
 #   bash scripts/restart.sh status   — состояние сессии
-#   bash scripts/restart.sh check    — мост, API, фронт, LLM-провайдер моста, PVS MCP
+#   bash scripts/restart.sh check    — мост, API, фронт, bsdtar (логи 7z/RAR), LLM-провайдер моста, PVS MCP
 #   bash scripts/restart.sh stop     — остановка своей сессии
 set -euo pipefail
 

@@ -6,7 +6,7 @@ import time
 
 MODELS = ["GigaChat-2", "GigaChat-2-Pro", "GigaChat-2-Max"]
 # Как список GigaCode у моста (scripts/gigacode_bridge.py, /v1/models).
-BRIDGE_MODELS = ["Qwen3.6-35B", "Qwen3.8-Flash-Next", "GigaChat-3-Ultra"]
+BRIDGE_MODELS = ["DeepSeek-V4.1-Flash-1017", "Qwen3.8-Flash-Next", "GLM-5.3-Flash", "GigaChat-4", "GigaChat-3-Ultra"]
 
 _CASES = """## Тест-кейс 1. Создание инцидента оператором
 **Предусловия:** оператор авторизован в АС 911.
@@ -49,9 +49,33 @@ def _tm(raw: str) -> str | None:
             "scenarios": [{"scenario": a, "type": b, "name": c, "platform": d, "checks": "Заготовка мок-режима", "steps": 4, "critical": e}
                           for a, b, c, d, e in rows],
             "coverage": [{"item": "Создание по шаблону", "cases": [rows[0][2], rows[1][2]]}, {"item": "Поиск шаблона", "cases": [rows[2][2]]}],
-            "questions": [{"unknown": "Метод создания", "where": "Шаги API", "question": "Какой метод API создаёт инцидент по шаблону?"}],
+            "questions": [{"unknown": "Метод создания", "where": "Шаги API", "question": "Какой метод API создаёт инцидент по шаблону?"},
+                          {"unknown": "Права", "where": "Негативные шаги", "question": "Какая роль может создавать инциденты по шаблону?"}],
             "contradictions": [],
         }, ensure_ascii=False)
+    if kind == "DIGEST":
+        return json.dumps({
+            "tools": [{"name": "incident-template-ms", "kind": "API", "purpose": "создание инцидента по шаблону",
+                       "methods": ["POST /api/v1/incidents/template"]}],
+            "entities": [{"name": "Инцидент", "note": "создаётся из шаблона"}, {"name": "Шаблон", "note": "набор предзаполненных полей"}],
+            "rules": ["Инцидент по шаблону создаётся со статусом «Новый»"],
+            "db_tables": [{"name": "sber911.incidents", "purpose": "инциденты", "columns": ["id", "status", "template_id"],
+                           "keys": "PK id; FK template_id -> templates"}],
+            "open_points": ["Не указано, какая роль может создавать инциденты по шаблону"],
+        }, ensure_ascii=False)
+    if kind == "AUTOANSWER":
+        ids = re.findall(r"^- (q\d+) \|.*метод", raw, re.M | re.I)
+        return json.dumps({"resolved": [{"id": i, "answer": "POST /api/v1/incidents/template",
+                                         "quote": "incident-template-ms: создание инцидента по шаблону — POST /api/v1/incidents/template"}
+                                        for i in ids[:1]]}, ensure_ascii=False)
+    if kind == "DBSTUDY":
+        rows = re.findall(r"^- (s[\w-]+) \|", raw, re.M)
+        tables = re.findall(r"^- ([\w.]+): ", raw.split("=== СХЕМА БАЗЫ", 1)[-1], re.M)
+        table = tables[0] if tables else ""
+        return json.dumps({"rows": [{"id": r, "tables": [{"name": table, "columns": ["id", "status"], "filters": "status = 'NEW'",
+                                                          "joins": ""}] if table else [],
+                                     "note": "Заготовка мок-режима: проверить запись в таблице после сохранения"} for r in rows]},
+                          ensure_ascii=False)
     if kind in ("CASE", "FIX"):
         name = line("Кейс") or "[W][Фича] Новый кейс. По замечанию арбитра"
         out = {

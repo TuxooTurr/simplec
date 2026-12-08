@@ -340,8 +340,10 @@ export async function analyzeProject(path: string): Promise<ProjectAnalysis> {
 
 export interface GenSessionSummary {
   id:             string;
-  /** Тестовая модель по этапам (lib/tmApi.ts) — свои статусы: planning, plan_ready, writing, reviewing, review_ready, fixing. */
-  status:         "generating" | "done" | "error" | "cancelled" | "planning" | "plan_ready" | "writing" | "reviewing" | "review_ready" | "fixing";
+  /** Тестовая модель по этапам (lib/tmApi.ts) — свои статусы: studying, planning, plan_ready, db_study, writing, reviewing,
+   *  review_ready, fixing. */
+  status:         "generating" | "done" | "error" | "cancelled" | "studying" | "planning" | "plan_ready" | "db_study" | "writing"
+    | "reviewing" | "review_ready" | "fixing";
   kind?:          "tm";
   created_at:     string;
   updated_at:     string;

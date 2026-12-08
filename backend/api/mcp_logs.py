@@ -401,9 +401,10 @@ async def _upload_stream(request: Request):
         raise MultiPartException("Загрузка отменена.") from exc
 
 
-async def _analyze_upload(job: LogJob, files: list[BinaryIO], provider: str, errors_only: bool, stop: Event) -> dict:
+async def _analyze_upload(job: LogJob, files: list[BinaryIO], provider: str, errors_only: bool, stop: Event,
+                          names: list[str] | None = None) -> dict:
     try:
-        records, stats = await asyncio.to_thread(scan_files, files, errors_only, stop)
+        records, stats = await asyncio.to_thread(scan_files, files, errors_only, stop, names)
         job.phase = "model"
         return await investigate_upload(records, stats, provider)
     except LogFileError as exc:
@@ -447,7 +448,7 @@ async def start_upload(request: Request, owner: bytes = Depends(_job_owner), use
             if not isinstance(provider, str) or not 1 <= len(provider.strip()) <= 100:
                 raise HTTPException(422, "Укажите модель для анализа.")
             if not uploads or any(not isinstance(file, UploadFile) or file.size is None for file in uploads):
-                raise HTTPException(422, "Выберите текстовые файлы с логами.")
+                raise HTTPException(422, "Выберите файлы с логами.")
             size = sum(file.size for file in uploads)
             log_analysis_audit.uploaded(entry, provider, len(uploads), size, errors_only)
             if size > MAX_BYTES:
@@ -456,9 +457,10 @@ async def start_upload(request: Request, owner: bytes = Depends(_job_owner), use
                 raise HTTPException(422, "Выбранные файлы пусты.")
             # Duplicate the spooled files so the job owns its handles after the request ends.
             handles = [files.enter_context(os.fdopen(os.dup(file.file.fileno()), "rb")) for file in uploads]
+            names = [os.path.basename(file.filename or "") for file in uploads]
         finally:
             await form.close()
-        return _start_job(owner, "scan", lambda job: _analyze_upload(job, handles, provider, errors_only, stop),
+        return _start_job(owner, "scan", lambda job: _analyze_upload(job, handles, provider, errors_only, stop, names),
                           on_finish=finish)
     except BaseException as exc:
         finish(_audit_status(exc))

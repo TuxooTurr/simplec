@@ -17,10 +17,11 @@ import TaskPickerModal from "@/components/taskgen/TaskPickerModal";
 import NotionRenderer from "@/components/NotionRenderer";
 import StagePanel from "@/components/tmgen/StagePanel";
 import TmBatchBar from "@/components/tmgen/TmBatchBar";
+import KeServicesModal from "@/components/tmgen/KeServicesModal";
 import DataTreePicker from "@/components/tmgen/DataTreePicker";
 import { useTmGen } from "@/contexts/TmGenContext";
 import { sourceLinks } from "@/lib/pixso";
-import { tmXml, zephyrProject, type TmStart } from "@/lib/tmApi";
+import { TM_RUNNING, tmXml, zephyrProject, type TmStart } from "@/lib/tmApi";
 import { useGeneration, type Case, type ExportResult } from "@/lib/useGeneration";
 import {
   parseFile, deleteGenSession, listGenSessions, getGenSession, exportGenSession,
@@ -29,7 +30,7 @@ import {
   type GenSessionSummary, type GenSession, type TestDataConnection, type Requirement, type ReqFolder,
 } from "@/lib/api";
 import { useSplitView, useWorkspace } from "@/contexts/WorkspaceContext";
-import { dataFolderPath, featureOf, modelFolder, taskSource, xmlLayout, type ModelGroup, type TaskDraft, type TaskFile, type TaskJob, type TaskPick } from "@/lib/taskModel";
+import { dataFolderPath, modelFolder, taskSource, xmlLayout, type ModelGroup, type TaskDraft, type TaskFile, type TaskJob, type TaskPick } from "@/lib/taskModel";
 import { parseZephyrXml } from "@/lib/zephyrStaging";
 import { RefreshIcon } from "@/components/ui/RefreshButton";
 
@@ -127,8 +128,10 @@ const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
   done:       { label: "Готово",        cls: "tone-success" },
   error:      { label: "Ошибка",       cls: "tone-danger" },
   cancelled:  { label: "Отменена",     cls: "tone-neutral" },
+  studying:     { label: "Изучение требований…", cls: "tone-info" },
   planning:     { label: "Планирование…",     cls: "tone-info" },
   plan_ready:   { label: "Ждёт утверждения",  cls: "tone-info" },
+  db_study:     { label: "Изучение БД…",      cls: "tone-info" },
   writing:      { label: "Генерация…",        cls: "tone-info" },
   reviewing:    { label: "Проверка…",         cls: "tone-info" },
   review_ready: { label: "Замечания арбитра", cls: "tone-info" },
@@ -156,6 +159,9 @@ export default function GenerationSection() {
   // Название фичи — обязательное, идёт в имена кейсов: [Фича] Группа. Наименование
   const [featureName, setFeatureName] = useState("");
   const [featureTouched, setFeatureTouched] = useState(false);
+  // «Целевое число кейсов» (например «15–20»): модель держит размер карты сценариев в этом диапазоне
+  const [keOpen, setKeOpen] = useState(false);
+  const [targetRange, setTargetRange] = useState("");
 
   // Источник требования: свободный ввод, документы из дерева «Данных» или задачи списка Jira tool
   const [reqSource, setReqSource] = useState<"free" | "data" | "tasks">("free");
@@ -390,9 +396,13 @@ export default function GenerationSection() {
     setStage("review");
   };
 
-  /** Задачи выбраны: новые предзаполняем из требований, у оставшихся правки не трогаем. */
+  /** Задачи выбраны: новые предзаполняем из требований, у оставшихся правки не трогаем.
+   *  Название фичи не угадываем по папке и summary (давало галлюцинации в именах кейсов): его пишет человек —
+   *  общее для всех задач в поле «Название фичи» либо своё у задачи. */
   const pickTasks = (tasks: TaskPick[]) => setTaskDrafts(cur => tasks.map(t =>
-    cur.find(x => x.key === t.key) ?? { ...t, feature: featureOf(t), text: "" }));
+    cur.find(x => x.key === t.key) ?? { ...t, feature: "", text: "" }));
+  /** Фича задачи для имён кейсов: своя у задачи, иначе общая из формы. */
+  const taskFeature = (t: TaskDraft) => t.feature.trim() || featureName.trim();
 
   /** Параметры ExportPanel → выгрузка каждой задачи её сессией; папка в XML — корень модели. */
   const exportTasks = async (p: ExportPanelParams) => {
@@ -548,7 +558,9 @@ export default function GenerationSection() {
     const schemas = await schemasBlock();
     try {
       if (reqSource === "tasks") {
-        const items: TmStart[] = taskDrafts.filter(t => t.docs.some(d => d.text.trim()) && t.feature.trim()).map(t => {
+        const withDocs = taskDrafts.filter(t => t.docs.some(d => d.text.trim()));
+        if (withDocs.some(t => !taskFeature(t))) { setFeatureTouched(true); return; }
+        const items: TmStart[] = withDocs.map(t => {
           const docs = t.docs.map(d => {
             const release = d.releases?.find(v => v.id === t.contentVersions?.[d.id]);
             const snapshot = d.versions?.find(v => v.n === t.docVersions?.[d.id]);
@@ -563,9 +575,9 @@ export default function GenerationSection() {
             ? [d.name + " · " + t.contentVersions[d.id]] : [])].filter(Boolean).join(", ").slice(0, 300);
           const text = [taskSource({ ...t, docs }), t.text.trim()].filter(Boolean).join("\n\nДополнение:\n");
           return {
-          requirement: buildLlmSourceText(text, fileAttachments) + schemas, feature: t.feature.trim(), provider, platforms,
+          requirement: buildLlmSourceText(text, fileAttachments) + schemas, feature: taskFeature(t), provider, platforms,
           document_ids: docs.map(d => d.id), source_links: sourceLinks(linkText), version_hint: focus, microservices: t.microservices,
-          source: "task", place: t.dataPath,
+          source: "task", place: t.dataPath, target_range: targetRange.trim() || undefined,
           task: { key: t.key, summary: t.summary, project: t.project, reqNames: t.docs.map(d => d.name), dataPath: t.dataPath },
           };
         });
@@ -577,7 +589,7 @@ export default function GenerationSection() {
         const text = reqSource === "data" ? buildLlmSourceText(docText, fileAttachments) : buildLlmSourceText(requirement, fileAttachments);
         if (!text) return;
         const place = reqSource === "data" ? dataFolderPath(dataFolders, chosenDocs.find(d => d.folder_id)?.folder_id) : [];
-        await tm.startOne({ requirement: text + schemas, feature: featureName.trim(), provider, platforms, source: reqSource, place, source_links: sourceLinks(linkText), document_ids: reqSource === "data" ? chosenDocs.map(d => d.id) : [] });
+        await tm.startOne({ requirement: text + schemas, feature: featureName.trim(), provider, platforms, source: reqSource, place, source_links: sourceLinks(linkText), document_ids: reqSource === "data" ? chosenDocs.map(d => d.id) : [], target_range: targetRange.trim() || undefined });
       }
       reset();
       setTaskFiles(null); setTaskExportMode(false);
@@ -598,16 +610,18 @@ export default function GenerationSection() {
     setRequirement("");
     setFeatureName("");
     setFeatureTouched(false);
+    setTargetRange("");
     setFileAttachments([]);
     setQaExpanded(false);
   };
 
   const fileChars = fileAttachments.reduce((sum, file) => sum + file.text.length, 0);
-  const readyTasks = taskDrafts.filter(t => t.docs.some(d => d.text.trim()) && t.feature.trim()).length;
+  const readyTasks = taskDrafts.filter(t => t.docs.some(d => d.text.trim()) && taskFeature(t)).length;
+  const tasksNoFeature = taskDrafts.filter(t => t.docs.some(d => d.text.trim()) && !taskFeature(t)).length;
   const hasGenerationSource = reqSource === "tasks" ? readyTasks > 0
     : reqSource === "data" ? chosenDocs.some(d => (d.text || d.qa_doc || "").trim())
     : Boolean(requirement.trim() || fileAttachments.some((file) => file.text.trim()));
-  const tmBusy = !!tm.active && ["planning", "writing", "reviewing", "fixing"].includes(tm.active.status);
+  const tmBusy = !!tm.active && TM_RUNNING.includes(tm.active.status);
 
   /* ─────────────── RENDER ─────────────── */
   const withForm = stage === "input" || stage === "generating" || stage === "tm" || stage === "review";
@@ -641,13 +655,12 @@ export default function GenerationSection() {
 
           <div>
           {/* Фича и платформы — вводные методики: вместе дают имя кейса [W][Фича] Группа проверок. Описание.
-              По задачам название фичи у каждой своё (в списке задач), здесь остаются только платформы. */}
+              По задачам поле — общее название для всех задач; у задачи в списке можно задать своё. */}
           <div className="bg-bg-card border border-border-main rounded-xl p-4 mb-3">
             <div className="flex items-end gap-3">
-              {reqSource !== "tasks" && (
-                <div className="min-w-0 flex-1">
+              <div className="min-w-0 flex-1">
                   <label htmlFor="tm-feature" className={LABEL_CLS}>
-                    Название фичи <span className="text-red-400">*</span>
+                    {reqSource === "tasks" ? "Название фичи · общее" : "Название фичи"} {reqSource !== "tasks" && <span className="text-red-400">*</span>}
                   </label>
                   <input
                     id="tm-feature"
@@ -657,34 +670,45 @@ export default function GenerationSection() {
                     placeholder="Например: Оплата картой"
                     className={`w-full border rounded-lg px-3 py-2 text-sm bg-[var(--color-input-bg)] text-text-main placeholder:text-text-muted/60 transition-shadow duration-150
                       focus:outline-none focus:ring-2
-                      ${featureTouched && !featureName.trim()
+                      ${featureTouched && (reqSource === "tasks" ? tasksNoFeature > 0 : !featureName.trim())
                         ? "border-red-300 focus:ring-red-100 focus:border-red-400"
                         : "border-border-main focus:ring-primary/30 focus:border-primary/40"}`}
                   />
-                </div>
-              )}
-              <div className={reqSource === "tasks" ? "flex flex-1 flex-wrap items-center gap-3" : "flex-shrink-0"}>
-                <p className={reqSource === "tasks" ? "text-xs font-semibold uppercase tracking-wide text-text-muted" : LABEL_CLS}>Платформы</p>
+              </div>
+              <div className="w-44 flex-shrink-0">
+                <label htmlFor="tm-target-range" className={LABEL_CLS} title="Модель держит размер карты сценариев в этом диапазоне">
+                  Целевое число кейсов
+                </label>
+                <input id="tm-target-range" value={targetRange} onChange={e => setTargetRange(e.target.value)} maxLength={40}
+                  placeholder="Например: 15–20" className={INPUT_CLS} />
+              </div>
+              <div className="flex-shrink-0">
+                <p className={LABEL_CLS}>Платформы</p>
                 <div className="flex items-center gap-1 bg-bg-subtle border border-border-main rounded-lg p-0.5" role="group" aria-label="Платформы">
                   {(["W", "M", "W и M"] as const).map(p => (
                     <button key={p} type="button" onClick={() => setPlatforms(p)} aria-pressed={platforms === p}
                       className={`px-2.5 py-1.5 rounded-md text-xs font-medium ${platforms === p ? "bg-bg-card text-primary shadow-sm" : "text-text-muted hover:text-text-main"}`}>{p}</button>
                   ))}
                 </div>
-                {reqSource === "tasks" && <span className="text-[11px] text-text-muted">название фичи — у каждой задачи в списке ниже</span>}
               </div>
             </div>
-            {reqSource !== "tasks" && (
-              <>
-                <p className="text-xs text-text-muted mt-1.5">
-                  Имя кейса: <code className="bg-bg-subtle px-1 py-0.5 rounded text-[11px]">[{platforms === "W и M" ? "W/M" : platforms}][{featureName.trim() || "Фича"}] Группа проверок. Описание</code>
-                </p>
-                {featureTouched && !featureName.trim() && (
-                  <p className="text-xs text-red-500 mt-1">Укажите название фичи — оно нужно для имён кейсов</p>
-                )}
-              </>
+            <p className="text-xs text-text-muted mt-1.5">
+              Имя кейса: <code className="bg-bg-subtle px-1 py-0.5 rounded text-[11px]">[{platforms === "W и M" ? "W/M" : platforms}][{featureName.trim() || "Фича"}] Группа проверок. Описание</code>
+              {reqSource === "tasks" && " · своё название у задачи (в списке ниже) заменяет общее"}
+            </p>
+            {featureTouched && (reqSource === "tasks" ? tasksNoFeature > 0 : !featureName.trim()) && (
+              <p className="text-xs text-red-500 mt-1">
+                {reqSource === "tasks"
+                  ? `Без названия фичи задач: ${tasksNoFeature} — заполните общее поле или название у задачи`
+                  : "Укажите название фичи — оно нужно для имён кейсов"}
+              </p>
             )}
-            <p className="text-[11px] text-text-muted mt-1">W — веб и бэкенд, M — мобильное приложение</p>
+            <div className="mt-1 flex items-center gap-3">
+              <p className="text-[11px] text-text-muted">W — веб и бэкенд, M — мобильное приложение</p>
+              <button type="button" onClick={() => setKeOpen(true)} className="ml-auto text-xs text-primary hover:underline"
+                title="Таблица «КЭ — сервисы», которую видит модель: посмотреть и дописать свои КЭ">Справочник КЭ</button>
+            </div>
+            <KeServicesModal open={keOpen} onClose={() => setKeOpen(false)} />
           </div>
 
           {/* Требование: свободный ввод, документы «Данных» или задачи списка Jira tool */}
@@ -737,7 +761,7 @@ export default function GenerationSection() {
                     <ListChecks className="w-4 h-4" /> {taskDrafts.length ? "Изменить" : "Выбрать задачи"}
                   </button>
                 </div>
-                {taskDrafts.length > 0 && <TaskDrafts tasks={taskDrafts} onChange={setTaskDrafts}
+                {taskDrafts.length > 0 && <TaskDrafts tasks={taskDrafts} common={featureName.trim()} onChange={setTaskDrafts}
                   available={dataDocs.map(d => ({ id: d.id, name: d.name, feature: d.feature, text: d.text || d.qa_doc,
                     dataPath: dataFolderPath(dataFolders, d.folder_id), version: d.version ?? 1, versions: d.versions, releases: d.release_pages }))} />}
               </div>

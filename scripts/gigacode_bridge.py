@@ -6,8 +6,8 @@ GigaCode Desktop (~/.gigacode-desktop/gigacode_token.json) — Desktop сам
 токен всегда свежий и нигде не сохраняется.
 
 Запуск:  scripts/start-gigacode-bridge.sh   (лог: /tmp/giga-bridge.log)
-Модели:  Qwen3.6-35B, DeepSeek-V4.1-Flash-1017, GLM-5.3-Flash,
-         Qwen3.8-Flash-Next, GigaChat-3-Ultra (см. /v1/models)
+Модели:  DeepSeek-V4.1-Flash-1017 (по умолчанию), GLM-5.3-Flash, Qwen3.8-Flash-Next,
+         GigaChat-4, GigaChat-3-Ultra (см. /v1/models). Qwen3.6-35B выведена из ростера (HTTP 400).
 """
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ TOKEN_FILE = Path(os.getenv("GIGACODE_TOKEN_FILE") or Path.home() / ".gigacode-d
 PORT = int(os.getenv("GIGACODE_BRIDGE_PORT", "8001"))
 API_KEY = os.getenv("GIGACODE_BRIDGE_KEY", "").strip()
 TIMEOUT = float(os.getenv("GIGACODE_BRIDGE_TIMEOUT", "300"))
-DEFAULT_MODEL = os.getenv("GIGACODE_BRIDGE_MODEL", "Qwen3.6-35B")
+DEFAULT_MODEL = os.getenv("GIGACODE_BRIDGE_MODEL", "DeepSeek-V4.1-Flash-1017")
 
 app = FastAPI(title="GigaCode bridge")
 _cache: dict[str, Any] = {"token": "", "token_at": 0.0, "models": [], "models_at": 0.0}
@@ -44,6 +44,8 @@ class ChatRequest(BaseModel):
     messages: list[Message] = Field(min_length=1)
     max_tokens: int | None = None
     temperature: float | None = None
+    # Флаги шаблона модели (Qwen3.8-Flash-Next: {"enable_thinking": false}) — уходят в шлюз дословно.
+    chat_template_kwargs: dict | None = None
 
 
 def _prompt_text(content: Any) -> str:
@@ -137,6 +139,8 @@ def chat(body: ChatRequest, authorization: str = Header(default="")) -> dict:
         payload["max_tokens"] = body.max_tokens
     if body.temperature is not None:
         payload["temperature"] = body.temperature
+    if body.chat_template_kwargs is not None:
+        payload["chat_template_kwargs"] = body.chat_template_kwargs
     started = time.monotonic()
     try:
         r = httpx.post(f"{API}/chat/completions", headers={**_auth(), "X-Request-ID": str(uuid.uuid4())},

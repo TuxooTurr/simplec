@@ -6,13 +6,15 @@
 экран опрашивает сессию.
 
 Статусы (свои, чтобы старый экран генерации не принял их за свою «generating»):
-  planning → plan_ready (ждёт «Утвердить») → writing → reviewing → review_ready (замечания) → fixing → review_ready …
+  studying (фаза 0: источники + дайджест требований) → planning (+ автоответы на вопросы) → plan_ready (ждёт
+  «Утвердить») → [db_study: изучение БД, если выбрано подключение «Тестовых данных»] → writing → reviewing → review_ready (замечания) → fixing → review_ready …
   → done («Принять»). Ошибка — error (повтор с того же этапа), отмена — cancelled.
 
 REST:
-  POST /api/tm/sessions                    — новая сессия, сразу планирование
+  POST /api/tm/sessions                    — новая сессия: изучение требований, затем планирование
   GET  /api/tm/sessions/{id}               — сессия целиком
-  POST /api/tm/sessions/{id}/approve       — утвердить план (с правками) и ответы → генерация и проверка
+  POST /api/tm/sessions/{id}/approve       — утвердить план (с правками), ответы и подключение БД → [изучение БД] →
+                                             генерация и проверка
   POST /api/tm/sessions/{id}/fix           — исправить отмеченные замечания
   POST /api/tm/sessions/{id}/recheck       — проверить набор ещё раз
   POST /api/tm/sessions/{id}/accept        — принять набор (done)
@@ -25,7 +27,8 @@ REST:
 Обрывы (таймаут вызова модели, 5xx моста, ответ не тем форматом) не роняют этап: работа сохраняется после каждого
 вызова (кейс, страница карты, порция проверки, исправленная группа), и этап сам дозапускается с места обрыва —
 повторяется только недоделанная часть. Таймаут одного вызова — у HTTP-клиента (llm_client, мост + запас), общий
-бюджет этапа — STAGE_BUDGET. Исчерпан бюджет или ошибка не транзиентная (ключ, квота) — статус error, данные целы.                         — готовый XML принятых наборов: по файлу на сессию и общий
+бюджет этапа — STAGE_BUDGET. Исчерпан бюджет или ошибка не транзиентная (ключ, квота) — статус error, данные целы.
+Автоответы и изучение БД — fail-open: их сбой не роняет генерацию (автоответов нет / db_note с причиной).
 """
 
 from __future__ import annotations
@@ -49,7 +52,7 @@ _tasks: dict[str, asyncio.Task] = {}
 # Модель зовём по одному запросу за раз: несколько задач в очереди не должны упираться в лимиты GigaChat.
 _llm_gate: Optional[asyncio.Semaphore] = None
 
-RUNNING = {"planning", "writing", "reviewing", "fixing"}
+RUNNING = {"studying", "planning", "writing", "reviewing", "fixing", "db_study"}
 
 # Автодозапуск этапа после обрыва: паузы между попытками (сек) и общий бюджет этапа. Тесты ставят паузы в ноль.
 RESUME_DELAYS = (5, 10, 20, 40, 60, 60, 60, 60)
@@ -97,7 +100,8 @@ def _resumable(e: BaseException) -> bool:
 
 
 def _stage_fn(status: str, default):
-    return {"planning": _do_plan, "writing": _do_write, "reviewing": _do_review, "fixing": _do_fix}.get(status, default)
+    return {"studying": _do_study, "planning": _do_plan, "writing": _do_write, "reviewing": _do_review,
+            "fixing": _do_fix, "db_study": _do_db_study}.get(status, default)
 
 
 def _launch(sid: str, coro_fn):
@@ -176,6 +180,43 @@ def _service_catalog():
 PLAN_SOURCES_LIMIT = 400_000   # символов источников планирования: больше — уже не модель фичи, а выгрузка пространства
 
 
+async def _do_study(sid: str):
+    """Фаза 0: источники требования (один раз) → дайджест порциями с чекпоинтом digest_draft → планирование."""
+    from agents import tm_pipeline as tm
+    s = _get(sid)
+    _upd(sid, status="studying", error=None)
+    if not s.get("sources_ready"):
+        await _plan_sources(sid, s)
+        s = _get(sid)
+    requirement = s["requirement"]
+    draft = s.get("digest_draft") or {}
+    if draft.get("key") != tm.digest_draft(requirement)["key"]:
+        draft = tm.digest_draft(requirement)
+    llm = _llm(s["provider"])
+    while not draft.get("done"):
+        k, n = int(draft.get("part") or 0), int(draft.get("parts") or 1)
+        _upd(sid, progress={"current": k + 1, "total": n, "name": f"Изучение требований: порция {k + 1} из {n}"})
+        draft = await _call(tm.digest_next, llm, requirement, s["feature"], draft)
+        _upd(sid, digest_draft=draft)
+    _upd(sid, digest=tm.digest_merge(draft.get("chunks") or []), digest_draft=None, progress=None)
+    await _do_plan(sid)
+
+
+async def _auto_answers(sid: str, s: dict, plan: dict) -> dict:
+    """Вопросы плана, закрытые текстом требований. Fail-open: любой сбой — пусто, планирование не падает."""
+    from agents import tm_pipeline as tm
+    questions = plan.get("questions") or []
+    if not questions:
+        return {}
+    try:
+        _upd(sid, progress={"current": 1, "total": 1, "name": "Поиск ответов на вопросы в требованиях"})
+        return await _call(tm.auto_answers, _llm(s["provider"]), questions, tm.digest_text(s.get("digest")),
+                           s["requirement"])
+    except Exception as e:     # noqa: BLE001 — автоответы только ускоряют утверждение
+        logger.warning("tm %s: автоответы не получены: %s", sid, e)
+        return {}
+
+
 async def _do_plan(sid: str):
     from agents import tm_pipeline as tm
     from db.requirements_store import RequirementsStore
@@ -198,10 +239,12 @@ async def _do_plan(sid: str):
                             "name": f"Карта сценариев: строк {rows}" + (f" · порция требований {int(draft.get('part') or 0) + 1}"
                                                                       if (draft.get("parts") or 1) > 1 else "")})
         draft = await _call(tm.plan_next, llm, requirement, s["feature"], s.get("platforms", "W"), s.get("place") or [],
-                            structure, draft)
+                            structure, draft, tm.digest_text(s.get("digest")), s.get("target_range") or "")
         _upd(sid, plan_draft=draft)
     plan = tm.plan_merge(draft, s.get("place") or [], s["feature"], folders)
-    _upd(sid, status="plan_ready", plan=plan, plan_draft=None, progress=None)
+    _upd(sid, plan=plan, plan_draft=None)
+    auto = await _auto_answers(sid, s, plan)
+    _upd(sid, status="plan_ready", auto_answers=auto, progress=None)
 
 
 async def _plan_sources(sid: str, s: dict):
@@ -261,13 +304,99 @@ async def _do_write(sid: str):
         if row["id"] in done:
             continue
         _upd(sid, progress={"current": i + 1, "total": len(rows), "name": row["name"][:80]})
-        c = await _call(tm.case, llm, row, plan, s["requirement"], s["feature"], answers, materials)
+        c = await _call(tm.case, llm, row, plan, s["requirement"], s["feature"], answers, materials, s.get("db_map"))
         cases.append(tm.set_service_metadata(c, row, s.get("service_index") or {}, s.get("microservices") or []))
         order = {r["id"]: k for k, r in enumerate(rows)}
         cases.sort(key=lambda x: order.get(x.get("plan_id"), 999))
         _upd(sid, cases=cases)
     _upd(sid, progress=None)
     await _do_review(sid)
+
+
+def _db_connection(conn_id: str) -> Optional[dict]:
+    from db.testdata_connections import TestDataConnectionsStore
+    return TestDataConnectionsStore.get_connection(conn_id) if conn_id else None
+
+
+def _introspect(conn_cfg: dict, stop: dict) -> dict:
+    """Живая интроспекция JDBC (минуты на большой базе) — в потоке; stop["flag"] прерывает обход."""
+    from backend.api.db_connector import get_db_connection, introspect_schema
+    conn, _driver = get_db_connection(conn_cfg)
+    try:
+        return introspect_schema(conn, cancelled=lambda: stop["flag"])
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001 — закрытие не должно скрывать результат
+            pass
+
+
+async def _db_schema(sid: str, conn_id: str) -> tuple[dict, str]:
+    """Схема подключения: кэш «Тестовых данных», нет кэша — живая интроспекция (результат кэшируется обратно).
+    Сбой — не ошибка сессии: пустая схема и причина (db_note)."""
+    from backend.api.db_connector import IntrospectCancelled, describe_db_error
+    from db.testdata_connections import TestDataConnectionsStore
+    conn_cfg = _db_connection(conn_id)
+    if not conn_cfg:
+        return {}, "Подключение к БД удалено из «Тестовых данных»"
+    schema = conn_cfg.get("cached_schema") or {}
+    if schema:
+        return schema, ""
+    stop = {"flag": False}
+    _upd(sid, progress={"current": 1, "total": 1, "name": "Изучение БД: чтение схемы базы (интроспекция JDBC)"})
+    try:
+        schema = await asyncio.to_thread(_introspect, conn_cfg, stop)
+    except asyncio.CancelledError:
+        stop["flag"] = True
+        raise
+    except IntrospectCancelled:
+        return {}, "интроспекция остановлена"
+    except Exception as e:     # noqa: BLE001 — fail-open: кейсы пишутся без блока БД
+        try:
+            reason = describe_db_error(e)
+        except Exception:      # noqa: BLE001
+            reason = str(e)
+        logger.warning("tm %s: схема БД не получена: %s", sid, reason)
+        return {}, (str(reason) or type(e).__name__)[:300]
+    if schema:
+        TestDataConnectionsStore.update_cached_schema(conn_id, schema)
+    return schema, ""
+
+
+async def _do_db_study(sid: str):
+    """Изучение БД: строки карты батчами ↔ живая схема (чекпоинт db_map_draft) → db_map → генерация."""
+    from agents import tm_pipeline as tm
+    s = _get(sid)
+    _upd(sid, status="db_study", error=None)
+    note = s.get("db_note") or ""
+    schema, reason = await _db_schema(sid, s.get("db_connection_id") or "")
+    if reason:
+        note = reason
+    rows = (s.get("plan") or {}).get("scenarios") or []
+    schema_txt = tm.db_schema_text(schema)
+    if not schema_txt:
+        _upd(sid, db_map=None, db_map_draft=None, db_note=note or "Схема базы пуста — кейсы пишутся без блока БД",
+             progress=None)
+        await _do_write(sid)
+        return
+    draft = s.get("db_map_draft") or {}
+    if draft.get("key") != tm.db_map_key(rows, schema_txt):
+        draft = tm.db_map_draft(rows, schema_txt)
+    llm = _llm(s["provider"])
+    try:
+        while not draft.get("done") and rows:
+            _upd(sid, progress={"current": len(draft.get("parts") or []) + 1, "total": int(draft.get("total") or 1),
+                                "name": "Изучение БД: сопоставление строк карты со схемой" + (f" ({note})" if note else "")})
+            draft = await _call(tm.db_study_next, llm, rows, s["feature"], schema_txt, draft)
+            _upd(sid, db_map_draft=draft)
+    except Exception as e:     # noqa: BLE001
+        if _resumable(e):
+            raise              # обрыв связи с моделью — этап продолжится с чекпоинта
+        logger.warning("tm %s: изучение БД прервано: %s", sid, e)
+        note = f"Изучение БД прервано: {e}"[:300]
+    _upd(sid, db_map=tm.db_map_merge(draft.get("parts") or []) or None, db_map_draft=None, db_note=note or None,
+         progress=None)
+    await _do_write(sid)
 
 
 async def _do_review(sid: str):
@@ -316,7 +445,7 @@ async def _do_fix(sid: str):
         _upd(sid, progress={"current": n, "total": len(groups), "name": cname if not cname.startswith("__new__") else "Новый кейс"})
         target = next((c for c in cases if c.get("name") == cname), None)
         new = await _call(tm.fix, llm, target, rs, s["plan"], s["requirement"], s["feature"], s.get("answers") or {},
-                          materials)
+                          materials, s.get("db_map"))
         row = next((r for r in s["plan"]["scenarios"] if r["id"] == (target or {}).get("plan_id")), {})
         new = tm.set_service_metadata(new, row, s.get("service_index") or {}, s.get("microservices") or [])
         if target:
@@ -430,6 +559,21 @@ class StartBody(BaseModel):
     version_hint: str = Field(default="", max_length=300)
     microservices: list[str] = Field(default_factory=list, max_length=30)
     batch: str = ""                      # очередь по задачам — общая метка
+    target_range: str = Field(default="", max_length=200)   # «Целевое число кейсов», например «15–20»
+
+
+def _target_range(value: str) -> str:
+    from agents.prompt_guard import sanitize_input
+    text = " ".join((value or "").split())
+    if not text:
+        return ""
+    checked = sanitize_input(text)
+    if checked.get("blocked"):
+        raise HTTPException(status_code=422, detail="Целевое число кейсов не прошло проверку безопасности")
+    text = " ".join(str(checked.get("text") or "").split())
+    if len(text) > 40:
+        raise HTTPException(status_code=422, detail="Целевое число кейсов — не длиннее 40 символов, например «15–20»")
+    return text
 
 
 @router.post("/api/tm/sessions")
@@ -459,16 +603,18 @@ async def start(body: StartBody, user=Depends(require_user)) -> dict:
     req = sanitize_input(body.requirement)
     if req.get("blocked"):
         raise HTTPException(status_code=422, detail="Входные данные не прошли проверку безопасности")
+    target_range = _target_range(body.target_range)
     s = _store().create_session({"requirement": req["text"], "feature": sanitize_input(feature)["text"].strip(),
                                  "depth": "tm", "provider": body.provider, "platform": body.platforms})
-    s = _upd(s["id"], kind="tm", status="planning", platforms=body.platforms if body.platforms in ("W", "M", "W и M") else "W",
+    s = _upd(s["id"], kind="tm", status="studying", target_range=target_range, digest=None, digest_draft=None,
+             platforms=body.platforms if body.platforms in ("W", "M", "W и M") else "W",
              source=body.source, place=place or ([p.strip() for p in body.place if p.strip()] if not docs else []),
              base_requirement=req["text"], source_owner=user["login"],
              source_links=list(dict.fromkeys([*body.source_links, *(link for doc in docs for link in doc.get("design_links", []))])),
              version_hint=body.version_hint.strip(), microservices=body.microservices,
              task=body.task.model_dump() if body.task else None, batch=body.batch,
              plan=None, answers={}, review=None, progress=None, failed_stage=None)
-    _launch(s["id"], _do_plan)
+    _launch(s["id"], _do_study)
     return s
 
 
@@ -500,6 +646,29 @@ async def batch_sessions(batch: str) -> list[dict]:
 class ApproveBody(BaseModel):
     plan: dict
     answers: dict = {}
+    db_connection_id: str = Field(default="", max_length=100)   # пусто — без этапа «Изучение БД»
+
+
+ANSWER_LIMIT = 2200
+
+
+def merge_answers(auto: dict, user: dict) -> dict:
+    """Ответы на вопросы плана: база — автоответы модели, поверх — непустые ответы человека. Автоответ, который
+    человек не заменил, несёт цитату: «{answer} (из требований: «{quote}»)»."""
+    out: dict = {}
+    for qid, a in (auto or {}).items():
+        if isinstance(a, dict) and str(a.get("answer") or "").strip():
+            answer, quote = str(a["answer"]).strip(), str(a.get("quote") or "").strip()
+            out[str(qid)] = (f"{answer} (из требований: «{quote}»)" if quote else answer)[:ANSWER_LIMIT]
+    for qid, v in (user or {}).items():
+        text = str(v if v is not None else "").strip()
+        if not text:
+            continue
+        auto_answer = str(((auto or {}).get(str(qid)) or {}).get("answer") or "").strip()
+        if auto_answer and text == auto_answer:
+            continue                     # человек оставил автоответ как есть — сохраняем его с цитатой
+        out[str(qid)] = text[:ANSWER_LIMIT]
+    return out
 
 
 @router.post("/api/tm/sessions/{sid}/approve")
@@ -516,8 +685,15 @@ async def approve(sid: str, body: ApproveBody) -> dict:
                              RequirementsStore.list_folders())
     if not plan["scenarios"]:
         raise HTTPException(status_code=422, detail="В карте нет ни одного кейса")
-    s = _upd(sid, plan=plan, answers={str(k): str(v)[:2000] for k, v in body.answers.items()}, cases=[], qa_doc="",
-             review=None, review_draft=None, place=plan["place"])
+    db_conn = body.db_connection_id.strip()
+    if db_conn and not _db_connection(db_conn):
+        raise HTTPException(status_code=422, detail="Подключение к БД не найдено — выберите из списка")
+    s = _upd(sid, plan=plan, answers=merge_answers(s.get("auto_answers") or {}, body.answers), cases=[], qa_doc="",
+             review=None, review_draft=None, place=plan["place"], db_connection_id=db_conn,
+             db_map=None, db_map_draft=None, db_note=None)
+    if db_conn:
+        _launch(sid, _do_db_study)
+        return _upd(sid, status="db_study")
     _launch(sid, _do_write)
     return _upd(sid, status="writing")
 
@@ -565,12 +741,15 @@ async def retry(sid: str) -> dict:
         raise HTTPException(status_code=409, detail="Повторять нечего")
     stage = s.get("failed_stage") or "planning"
     _upd(sid, restart_resumes=0)
+    if stage == "studying":
+        _launch(sid, _do_study)
+        return _upd(sid, status="studying", error=None)
     if stage == "planning" or not s.get("plan"):
         _launch(sid, _do_plan)
         return _upd(sid, status="planning", error=None)
     if stage == "plan_ready":
         return _upd(sid, status="plan_ready", error=None)
-    fn = {"writing": _do_write, "reviewing": _do_review, "fixing": _do_fix}.get(stage, _do_write)
+    fn = {"writing": _do_write, "reviewing": _do_review, "fixing": _do_fix, "db_study": _do_db_study}.get(stage, _do_write)
     _launch(sid, fn)
     return _upd(sid, status=stage, error=None)
 

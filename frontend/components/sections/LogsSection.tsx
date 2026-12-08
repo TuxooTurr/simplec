@@ -347,7 +347,7 @@ function FileLogAnalysis({ provider, onOpenVps, vpsLabel }: {
                 dragOver ? "border-primary bg-primary/5" : "border-border-main hover:border-primary/40 hover:bg-bg-subtle/50"
               }`}
             >
-              <input type="file" className="hidden" accept=".log,.txt,.out,.json,.jsonl,.csv"
+              <input type="file" className="hidden"
                 onChange={e => pickFile(e.target.files?.[0] ?? null)} />
               <Upload className="w-8 h-8 text-text-muted/50" />
               {file ? (
@@ -362,7 +362,7 @@ function FileLogAnalysis({ provider, onOpenVps, vpsLabel }: {
               ) : (
                 <div className="text-center">
                   <p className="text-sm font-medium text-text-main">Перетащите файл логов или нажмите для выбора</p>
-                  <p className="text-xs text-text-muted mt-0.5">.log, .txt, .out, .json — до 15 МБ</p>
+                  <p className="text-xs text-text-muted mt-0.5">Любое расширение и кодировка, архивы gz, zip, tar, 7z, rar — до 15 МБ</p>
                 </div>
               )}
             </label>

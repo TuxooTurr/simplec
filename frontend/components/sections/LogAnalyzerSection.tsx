@@ -372,7 +372,7 @@ export default function LogAnalyzerSection() {
                 onChange={e => { addFiles(Array.from(e.currentTarget.files ?? [])); e.currentTarget.value = ""; }} />
               <Button type="button" variant="ghost" disabled={busy} icon={<Upload className="h-4 w-4" />}
                 onClick={() => fileInput.current?.click()}>{files.length ? "Добавить файлы" : "Выбрать файлы"}</Button>
-              <span className="text-xs text-text-muted">{formatLogSize(fileSize)} / 500 МБ · текстовые логи UTF-8</span>
+              <span className="text-xs text-text-muted">{formatLogSize(fileSize)} / 500 МБ · логи в любой кодировке и с любым расширением, архивы gz, zip, tar, bz2, xz, 7z, rar</span>
             </div>
             {files.length > 0 && <ul className="max-h-36 space-y-1 overflow-y-auto scrollbar-thin">
               {files.map((file, i) => <li key={i} className="flex items-center gap-2 rounded-md bg-bg-subtle px-2 text-xs">

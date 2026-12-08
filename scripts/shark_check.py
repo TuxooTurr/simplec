@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Проверка запущенного Shark одной командой: мост GigaCode, API, фронтенд, LLM-провайдер моста, PVS MCP.
+"""Проверка запущенного Shark одной командой: мост GigaCode, API, фронтенд, bsdtar, LLM-провайдер моста, PVS MCP.
 
 Запуск:  bash scripts/restart.sh check   (или python scripts/shark_check.py)
 Только стандартная библиотека; запросы идут напрямую, без прокси окружения.
@@ -10,6 +10,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -64,6 +67,27 @@ def _detail(payload) -> str:
     return str(payload)[:160]
 
 
+def _bsdtar_check(env: dict[str, str]) -> tuple[bool | None, str, str]:
+    """bsdtar (libarchive) распаковывает загружаемые логи в 7z и RAR. Без него Shark работает, но эти архивы отклоняются."""
+    install = "Установите пакет libarchive-tools (Debian/Astra) или bsdtar (RHEL); свой путь — SHARK_BSDTAR в shark-corp.env."
+    configured = (os.getenv("SHARK_BSDTAR") or env.get("SHARK_BSDTAR") or "").strip()
+    tool = configured or shutil.which("bsdtar")
+    if not tool:
+        return None, "не найден: логи в 7z и RAR не принимаются, остальные форматы работают", install
+    try:
+        out = subprocess.run([tool, "--version"], capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"{tool} не запускается: {exc}"[:160], install
+    match = re.search(r"libarchive (\d+)\.(\d+)(?:\.(\d+))?", out.stdout + out.stderr)
+    if out.returncode or not match:
+        return False, f"{tool} ответил неожиданно (код {out.returncode})", install
+    version = tuple(int(x or 0) for x in match.groups())
+    text = ".".join(map(str, version))
+    if version < (3, 6):
+        return None, f"libarchive {text}: 7z и RAR4 работают, RAR5 — нет", "Для RAR5 обновите libarchive до 3.6+."
+    return True, f"libarchive {text}: 7z и RAR принимаются", ""
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--skip-pvs", action="store_true", help="не выполнять живой запрос в PVS")
@@ -98,6 +122,7 @@ def main() -> int:
     add("Бэкенд :8000", code == 200, "отвечает" if code == 200 else f"не отвечает ({code or 'нет соединения'})")
     code, _ = _call("GET", WEB, timeout=30)
     add("Фронтенд :3000", code == 200, "отвечает" if code == 200 else f"не отвечает ({code or 'нет соединения'})")
+    add("bsdtar (логи 7z/RAR)", *_bsdtar_check(env))
     if not results[1]["ok"]:
         return _finish(results)
 

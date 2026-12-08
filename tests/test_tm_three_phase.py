@@ -610,6 +610,11 @@ def test_создание_сессии_статус_studying_и_целевой_�
     assert r.json()["status"] == "studying" and r.json()["target_range"] == "15–20" and launched == [T._do_study]
     assert r.json()["digest"] is None
     assert client.post("/api/tm/sessions", json={**body, "target_range": "x" * 41}).status_code == 422
+    r = client.post("/api/tm/sessions", json={**body, "ke": " Инцидент ИТ \n[CI04663751] "})
+    assert r.status_code == 200, r.text
+    assert r.json()["ke"] == "Инцидент ИТ [CI04663751]"
+    assert "Основная КЭ кейсов: Инцидент ИТ [CI04663751]." in r.json()["requirement"]
+    assert "КЭ ФИЧИ" not in client.post("/api/tm/sessions", json=body).json()["requirement"]
 
 
 def test_изучение_бд_до_генерации_и_блок_в_кейсах(env, monkeypatch):

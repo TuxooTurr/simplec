@@ -91,6 +91,8 @@ export interface TmSession {
   auto_answers?: Record<string, TmAutoAnswer>;
   /** «Целевое число кейсов», заданное при создании, например «15–20». */
   target_range?: string;
+  /** КЭ фичи, выбранная в форме, например «Инцидент ИТ [CI04663751]»; пусто — модель подбирает по таблице. */
+  ke?: string;
   /** Подключение «Тестовых данных», схему которого модель изучает перед генерацией; пусто — этап выключен. */
   db_connection_id?: string;
   db_map?: Record<string, unknown> | null;
@@ -127,6 +129,7 @@ export interface TmStart {
   microservices?: string[];
   batch?: string;
   target_range?: string;
+  ke?: string;
 }
 
 /** Префикс имени кейса «[W][Фича] »: ставит код (как tm_pipeline.case_name), а не модель. */

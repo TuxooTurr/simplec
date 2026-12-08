@@ -5,7 +5,7 @@ import {
   Sparkles, ChevronDown, RotateCcw, Download, Clock,
   Paperclip, FileText, SlidersHorizontal, X, CheckCircle2, Plus, Trash2,
   StopCircle, History, ChevronLeft, BookmarkPlus, Loader2, XCircle, FlaskConical,
-  Copy, CheckCheck, RefreshCw, AlertCircle, PenLine, ListChecks, Save, FolderTree, ArrowLeft, Send,
+  Copy, CheckCheck, RefreshCw, AlertCircle, PenLine, ListChecks, Save, FolderTree, ArrowLeft, Send, Minus, Settings,
 } from "lucide-react";
 import TestDataSettingsModal from "@/components/settings/TestDataSettingsModal";
 import StatusPanel from "@/components/StatusPanel";
@@ -13,7 +13,7 @@ import CaseCard from "@/components/CaseCard";
 import ExportPanel, { type ExportPanelParams } from "@/components/ExportPanel";
 import ModelPreviewModal from "@/components/taskgen/ModelPreviewModal";
 import TaskDrafts from "@/components/taskgen/TaskDrafts";
-import TaskPickerModal from "@/components/taskgen/TaskPickerModal";
+import TaskPicker from "@/components/taskgen/TaskPicker";
 import NotionRenderer from "@/components/NotionRenderer";
 import StagePanel from "@/components/tmgen/StagePanel";
 import TmBatchBar from "@/components/tmgen/TmBatchBar";
@@ -21,7 +21,8 @@ import KeServicesModal from "@/components/tmgen/KeServicesModal";
 import DataTreePicker from "@/components/tmgen/DataTreePicker";
 import { useTmGen } from "@/contexts/TmGenContext";
 import { sourceLinks } from "@/lib/pixso";
-import { TM_RUNNING, tmXml, zephyrProject, type TmStart } from "@/lib/tmApi";
+import { TM_RUNNING, listKeServices, tmXml, zephyrProject, type KeServiceRow, type TmStart } from "@/lib/tmApi";
+import { Select } from "@/components/ui";
 import { useGeneration, type Case, type ExportResult } from "@/lib/useGeneration";
 import {
   parseFile, deleteGenSession, listGenSessions, getGenSession, exportGenSession,
@@ -35,7 +36,7 @@ import { parseZephyrXml } from "@/lib/zephyrStaging";
 import { RefreshIcon } from "@/components/ui/RefreshButton";
 
 /** Ширина формы, когда результат сбоку: остальное место — кейсам. */
-const FORM_W = "w-[520px]";
+const FORM_W = "w-[648px]";
 
 type Stage = "input" | "generating" | "tm" | "review" | "export" | "history" | "histitem";
 
@@ -159,9 +160,14 @@ export default function GenerationSection() {
   // Название фичи — обязательное, идёт в имена кейсов: [Фича] Группа. Наименование
   const [featureName, setFeatureName] = useState("");
   const [featureTouched, setFeatureTouched] = useState(false);
-  // «Целевое число кейсов» (например «15–20»): модель держит размер карты сценариев в этом диапазоне
+  // «n кейсов»: целевое число кейсов, модель держит размер карты сценариев около него; пусто — решает сама
   const [keOpen, setKeOpen] = useState(false);
   const [targetRange, setTargetRange] = useState("");
+  // КЭ фичи — один выбор из справочника «КЭ — сервисы»; пусто — модель подбирает КЭ по таблице сама
+  const [ke, setKe] = useState("");
+  const [keRows, setKeRows] = useState<KeServiceRow[]>([]);
+  const loadKe = useCallback(() => { listKeServices().then(v => setKeRows(v.rows), () => { /* без справочника — только «по таблице» */ }); }, []);
+  useEffect(loadKe, [loadKe]);
 
   // Источник требования: свободный ввод, документы из дерева «Данных» или задачи списка Jira tool
   const [reqSource, setReqSource] = useState<"free" | "data" | "tasks">("free");
@@ -177,7 +183,6 @@ export default function GenerationSection() {
   // Генерация по задачам Jira tool: выбранные задачи (предзаполнено из требований), выгрузка и предпросмотр модели
   const [linkText, setLinkText] = useState("");
   const [taskDrafts, setTaskDrafts] = useState<TaskDraft[]>([]);
-  const [pickerOpen, setPickerOpen] = useState(false);
   const [taskExportMode, setTaskExportMode] = useState(false);
   const [taskFiles, setTaskFiles] = useState<TaskFile[] | null>(null);
   const [taskExporting, setTaskExporting] = useState(false);
@@ -577,7 +582,7 @@ export default function GenerationSection() {
           return {
           requirement: buildLlmSourceText(text, fileAttachments) + schemas, feature: taskFeature(t), provider, platforms,
           document_ids: docs.map(d => d.id), source_links: sourceLinks(linkText), version_hint: focus, microservices: t.microservices,
-          source: "task", place: t.dataPath, target_range: targetRange.trim() || undefined,
+          source: "task", place: t.dataPath, target_range: targetRange.trim() || undefined, ke: ke || undefined,
           task: { key: t.key, summary: t.summary, project: t.project, reqNames: t.docs.map(d => d.name), dataPath: t.dataPath },
           };
         });
@@ -589,7 +594,7 @@ export default function GenerationSection() {
         const text = reqSource === "data" ? buildLlmSourceText(docText, fileAttachments) : buildLlmSourceText(requirement, fileAttachments);
         if (!text) return;
         const place = reqSource === "data" ? dataFolderPath(dataFolders, chosenDocs.find(d => d.folder_id)?.folder_id) : [];
-        await tm.startOne({ requirement: text + schemas, feature: featureName.trim(), provider, platforms, source: reqSource, place, source_links: sourceLinks(linkText), document_ids: reqSource === "data" ? chosenDocs.map(d => d.id) : [], target_range: targetRange.trim() || undefined });
+        await tm.startOne({ requirement: text + schemas, feature: featureName.trim(), provider, platforms, source: reqSource, place, source_links: sourceLinks(linkText), document_ids: reqSource === "data" ? chosenDocs.map(d => d.id) : [], target_range: targetRange.trim() || undefined, ke: ke || undefined });
       }
       reset();
       setTaskFiles(null); setTaskExportMode(false);
@@ -628,7 +633,6 @@ export default function GenerationSection() {
   return (
     <>
       {/* Modal рендерится на уровне компонента (вне stage-блоков) */}
-      <TaskPickerModal open={pickerOpen} picked={taskDrafts} onPick={pickTasks} onClose={() => setPickerOpen(false)} />
       {preview && <ModelPreviewModal open project={preview.project} groups={preview.groups} readOnly={preview.readOnly} onClose={() => setPreview(null)} />}
       {batchMode && (stage === "input" || stage === "tm" || stage === "review") && (
         <TmBatchBar sessions={tm.sessions} current={tm.active?.id ?? null} onOpen={id => { tm.open(id); setStage("tm"); }} xml={tmXmlActions} />
@@ -660,7 +664,7 @@ export default function GenerationSection() {
             <div className="flex items-end gap-3">
               <div className="min-w-0 flex-1">
                   <label htmlFor="tm-feature" className={LABEL_CLS}>
-                    {reqSource === "tasks" ? "Название фичи · общее" : "Название фичи"} {reqSource !== "tasks" && <span className="text-red-400">*</span>}
+                    {reqSource === "tasks" ? "Фича · общая" : "Фича"} {reqSource !== "tasks" && <span className="text-red-400">*</span>}
                   </label>
                   <input
                     id="tm-feature"
@@ -675,12 +679,22 @@ export default function GenerationSection() {
                         : "border-border-main focus:ring-primary/30 focus:border-primary/40"}`}
                   />
               </div>
-              <div className="w-44 flex-shrink-0">
-                <label htmlFor="tm-target-range" className={LABEL_CLS} title="Модель держит размер карты сценариев в этом диапазоне">
-                  Целевое число кейсов
+              <div className="flex-shrink-0">
+                <label htmlFor="tm-target-range" className={LABEL_CLS} title="Модель держит размер карты сценариев около этого числа. Пусто — решает сама">
+                  <span className="normal-case">n</span> кейсов
                 </label>
-                <input id="tm-target-range" value={targetRange} onChange={e => setTargetRange(e.target.value)} maxLength={40}
-                  placeholder="Например: 15–20" className={INPUT_CLS} />
+                {/* Счётчик: −/+ шагают по одному, число можно вписать руками; пусто — «авто» */}
+                <div className="flex h-[38px] items-center rounded-lg border border-border-main bg-[var(--color-input-bg)]">
+                  <button type="button" aria-label="Меньше кейсов" disabled={!targetRange}
+                    onClick={() => setTargetRange(v => (Number(v) > 1 ? String(Number(v) - 1) : ""))}
+                    className="flex h-full w-8 items-center justify-center text-text-muted hover:text-primary disabled:opacity-40"><Minus className="h-3.5 w-3.5" /></button>
+                  <input id="tm-target-range" inputMode="numeric" value={targetRange} placeholder="авто"
+                    onChange={e => setTargetRange(e.target.value.replace(/\D/g, "").replace(/^0+/, "").slice(0, 3))}
+                    className="w-11 bg-transparent text-center text-sm tabular-nums text-text-main placeholder:text-text-muted/60 focus:outline-none" />
+                  <button type="button" aria-label="Больше кейсов" disabled={Number(targetRange) >= 999}
+                    onClick={() => setTargetRange(v => String(v ? Number(v) + 1 : 10))}
+                    className="flex h-full w-8 items-center justify-center text-text-muted hover:text-primary disabled:opacity-40"><Plus className="h-3.5 w-3.5" /></button>
+                </div>
               </div>
               <div className="flex-shrink-0">
                 <p className={LABEL_CLS}>Платформы</p>
@@ -693,7 +707,7 @@ export default function GenerationSection() {
               </div>
             </div>
             <p className="text-xs text-text-muted mt-1.5">
-              Имя кейса: <code className="bg-bg-subtle px-1 py-0.5 rounded text-[11px]">[{platforms === "W и M" ? "W/M" : platforms}][{featureName.trim() || "Фича"}] Группа проверок. Описание</code>
+              Имя кейса: <code className="bg-bg-subtle px-1 py-0.5 rounded text-[11px]">[{platforms === "W и M" ? "W/M" : platforms}][{featureName.trim() || "Фича"}] Группа проверок.</code>
               {reqSource === "tasks" && " · своё название у задачи (в списке ниже) заменяет общее"}
             </p>
             {featureTouched && (reqSource === "tasks" ? tasksNoFeature > 0 : !featureName.trim()) && (
@@ -703,12 +717,22 @@ export default function GenerationSection() {
                   : "Укажите название фичи — оно нужно для имён кейсов"}
               </p>
             )}
-            <div className="mt-1 flex items-center gap-3">
-              <p className="text-[11px] text-text-muted">W — веб и бэкенд, M — мобильное приложение</p>
-              <button type="button" onClick={() => setKeOpen(true)} className="ml-auto text-xs text-primary hover:underline"
-                title="Таблица «КЭ — сервисы», которую видит модель: посмотреть и дописать свои КЭ">Справочник КЭ</button>
+            <div className="mt-3">
+              <label className={LABEL_CLS}>КЭ</label>
+              <div className="flex items-center gap-2">
+                <Select searchable className="min-w-0 flex-1" aria-label="КЭ фичи" searchPlaceholder="Название или код КЭ"
+                  value={ke} onChange={setKe}>
+                  <option value="">Не выбрана — модель подберёт по таблице сервисов</option>
+                  {keRows.map(r => <option key={r.title} value={r.title}>{r.title}</option>)}
+                </Select>
+                <button type="button" onClick={() => setKeOpen(true)} aria-label="Справочник КЭ: добавить КЭ"
+                  title="Справочник «КЭ — сервисы»: посмотреть и добавить свою КЭ"
+                  className="flex h-[38px] w-[38px] flex-shrink-0 items-center justify-center rounded-lg border border-border-main text-text-muted hover:text-primary hover:bg-bg-subtle">
+                  <Settings className="h-4 w-4" />
+                </button>
+              </div>
             </div>
-            <KeServicesModal open={keOpen} onClose={() => setKeOpen(false)} />
+            <KeServicesModal open={keOpen} onClose={() => { setKeOpen(false); loadKe(); }} />
           </div>
 
           {/* Требование: свободный ввод, документы «Данных» или задачи списка Jira tool */}
@@ -752,15 +776,7 @@ export default function GenerationSection() {
 
             {reqSource === "tasks" && (
               <div className="space-y-2">
-                <div className="flex items-center gap-3">
-                  <p className="min-w-0 flex-1 text-xs text-text-muted">
-                    Выберите список Jira tool и задачи. Требования возьмутся из «Данных», место в дереве — из папки требований; у каждой задачи свой план и своё утверждение.
-                  </p>
-                  <button type="button" onClick={() => setPickerOpen(true)}
-                    className="flex-shrink-0 flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border-main text-sm text-text-main hover:bg-bg-subtle">
-                    <ListChecks className="w-4 h-4" /> {taskDrafts.length ? "Изменить" : "Выбрать задачи"}
-                  </button>
-                </div>
+                <TaskPicker picked={taskDrafts} feature={featureName} onPick={pickTasks} />
                 {taskDrafts.length > 0 && <TaskDrafts tasks={taskDrafts} common={featureName.trim()} onChange={setTaskDrafts}
                   available={dataDocs.map(d => ({ id: d.id, name: d.name, feature: d.feature, text: d.text || d.qa_doc,
                     dataPath: dataFolderPath(dataFolders, d.folder_id), version: d.version ?? 1, versions: d.versions, releases: d.release_pages }))} />}

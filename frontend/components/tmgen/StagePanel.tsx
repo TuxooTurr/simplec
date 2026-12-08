@@ -487,7 +487,7 @@ export default function StagePanel({ session: s, onOpenCases, xml }: { session: 
         <div className="space-y-2 rounded-xl border border-emerald-500/40 bg-emerald-500/5 p-4">
           <div className="flex flex-wrap items-center gap-3">
             <CheckCircle2 className="h-6 w-6 flex-shrink-0 text-emerald-500" />
-            <div className="min-w-0 flex-1">
+            <div className="min-w-0 flex-1 basis-56">
               <p className="text-sm font-semibold text-text-main">Набор принят: кейсов {s.cases.length}</p>
               <p className="text-xs text-text-muted">XML собран из кейсов: папки, АС, метки и крит уже в нём. «В Zephyr» сначала покажет, куда лягут кейсы{s.task ? ", и создаст прогон задачи" : ""}.</p>
             </div>

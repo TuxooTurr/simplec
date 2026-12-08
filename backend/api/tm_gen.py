@@ -560,6 +560,7 @@ class StartBody(BaseModel):
     microservices: list[str] = Field(default_factory=list, max_length=30)
     batch: str = ""                      # очередь по задачам — общая метка
     target_range: str = Field(default="", max_length=200)   # «Целевое число кейсов», например «15–20»
+    ke: str = Field(default="", max_length=200)             # КЭ фичи из справочника, например «Инцидент ИТ [CI04663751]»
 
 
 def _target_range(value: str) -> str:
@@ -574,6 +575,18 @@ def _target_range(value: str) -> str:
     if len(text) > 40:
         raise HTTPException(status_code=422, detail="Целевое число кейсов — не длиннее 40 символов, например «15–20»")
     return text
+
+
+def _ke_choice(value: str) -> str:
+    """КЭ фичи из выпадающего списка формы: одна строка без переводов строк, проверенная prompt_guard."""
+    from agents.prompt_guard import sanitize_input
+    text = " ".join((value or "").split())
+    if not text:
+        return ""
+    checked = sanitize_input(text)
+    if checked.get("blocked"):
+        raise HTTPException(status_code=422, detail="КЭ не прошла проверку безопасности")
+    return " ".join(str(checked.get("text") or "").split())[:200]
 
 
 @router.post("/api/tm/sessions")
@@ -604,9 +617,15 @@ async def start(body: StartBody, user=Depends(require_user)) -> dict:
     if req.get("blocked"):
         raise HTTPException(status_code=422, detail="Входные данные не прошли проверку безопасности")
     target_range = _target_range(body.target_range)
+    ke = _ke_choice(body.ke)
+    if ke:
+        # Выбранная КЭ идёт в текст требования: её видят все этапы (план, кейсы, арбитр) без отдельных параметров.
+        req["text"] = (f"{req['text'].rstrip()}\n\n=== КЭ ФИЧИ (выбрал пользователь) ===\n"
+                       f"Основная КЭ кейсов: {ke}. АС и сервисы бери из её строки приложения Б; другую КЭ ставь, "
+                       f"только если требование прямо относит проверку к другому сервису.\n")
     s = _store().create_session({"requirement": req["text"], "feature": sanitize_input(feature)["text"].strip(),
                                  "depth": "tm", "provider": body.provider, "platform": body.platforms})
-    s = _upd(s["id"], kind="tm", status="studying", target_range=target_range, digest=None, digest_draft=None,
+    s = _upd(s["id"], kind="tm", status="studying", target_range=target_range, ke=ke, digest=None, digest_draft=None,
              platforms=body.platforms if body.platforms in ("W", "M", "W и M") else "W",
              source=body.source, place=place or ([p.strip() for p in body.place if p.strip()] if not docs else []),
              base_requirement=req["text"], source_owner=user["login"],

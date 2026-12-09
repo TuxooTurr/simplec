@@ -8,15 +8,19 @@
   • файлы data/*.json — все, что есть (новые хранилища попадают в выгрузку сами, без правки этого модуля);
   • таблицы БД — настройки (metrics_settings), Метрики ОД, журнал генераций;
   • рисунки документов «Данных» (data/requirement_assets) — содержимым в base64, раздел «Данные»;
-  • браузерные данные (localStorage) кладёт в файл фронт — бэкенд их не видит.
+  • файлы подпапок data/ (server["dirs"]): сценарии, прогоны и вход «Проверки UI», JDBC-драйверы, вложения ТМ,
+    журнал анализа логов; сертификаты и ключи настроек (settings_files, gigachat_certs) — только в полной копии;
+  • браузерные данные (localStorage: списки Jira tool, история генераций…) кладёт в файл фронт — бэкенд их не видит.
 Эталоны RAG (ChromaDB) упразднены: ключ server["etalons"] из старых копий при восстановлении пропускается.
-Не входят: кэши, которые собираются заново (индекс Zephyr), JAR-драйверы JDBC, сертификаты и ключи.
+Не входят: кэши, которые собираются заново (индекс Zephyr), снимки data/backups и ключ шифрования.
 
-Секреты (токены, пароли, ключи API) в файл не попадают: значение заменяется меткой REDACTED. Исключение по выбору
-пользователя (db_passwords=true): пароли подключений к БД «Тестовых данных» — тестовые стенды, их удобнее переносить
-вместе с подключениями; в файле они открытым текстом, отметка — "dbPasswords": "included". При восстановлении
-на месте метки остаётся то, что уже сохранено на этом Shark (пароль подключения с тем же id, токен Jira…);
-нечего оставить — поле пустое, его вводят заново.
+Полная копия (secrets=true, по умолчанию в окне — решение владельца 09.12.2026): пароли, токены, ключи API,
+пароли подключений к БД — в файле открытым текстом. Поля, зашифрованные ключом установки (…_enc: вход «Проверки UI»,
+PVS, Эфир, Pixso), выгружаются расшифрованными с меткой PLAIN и при восстановлении шифруются ключом новой
+установки. Пути внутри данных к старой папке data/ переписываются на текущую.
+Без полной копии секреты заменяются меткой REDACTED; db_passwords=true оставляет только пароли подключений к БД.
+При восстановлении на месте метки остаётся то, что уже сохранено на этом Shark (пароль подключения с тем же id,
+токен Jira…); нечего оставить — поле пустое, его вводят заново.
 
 При загрузке выбирается режим. По умолчанию merge дописывает недостающее, сохраняя существующие значения;
 replace заменяет представленные в копии файлы/таблицы и значения ключей настроек. Отсутствующие хранилища
@@ -27,7 +31,7 @@ replace заменяет представленные в копии файлы/�
 
 Эндпоинты:
   GET  /api/backup/sections         — разделы и что в них есть сейчас
-  GET  /api/backup/export?scope=…&db_passwords=… — выгрузка: all или id раздела (generation, bugs, …)
+  GET  /api/backup/export?scope=…&secrets=…&db_passwords=… — выгрузка: all или id раздела (generation, bugs, …)
   POST /api/backup/import           — восстановление: {backup, sections?: [id…], mode?: "merge" | "replace"}
 """
 
@@ -79,6 +83,7 @@ SECTIONS: dict[str, str] = {
     "etalons": "Данные",
     "model_bench": "Тестирование моделей LLM",
     "aqa": "Трекинг AQA",
+    "ui_check": "Проверка UI",
     "auto_model": "Автотесты",
     "settings": "Настройки и общее",
 }
@@ -142,6 +147,211 @@ def redact(value: Any, keep: frozenset[str] = frozenset()) -> Any:
 DB_CONNECTIONS_FILE = "testdata_connections.json"
 _DB_PASSWORD_KEEP = frozenset({"password"})
 
+# ── Полная копия: секреты и файлы подпапок ───────────────────────────────────
+# secrets=true (решение владельца 09.12.2026: «копия должна хранить всё — пароли БД, корзины, файлы, списки Jira»):
+# секреты остаются в файле. Зашифрованные поля (…_enc, ключ шифрования вне копии) выгружаются расшифрованными
+# с меткой PLAIN и при восстановлении шифруются ключом этой установки — пароль переезжает на новую машину
+# без переноса ключа. Сам ключ шифрования в копию не входит.
+PLAIN = "__SHARK_PLAIN__:"
+
+
+def _is_enc(name: str) -> bool:
+    n = name.lower()
+    return n.endswith("_enc") or n.startswith("pixso_token:")
+
+
+def _plain(v: str) -> str:
+    try:
+        from webconnect.secrets import decrypt
+        return PLAIN + decrypt(v)
+    except Exception:     # noqa: BLE001 — нет ключа или чужой шифр: оставляем как есть, на новой машине введут заново
+        return v
+
+
+def open_secrets(value: Any) -> Any:
+    """Зашифрованные поля → переносимый открытый вид с меткой PLAIN."""
+    if isinstance(value, dict):
+        return {k: (_plain(v) if _is_enc(k) and isinstance(v, str) and v and not v.startswith(PLAIN) else open_secrets(v))
+                for k, v in value.items()}
+    if isinstance(value, list):
+        return [open_secrets(v) for v in value]
+    return value
+
+
+def seal(value: Any, old_dir: str = "") -> Any:
+    """При восстановлении: метка PLAIN → шифр ключом этой установки; пути старой папки данных → эта папка."""
+    if isinstance(value, str):
+        if value.startswith(PLAIN):
+            from webconnect.secrets import encrypt
+            return encrypt(value[len(PLAIN):])
+        if old_dir and value.startswith(old_dir) and old_dir != str(DATA_DIR):
+            return str(DATA_DIR) + value[len(old_dir):]
+        return value
+    if isinstance(value, dict):
+        return {k: seal(v, old_dir) for k, v in value.items()}
+    if isinstance(value, list):
+        return [seal(v, old_dir) for v in value]
+    return value
+
+
+def _seal_setting(value: Optional[str], old_dir: str) -> Optional[str]:
+    if not isinstance(value, str) or not value:
+        return value
+    if value.startswith(PLAIN) or (old_dir and value.startswith(old_dir)):
+        return seal(value, old_dir)
+    if PLAIN not in value and not (old_dir and old_dir in value):
+        return value
+    try:
+        parsed = json.loads(value)
+    except ValueError:
+        return value
+    return json.dumps(seal(parsed, old_dir), ensure_ascii=False) if isinstance(parsed, (dict, list)) else value
+
+
+# Подпапки DATA_DIR и не-JSON файлы в корне — содержимым в base64 (server["dirs"]: папка → {путь: base64}).
+# Не входят: кэш индекса Zephyr (собирается заново), снимки перед восстановлением, рисунки «Данных» (свой ключ assets).
+SKIP_DIRS = {"backups", "zephyr_index", "requirement_assets"}
+SECRET_DIRS = {"settings_files", "gigachat_certs"}        # ключи и сертификаты — только в полной копии
+DIR_SECTION: dict[str, str] = {
+    "ui_check": "ui_check", "jdbc_drivers": "test_data", "tm_attachments": "generation",
+    "webconnect_recordings": "logs", "settings_files": "settings", "gigachat_certs": "settings",
+}
+ROOT_DIR = "."                                              # не-JSON файлы корня DATA_DIR
+ROOT_FILE_SECTION: dict[str, str] = {"log_analysis_audit.sqlite3": "logs"}
+MAX_DIR_FILE = 50 * 1024 * 1024
+_DIR_NAME = re.compile(r"^[\w.-]+$")
+
+
+def _root_file_ok(p: Path) -> bool:
+    n = p.name
+    return (p.is_file() and not n.startswith(".") and not n.endswith((".json", ".tmp")) and not n.startswith("shark_mock.db")
+            and not n.endswith(("-wal", "-shm", "-journal")))
+
+
+def dir_section(top: str, rel: str = "") -> str:
+    return ROOT_FILE_SECTION.get(rel, "settings") if top == ROOT_DIR else DIR_SECTION.get(top, "settings")
+
+
+def _file_bytes(p: Path) -> bytes:
+    if p.suffix in (".sqlite3", ".sqlite", ".db"):
+        # База может быть открыта — копия через backup API, а не чтением байтов на середине записи.
+        import sqlite3
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            dst = Path(tmp) / "copy.db"
+            src = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+            try:
+                out = sqlite3.connect(dst)
+                with out:
+                    src.backup(out)
+                out.close()
+            finally:
+                src.close()
+            return dst.read_bytes()
+    return p.read_bytes()
+
+
+def _json_file(raw: bytes, secrets: bool) -> bytes:
+    """JSON внутри подпапок (auth.json «Проверки UI», сценарии) — те же правила секретов, что у data/*.json."""
+    try:
+        value = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        return raw
+    value = open_secrets(value) if secrets else redact(value)
+    return json.dumps(value, ensure_ascii=False, indent=1).encode("utf-8")
+
+
+def _dirs_dump(scope: str, secrets: bool, skipped: list[str]) -> dict[str, dict[str, str]]:
+    import base64
+    out: dict[str, dict[str, str]] = {}
+
+    def put(top: str, rel: str, p: Path) -> None:
+        try:
+            if p.stat().st_size > MAX_DIR_FILE:
+                skipped.append(f"{top}/{rel}: больше {MAX_DIR_FILE // 2**20} МБ")
+                return
+            raw = _file_bytes(p)
+            if p.suffix == ".json":
+                raw = _json_file(raw, secrets)
+            out.setdefault(top, {})[rel] = base64.b64encode(raw).decode("ascii")
+        except (OSError, ValueError) as e:
+            skipped.append(f"{top}/{rel}: {e}"[:200])
+
+    if not DATA_DIR.is_dir():
+        return out
+    for d in sorted(DATA_DIR.iterdir()):
+        if d.is_dir():
+            if d.name in SKIP_DIRS or d.name.startswith(".") or not _DIR_NAME.match(d.name):
+                continue
+            if d.name in SECRET_DIRS and not secrets:
+                continue
+            if not _wanted(dir_section(d.name), scope):
+                continue
+            for p in sorted(d.rglob("*")):
+                if p.is_file() and not p.is_symlink() and not p.name.endswith(".tmp"):
+                    put(d.name, p.relative_to(d).as_posix(), p)
+        elif _root_file_ok(d) and _wanted(dir_section(ROOT_DIR, d.name), scope):
+            put(ROOT_DIR, d.name, d)
+    return out
+
+
+def _dir_target(top: str, rel: str) -> Optional[Path]:
+    """Куда писать файл из копии; None — путь недопустим (выход из папки, скрытые и служебные имена)."""
+    from pathlib import PurePosixPath
+    if top != ROOT_DIR and (not _DIR_NAME.match(top) or top.startswith(".") or top in SKIP_DIRS):
+        return None
+    parts = PurePosixPath(rel).parts
+    if not parts or rel.startswith("/") or any(x in ("", ".", "..") or x.startswith(".") for x in parts):
+        return None
+    if top == ROOT_DIR and (len(parts) != 1 or not _root_file_ok_name(parts[0])):
+        return None
+    base = DATA_DIR if top == ROOT_DIR else DATA_DIR / top
+    dest = (base / Path(*parts)).resolve()
+    return dest if str(dest).startswith(str(base.resolve()) + os.sep) else None
+
+
+def _root_file_ok_name(n: str) -> bool:
+    return not n.endswith((".json", ".tmp")) and not n.startswith("shark_mock.db")
+
+
+def _restore_dirs(dirs: dict, take, mode: str, old_dir: str, done: dict, errors: list[str]) -> None:
+    import base64
+    for top, items in dirs.items():
+        if not isinstance(items, dict):
+            errors.append(f"{top}: некорректный раздел копии")
+            continue
+        written = 0
+        for rel, b64 in items.items():
+            if not take(dir_section(top, rel)):
+                continue
+            dest = _dir_target(top, rel)
+            if dest is None:
+                errors.append(f"{top}/{rel}: недопустимый путь")
+                continue
+            try:
+                raw = base64.b64decode(b64, validate=True)
+                if dest.suffix == ".json":
+                    incoming = seal(json.loads(raw.decode("utf-8")), old_dir)
+                    old = _read_json(dest) if dest.exists() else None
+                    value = unredact(incoming, old)
+                    if mode == "merge" and old is not None:
+                        value = merge_missing(old, value)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    _write_json(dest, value)
+                else:
+                    if mode == "merge" and dest.exists():
+                        continue
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(raw)
+                if top in SECRET_DIRS:
+                    os.chmod(dest, 0o600)
+                    os.chmod(dest.parent, 0o700)
+                written += 1
+            except (ValueError, OSError, TypeError) as e:
+                errors.append(f"{top}/{rel}: {e}"[:200])
+        if written:
+            done["dirs"].append(f"{'корень данных' if top == ROOT_DIR else top + '/'} ({written})")
+
 
 def _item_key(x: Any) -> Optional[str]:
     if isinstance(x, dict):
@@ -183,6 +393,18 @@ def _redact_setting(key: str, value: Optional[str]) -> Optional[str]:
     except (TypeError, ValueError):
         return value
     return json.dumps(redact(parsed), ensure_ascii=False) if isinstance(parsed, (dict, list)) else value
+
+
+def _open_setting(key: str, value: Optional[str]) -> Optional[str]:
+    if not isinstance(value, str) or not value:
+        return value
+    if _is_enc(key):
+        return _plain(value)
+    try:
+        parsed = json.loads(value)
+    except ValueError:
+        return value
+    return json.dumps(open_secrets(parsed), ensure_ascii=False) if isinstance(parsed, (dict, list)) else value
 
 
 def _unredact_setting(new: Optional[str], old: Optional[str]) -> Optional[str]:
@@ -233,12 +455,15 @@ def _assets_dump() -> dict[str, str]:
             for p in sorted(folder.iterdir()) if p.is_file() and _ASSET_NAME.match(p.name)}
 
 
-def collect(db: Session, scope: str = "all", secrets: bool = False, db_passwords: bool = False) -> dict:
-    """Данные сервера для выгрузки. secrets=True — только для локального снимка перед восстановлением.
-    db_passwords=True — пароли подключений к БД «Тестовых данных» остаются в файле (выбор пользователя)."""
+def collect(db: Session, scope: str = "all", secrets: bool = False, db_passwords: bool = False,
+            portable: bool = False) -> dict:
+    """Данные сервера для выгрузки. secrets=True — только для локального снимка перед восстановлением (как есть).
+    portable=True — полная копия: секреты в файле, зашифрованные поля расшифрованы для переноса (метка PLAIN),
+    плюс файлы подпапок данных (сценарии и вход «Проверки UI», JDBC-драйверы, вложения ТМ, сертификаты настроек).
+    db_passwords=True — только пароли подключений к БД «Тестовых данных» (прежний выбор)."""
     if scope != "all" and scope not in SECTIONS:
         raise HTTPException(422, f"Неизвестный раздел: {scope}")
-    clean = (lambda v: v) if secrets else redact
+    clean = (lambda v: v) if secrets else open_secrets if portable else redact
     files: dict[str, Any] = {}
     skipped: list[str] = []
     for p in _data_files():
@@ -260,7 +485,9 @@ def collect(db: Session, scope: str = "all", secrets: bool = False, db_passwords
         if name == SETTINGS_TABLE:
             rows = [_row(table, r) for r in db.execute(table.select()).fetchall()]
             rows = [r for r in rows if _wanted(setting_section(r["key"]), scope)]
-            if not secrets:
+            if portable:
+                rows = [{**r, "value": _open_setting(r["key"], r["value"])} for r in rows]
+            elif not secrets:
                 rows = [{**r, "value": _redact_setting(r["key"], r["value"])} for r in rows]
             if rows:
                 tables[name] = rows
@@ -271,7 +498,11 @@ def collect(db: Session, scope: str = "all", secrets: bool = False, db_passwords
         assets = _assets_dump()
         if assets:
             out["assets"] = assets
-    return {**out, "skipped": skipped}
+    if not secrets:
+        dirs = _dirs_dump(scope, portable, skipped)
+        if dirs:
+            out["dirs"] = dirs
+    return {**out, "dataDir": str(DATA_DIR), "skipped": skipped}
 
 
 def summary(server: dict) -> list[dict]:
@@ -298,6 +529,15 @@ def summary(server: dict) -> list[dict]:
             at(TABLE_SECTION.get(name, "settings"))["tables"].append(f"{name} ({len(rows)})")
     if server.get("assets"):
         at(ETALONS)["assets"] = len(server["assets"])
+    for top, items in (server.get("dirs") or {}).items():
+        if not isinstance(items, dict):
+            continue
+        per: dict[str, int] = {}
+        for rel in items:
+            sec = dir_section(top, rel)
+            per[sec] = per.get(sec, 0) + 1
+        for sec, n in per.items():
+            at(sec)["files"].append(f"{'корень данных' if top == ROOT_DIR else top + '/'} ({n})")
     return [acc[s] for s in SECTIONS if s in acc]
 
 
@@ -548,10 +788,11 @@ def restore(db: Session, server: dict, sections: Optional[set[str]] = None, mode
     """Restore represented stores: add missing records by default, or explicitly replace them."""
     if mode not in ('merge', 'replace'): raise ValueError('Неизвестный режим восстановления.')
     take = (lambda s: sections is None or s in sections)
-    done: dict[str, list[str]] = {"files": [], "tables": [], "settings": [], "assets": []}
+    done: dict[str, list[str]] = {"files": [], "tables": [], "settings": [], "assets": [], "dirs": []}
     errors: list[str] = []
+    old_dir = str(server.get("dataDir") or "")
 
-    files = server.get("files") or {}
+    files = {k: seal(v, old_dir) for k, v in (server.get("files") or {}).items()}
     if mode == 'merge' and take(ETALONS) and any(n in files for n in MERGED_FILES):
         _restore_requirements(files, done, errors)
 
@@ -591,6 +832,7 @@ def restore(db: Session, server: dict, sections: Optional[set[str]] = None, mode
                         continue
                     vals = _parse_dt(table, r)
                     vals.pop('id', None)
+                    vals["value"] = _seal_setting(vals.get("value"), old_dir)
                     vals["value"] = _merge_setting(vals.get("value"), current[r['key']]) if mode == 'merge' and r['key'] in current else _unredact_setting(vals.get("value"), current.get(r["key"]))
                     if r["key"] in current:
                         db.execute(table.update().where(table.c.key == r["key"]).values(**vals))
@@ -637,6 +879,9 @@ def restore(db: Session, server: dict, sections: Optional[set[str]] = None, mode
             except (ValueError, OSError) as e:
                 errors.append(f"рисунок {name}: {e}"[:200])
 
+    if isinstance(server.get("dirs"), dict):
+        _restore_dirs(server["dirs"], take, mode, old_dir, done, errors)
+
     # server["etalons"] из старых копий (эталоны RAG) намеренно не восстанавливается: функция упразднена.
     return {"restored": done, "errors": errors}
 
@@ -649,12 +894,12 @@ def sections() -> dict:
 
 
 @router.get("/api/backup/export")
-def export(scope: str = "all", db_passwords: bool = False, db: Session = Depends(get_db)) -> dict:
-    server = collect(db, scope, db_passwords=db_passwords)
+def export(scope: str = "all", secrets: bool = False, db_passwords: bool = False, db: Session = Depends(get_db)) -> dict:
+    server = collect(db, scope, db_passwords=db_passwords and not secrets, portable=secrets)
     out = {"format": FORMAT, "version": VERSION, "createdAt": datetime.now().isoformat(timespec="seconds"),
            "scope": scope, "scopeTitle": "Все разделы" if scope == "all" else SECTIONS[scope],
-           "secrets": "excluded", "server": server, "summary": summary(server)}
-    if db_passwords and DB_CONNECTIONS_FILE in server["files"]:
+           "secrets": "included" if secrets else "excluded", "server": server, "summary": summary(server)}
+    if (db_passwords or secrets) and DB_CONNECTIONS_FILE in server["files"]:
         out["dbPasswords"] = "included"
     return out
 
@@ -689,6 +934,6 @@ def _check(backup: dict) -> dict:
     server = backup.get("server")
     if not isinstance(server, dict):
         raise HTTPException(422, "В копии нет данных сервера")
-    for key in ('files', 'tables', 'assets'):
+    for key in ('files', 'tables', 'assets', 'dirs'):
         if key in server and not isinstance(server[key], dict): raise HTTPException(422, f'Некорректный раздел копии: {key}.')
     return server

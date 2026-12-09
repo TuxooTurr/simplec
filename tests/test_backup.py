@@ -384,3 +384,82 @@ def test_каждое_хранилище_привязано_к_разделу_к
         for f in (root / folder).glob("*.py"):
             found |= set(re.findall(r'DATA_DIR\s*/\s*"([\w.-]+\.json)"', f.read_text("utf-8")))
     assert found - set(bk.FILE_SECTION) - _SETTINGS_STORES == set()
+
+
+# ── Полная копия: секреты, зашифрованные поля, файлы подпапок (09.12.2026) ─────
+
+@pytest.fixture
+def two_keys(monkeypatch):
+    """Ключ шифрования «старой» установки и «новой»: копия должна переносить пароль без переноса ключа."""
+    from cryptography.fernet import Fernet
+    old, new = Fernet.generate_key().decode(), Fernet.generate_key().decode()
+    monkeypatch.setenv("SIMPLETEST_SECRET_KEY", old)
+    return lambda: monkeypatch.setenv("SIMPLETEST_SECRET_KEY", new)
+
+
+def test_полная_копия_переносит_все_секреты_и_файлы_на_новую_установку(env, two_keys, tmp_path, monkeypatch):
+    from webconnect.secrets import decrypt, encrypt
+    db, data = env
+    (data / "pvs_credentials.json").write_text(json.dumps({"login": "u", "password_enc": encrypt("pvs-pass")}), "utf-8")
+    ui = data / "ui_check"
+    (ui / "scenarios").mkdir(parents=True)
+    (ui / "auth.json").write_text(json.dumps({"mode": "cert", "cert_path": str(data / "settings_files" / "ui.p12"),
+                                              "cert_password_enc": encrypt("cert-pass")}), "utf-8")
+    (ui / "scenarios" / "s1.json").write_text(json.dumps({"id": "s1", "name": "Вход"}, ensure_ascii=False), "utf-8")
+    (data / "settings_files").mkdir()
+    (data / "settings_files" / "ui.p12").write_bytes(b"\x00P12")
+    (data / "jdbc_drivers").mkdir()
+    (data / "jdbc_drivers" / "pg.jar").write_bytes(b"JAR")
+    (data / "zephyr_index").mkdir()
+    (data / "zephyr_index" / "idx.bin").write_bytes(b"cache")
+
+    b = bk.export("all", secrets=True, db=db)
+    text = json.dumps(b, ensure_ascii=False)
+    assert b["secrets"] == "included" and b["dbPasswords"] == "included"
+    assert "s3cret" in text and "PAT-123" in text and "gsk_1" in text          # открытые секреты — как есть
+    assert b["server"]["files"]["pvs_credentials.json"]["password_enc"] == bk.PLAIN + "pvs-pass"
+    dirs = b["server"]["dirs"]
+    assert set(dirs) == {"ui_check", "settings_files", "jdbc_drivers"}         # кэш индекса Zephyr не входит
+    assert {"auth.json", "scenarios/s1.json"} <= set(dirs["ui_check"])
+    assert any(s["id"] == "ui_check" for s in b["summary"])
+
+    # Новая установка: другая папка данных и другой ключ шифрования.
+    new = tmp_path / "new_data"
+    new.mkdir()
+    monkeypatch.setattr(bk, "DATA_DIR", new)
+    monkeypatch.setattr(bk, "BACKUPS_DIR", new / "backups")
+    two_keys()
+    res = bk.restore(db, b["server"])
+    assert not res["errors"], res["errors"]
+    pvs = json.loads((new / "pvs_credentials.json").read_text("utf-8"))
+    assert decrypt(pvs["password_enc"]) == "pvs-pass"                           # зашифрован ключом новой установки
+    auth = json.loads((new / "ui_check" / "auth.json").read_text("utf-8"))
+    assert decrypt(auth["cert_password_enc"]) == "cert-pass"
+    assert auth["cert_path"] == str(new / "settings_files" / "ui.p12")          # путь переписан на новую папку
+    assert (new / "settings_files" / "ui.p12").read_bytes() == b"\x00P12"
+    assert (new / "jdbc_drivers" / "pg.jar").read_bytes() == b"JAR"
+    assert json.loads((new / "testdata_connections.json").read_text("utf-8"))[0]["password"] == "s3cret"
+
+
+def test_копия_без_секретов_не_берёт_ключи_и_прячет_пароли_в_подпапках(env, two_keys):
+    from webconnect.secrets import encrypt
+    db, data = env
+    (data / "ui_check").mkdir()
+    (data / "ui_check" / "auth.json").write_text(json.dumps({"password_enc": encrypt("p")}), "utf-8")
+    (data / "settings_files").mkdir()
+    (data / "settings_files" / "k.key").write_bytes(b"KEY")
+    b = bk.export("all", db=db)
+    dirs = b["server"]["dirs"]
+    assert "settings_files" not in dirs
+    import base64
+    assert json.loads(base64.b64decode(dirs["ui_check"]["auth.json"]))["password_enc"] == bk.REDACTED
+
+
+def test_файлы_из_копии_не_выходят_за_папку_данных(env):
+    db, data = env
+    import base64
+    payload = base64.b64encode(b"x").decode()
+    res = bk.restore(db, {"dirs": {"ui_check": {"../../evil.txt": payload, "/abs.txt": payload},
+                                   "..": {"a.txt": payload}, ".": {"people.json": payload}}})
+    assert len(res["errors"]) == 4 and not res["restored"]["dirs"]
+    assert not (data.parent / "evil.txt").exists()

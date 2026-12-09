@@ -31,7 +31,7 @@ export default function BackupModal({ open, onClose, section, file }: {
  * Резервная копия: выгрузить данные раздела или всех разделов в .json и восстановить из файла.
  * Восстановление показывает, что есть в файле по разделам, и заменяет только отмеченные.
  */
-const DB_PASSWORDS_KEY = "st_backup_db_passwords";
+const SECRETS_KEY = "st_backup_secrets";
 
 export function BackupPanel({ section, file: file0 }: { section: string; file?: File | null }) {
   const [scope, setScope] = useState<"section" | "all">("all");
@@ -41,15 +41,14 @@ export function BackupPanel({ section, file: file0 }: { section: string; file?: 
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [done, setDone] = useState<RestoreResult | null>(null);
   const [mode, setMode] = useState<RestoreMode>("merge");
-  // Пароли подключений к БД «Тестовых данных» — тестовые стенды; выбор запоминается в этом браузере
-  const [dbPasswords, setDbPasswords] = useState(() => {
-    try { return localStorage.getItem(DB_PASSWORDS_KEY) !== "0"; } catch { return true; }
+  // Полная копия с паролями, токенами и ключами — по умолчанию (решение владельца 09.12.2026); выбор запоминается в браузере
+  const [secrets, setSecrets] = useState(() => {
+    try { return localStorage.getItem(SECRETS_KEY) !== "0"; } catch { return true; }
   });
-  const toggleDbPasswords = (v: boolean) => {
-    setDbPasswords(v);
-    try { localStorage.setItem(DB_PASSWORDS_KEY, v ? "1" : "0"); } catch { /* ignore */ }
+  const toggleSecrets = (v: boolean) => {
+    setSecrets(v);
+    try { localStorage.setItem(SECRETS_KEY, v ? "1" : "0"); } catch { /* ignore */ }
   };
-  const withDb = scope === "all" || section === "test_data";
   const modeId = useId();
   const input = useRef<HTMLInputElement>(null);
 
@@ -60,7 +59,7 @@ export function BackupPanel({ section, file: file0 }: { section: string; file?: 
   const doExport = async () => {
     setBusy(true); setNote(null);
     try {
-      const b = await makeBackup(scope === "all" ? "all" : section, withDb && dbPasswords);
+      const b = await makeBackup(scope === "all" ? "all" : section, secrets);
       const name = downloadBackup(b);
       const parts = b.summary.length + (Object.keys(b.browser?.localStorage ?? {}).length ? " + данные браузера" : "");
       const skipped = (b.server.skipped as string[] | undefined) ?? [];
@@ -112,18 +111,18 @@ export function BackupPanel({ section, file: file0 }: { section: string; file?: 
               Только «{sectionTitle(section)}»
             </label>
           </div>
-          {withDb && (
-            <label className="flex items-start gap-2 cursor-pointer text-text-main">
-              <input type="checkbox" className="mt-1" checked={dbPasswords} onChange={(e) => toggleDbPasswords(e.target.checked)} />
-              <span>Пароли подключений к БД («Тестовые данные»)
-                <span className="block text-xs text-text-muted">в файле открытым текстом — для тестовых стендов; не передавайте такой файл посторонним</span>
-              </span>
-            </label>
-          )}
+          <label className="flex items-start gap-2 cursor-pointer text-text-main">
+            <input type="checkbox" className="mt-1" checked={secrets} onChange={(e) => toggleSecrets(e.target.checked)} />
+            <span>С паролями, токенами и ключами
+              <span className="block text-xs text-text-muted">пароли БД, входы и сертификаты «Проверки UI», токены подключений — в файле открытым текстом; храните файл как пароль и не передавайте посторонним</span>
+            </span>
+          </label>
           <button type="button" onClick={doExport} disabled={busy}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-primary text-white font-semibold disabled:opacity-50">
             {busy && !loaded ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />} Скачать .json</button>
-          <p className="text-xs text-text-muted">Токены, пароли и ключи API в файл не попадают{withDb && dbPasswords ? " (кроме отмеченных паролей подключений к БД)" : ""} — после восстановления на новой установке их вводят заново.
+          <p className="text-xs text-text-muted">{secrets
+            ? "В файл попадает всё: данные разделов, файлы, списки Jira tool и данные браузера, пароли и ключи — после восстановления ничего вводить заново не нужно."
+            : "Токены, пароли и ключи API в файл не попадают — после восстановления на новой установке их вводят заново."}
             Перед удалением папки Shark выгрузите «Все разделы».</p>
         </section>
 
@@ -176,7 +175,7 @@ export function BackupPanel({ section, file: file0 }: { section: string; file?: 
             <div className="rounded-lg border border-green-600/40 bg-green-600/5 p-2.5 space-y-1 text-xs">
               <p className="flex items-center gap-1.5 text-green-700 dark:text-green-400 font-semibold text-sm"><Check className="w-4 h-4" /> {done.errors.length ? "Восстановлено с замечаниями" : "Восстановлено"} · {mode === "merge" ? "дополнение" : "перезапись"}</p>
               <p className="text-text-main">Файлов {done.restored.files.length}, таблиц {done.restored.tables.length}, настроек {done.restored.settings.length},
-                рисунков {done.restored.assets?.length ?? 0}, данных браузера {done.browserKeys}.</p>
+                рисунков {done.restored.assets?.length ?? 0}, папок с файлами {done.restored.dirs?.length ?? 0}, данных браузера {done.browserKeys}.</p>
               <p className="text-text-muted">Снимок до восстановления: {done.snapshot}</p>
               {done.errors.length > 0 && <p className="text-amber-700 dark:text-amber-300">Не восстановлено: {done.errors.join("; ")}</p>}
               {(done.browserKeys > 0 || Object.values(done.restored).some(values => values?.length)) && <p className="text-text-main">Страница перезагрузится через несколько секунд.</p>}

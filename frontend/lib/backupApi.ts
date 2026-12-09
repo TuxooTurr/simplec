@@ -1,8 +1,9 @@
 /**
  * Резервная копия Shark — клиент к /api/backup/* (бэкенд: backend/api/backup.py) плюс данные браузера.
  *
- * В файл: данные сервера (data/*.json, настройки и таблицы БД, рисунки «Данных») и данные этого браузера (localStorage
- * ключи st_*: списки Jira tool, история генераций и т. п.). Секреты не выгружаются — ни сервером, ни здесь.
+ * В файл: данные сервера (data/*.json, файлы подпапок data/, настройки и таблицы БД, рисунки «Данных») и данные этого
+ * браузера (localStorage ключи st_*: списки Jira tool, история генераций и т. п.). Полная копия (secrets) оставляет
+ * пароли, токены и ключи — и на сервере, и здесь; без неё секреты заменяются меткой.
  * Выгрузить можно один раздел (вкладку) или все.
  */
 
@@ -20,7 +21,7 @@ export interface BackupFile {
   browser?: { localStorage: Record<string, string> };
 }
 export interface RestoreResult {
-  restored: { files: string[]; tables: string[]; settings: string[]; assets?: string[] };
+  restored: { files: string[]; tables: string[]; settings: string[]; assets?: string[]; dirs?: string[] };
   errors: string[]; snapshot: string; browserKeys: number;
   mode?: RestoreMode;
 }
@@ -38,6 +39,7 @@ export const SECTIONS: { id: string; title: string }[] = [
   { id: "etalons", title: "Данные" },
   { id: "model_bench", title: "Тестирование моделей LLM" },
   { id: "aqa", title: "Трекинг AQA" },
+  { id: "ui_check", title: "Проверка UI" },
   { id: "auto_model", title: "Автотесты" },
   { id: "settings", title: "Настройки и общее" },
 ];
@@ -49,7 +51,7 @@ export function sectionOfPath(path: string): string {
   const map: Record<string, string> = {
     dashboard: "dashboard", generation: "generation", "test-data": "test_data", bugs: "bugs", zephyr: "zephyr", stands: "stands", logs: "logs",
     kafka: "kafka", "event-generators": "event_generators", alerts: "event_generators", jobs: "event_generators",
-    metrics: "event_generators", etalons: "etalons", "model-bench": "model_bench", "auto-model": "auto_model",
+    metrics: "event_generators", etalons: "etalons", "ui-check": "ui_check", "model-bench": "model_bench", "auto-model": "auto_model",
     revisor: "auto_model", settings: "settings", aqa: "aqa",
   };
   return map[p] ?? "settings";
@@ -95,13 +97,14 @@ function unredact(v: unknown, old: unknown): unknown {
   return v;
 }
 
-function browserData(scope: string): Record<string, string> {
+function browserData(scope: string, secrets: boolean): Record<string, string> {
   const out: Record<string, string> = {};
   try {
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
-      if (!k || !k.startsWith("st_") || SKIP_KEYS.has(k) || isSecret(k) || (scope !== "all" && keySection(k) !== scope)) continue;
+      if (!k || !k.startsWith("st_") || SKIP_KEYS.has(k) || (!secrets && isSecret(k)) || (scope !== "all" && keySection(k) !== scope)) continue;
       const raw = localStorage.getItem(k) ?? "";
+      if (secrets) { out[k] = raw; continue; }
       try { out[k] = JSON.stringify(redact(JSON.parse(raw))); } catch { out[k] = raw; }
     }
   } catch { /* хранилище браузера недоступно — выгружаем только сервер */ }
@@ -117,10 +120,10 @@ export function browserSummary(b: BackupFile): Record<string, number> {
 
 /* ── Выгрузка и восстановление ───────────────────────────────────────────── */
 
-/** dbPasswords — оставить в файле пароли подключений к БД «Тестовых данных» (открытым текстом). */
-export async function makeBackup(scope: string, dbPasswords = false): Promise<BackupFile> {
-  const server = await fetchJson<BackupFile>(`/api/backup/export?scope=${encodeURIComponent(scope)}&db_passwords=${dbPasswords}`);
-  return { ...server, browser: { localStorage: browserData(scope) } };
+/** secrets — полная копия: пароли, токены, ключи и сертификаты остаются в файле (открытым текстом). */
+export async function makeBackup(scope: string, secrets = false): Promise<BackupFile> {
+  const server = await fetchJson<BackupFile>(`/api/backup/export?scope=${encodeURIComponent(scope)}&secrets=${secrets}`);
+  return { ...server, browser: { localStorage: browserData(scope, secrets) } };
 }
 
 export function downloadBackup(b: BackupFile): string {

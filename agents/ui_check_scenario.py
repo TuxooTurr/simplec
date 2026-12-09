@@ -11,6 +11,14 @@ text ищется прямо в снапшоте страницы; css/xpath/tes
 затем — тот же элемент в снапшоте по его имени. `index` выбирает N-е совпадение (с 0), `role` сужает поиск.
 
 Шаг `todo` — заготовка (сценарий из Zephyr/требований без уточнённого элемента): сохранить можно, запустить — нет.
+
+Шаги без браузера:
+  api       — HTTP-запрос к методу стенда (сценарии из OpenAPI); ожидаемый статус, поля JSON-ответа, текст в ответе.
+              Подключение «Проверки UI» (сертификат и пароль) добавляет клиентский сертификат и, если включено, Basic.
+  db_query  — SELECT к базе из «Тестовых данных»: проверка числа строк и значения, выборка значения в переменную.
+Переменные: `save_as` сохраняет значение шага; дальше `{{имя}}` подставляется в адрес, значение, текст, заголовки,
+тело и SQL. `{{auth.login}}` / `{{auth.password}}` — учётка стенда из подключения (в отчёте пароль маскируется).
+Сценарий только из api/db_query запускается без браузера.
 """
 from __future__ import annotations
 
@@ -26,7 +34,7 @@ ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
 Action = Literal[
     "goto", "click", "fill", "press_key", "hover", "wait_for",
-    "assert_text", "assert_url", "screenshot", "check", "todo",
+    "assert_text", "assert_url", "screenshot", "check", "todo", "api", "db_query",
 ]
 LocatorKind = Literal["text", "testid", "css", "xpath"]
 
@@ -42,9 +50,19 @@ ACTION_LABELS: dict[str, str] = {
     "screenshot": "Скриншот",
     "check": "Проверить консоль и сеть",
     "todo": "Уточнить шаг",
+    "api": "Запрос к API",
+    "db_query": "Запрос к БД",
 }
 NEEDS_TARGET = {"click", "fill", "hover"}
 NAVIGATING = {"goto", "click", "press_key"}
+NO_BROWSER = {"api", "db_query", "todo"}
+HTTP_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
+STATUS_RE = re.compile(r"^\s*[1-5](?:\d\d|xx)(?:\s*,\s*[1-5](?:\d\d|xx))*\s*$", re.I)
+ROWS_RE = re.compile(r"^\s*(>=|<=|=|>|<)?\s*(\d{1,6})\s*$")
+VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,39}$")
+VAR_REF_RE = re.compile(r"\{\{\s*([A-Za-z_][\w.]*)\s*\}\}")
+AUTH_VARS = {"auth.login", "auth.password"}
+SELECT_RE = re.compile(r"^\s*(SELECT|WITH)\b", re.I)
 DEFAULT_IGNORE = ["favicon", "DevTools"]          # исключения нового сценария (вручную, пресет, черновик)
 
 
@@ -75,6 +93,25 @@ class Step(BaseModel):
     timeout_s: int = Field(default=0, ge=0, le=300)
     note: str = Field(default="", max_length=2000)
     expected: str = Field(default="", max_length=2000)
+    # api — запрос к методу; url — путь от базового адреса или полный адрес
+    method: str = Field(default="", max_length=10)
+    headers: dict[str, str] = Field(default_factory=dict, max_length=50)
+    body: str = Field(default="", max_length=100000)
+    expect_status: str = Field(default="", max_length=60)        # «200», «2xx», «200,201», «4xx»; пусто — 2xx
+    expect_json: list[str] = Field(default_factory=list, max_length=50)   # пути полей ответа: id, items.0.name
+    use_auth: bool = True                                         # сертификат/Basic из подключения «Проверки UI»
+    # db_query — SELECT к базе «Тестовых данных»; text — значение, которое должно быть в первой строке
+    connection_id: str = Field(default="", max_length=64)
+    sql: str = Field(default="", max_length=20000)
+    expect_rows: str = Field(default="", max_length=20)          # «>=1», «0», «=3»; пусто — без проверки
+    # переменная: значение шага (поле JSON ответа / колонка первой строки) → {{save_as}} в следующих шагах
+    save_as: str = Field(default="", max_length=40)
+    save_path: str = Field(default="", max_length=200)
+
+    @field_validator("method")
+    @classmethod
+    def _method(cls, v: str) -> str:
+        return v.strip().upper()
 
     def title(self) -> str:
         label = ACTION_LABELS[self.action]
@@ -94,6 +131,10 @@ class Step(BaseModel):
             return f"{label} {self.name}".strip()
         if self.action == "todo":
             return f"{label}: {self.note[:120]}"
+        if self.action == "api":
+            return f"{label} {self.method or 'GET'} {self.url}"
+        if self.action == "db_query":
+            return f"{label}: {' '.join(self.sql.split())[:100]}"
         return label
 
 
@@ -115,7 +156,7 @@ class Checks(BaseModel):
 
 
 class Source(BaseModel):
-    kind: Literal["manual", "zephyr", "requirement", "import"] = "manual"
+    kind: Literal["manual", "zephyr", "requirement", "import", "openapi"] = "manual"
     ref: str = Field(default="", max_length=200)
     title: str = Field(default="", max_length=500)
 
@@ -168,17 +209,63 @@ def resolve_url(base_url: str, url: str) -> str:
     return url or base_url.strip()
 
 
+def needs_browser(sc: Scenario) -> bool:
+    """Есть ли в сценарии шаги, которым нужен браузер. Сценарий только из API/БД идёт без SberBrowser."""
+    return any(st.action not in NO_BROWSER for st in sc.steps)
+
+
+def var_refs(*texts: str) -> set[str]:
+    return {m[1] for t in texts for m in VAR_REF_RE.finditer(t or "")}
+
+
+def _step_texts(st: Step) -> list[str]:
+    return [st.url, st.value, st.text, st.body, st.sql, *st.headers.values()]
+
+
 def problems(sc: Scenario, *, for_run: bool) -> list[str]:
     """Что мешает сохранить (for_run=False) или запустить (for_run=True) сценарий. Пусто — всё в порядке."""
     out: list[str] = []
     if sc.base_url and not _http_url(sc.base_url):
         out.append("Базовый адрес должен быть http(s)-ссылкой без логина и пароля.")
+    defined: set[str] = set(AUTH_VARS)
+    first_browser = True
     for i, st in enumerate(sc.steps, 1):
         where = f"Шаг {i} ({ACTION_LABELS[st.action]})"
-        if st.action == "goto":
-            url = resolve_url(sc.base_url, st.url)
+        if for_run and st.action not in NO_BROWSER:
+            if first_browser and st.action != "goto":
+                out.append(f"{where}: Первый шаг в браузере должен открывать адрес (действие «Открыть адрес»).")
+            first_browser = False
+        if st.action in ("goto", "api"):
+            url = resolve_url(sc.base_url, VAR_REF_RE.sub("x", st.url))
             if not _http_url(url):
                 out.append(f"{where}: нужен http(s)-адрес — полный или относительный при заданном базовом адресе.")
+        if st.action == "api":
+            if st.method and st.method not in HTTP_METHODS:
+                out.append(f"{where}: метод {st.method} не поддерживается — {', '.join(HTTP_METHODS)}.")
+            if st.expect_status and not STATUS_RE.match(st.expect_status):
+                out.append(f"{where}: ожидаемый статус — код или класс через запятую: 200, 2xx, 200,201, 4xx.")
+            if any(not k.strip() or "\n" in k for k in st.headers):
+                out.append(f"{where}: пустое или многострочное имя заголовка.")
+        if st.action == "db_query":
+            if not st.connection_id.strip():
+                out.append(f"{where}: не выбрано подключение к БД из «Тестовых данных».")
+            if not st.sql.strip():
+                out.append(f"{where}: не указан SQL-запрос.")
+            elif not SELECT_RE.match(st.sql):
+                out.append(f"{where}: разрешены только запросы на чтение (SELECT или WITH).")
+            if st.expect_rows and not ROWS_RE.match(st.expect_rows):
+                out.append(f"{where}: число строк — «>=1», «0», «=3», «<=10».")
+        if st.save_as:
+            if not VAR_NAME_RE.match(st.save_as):
+                out.append(f"{where}: имя переменной — латиница, цифры и «_», начинается с буквы.")
+            elif st.action not in ("api", "db_query"):
+                out.append(f"{where}: сохранить значение в переменную можно только из запроса к API или БД.")
+        if for_run:
+            unknown = sorted(var_refs(*_step_texts(st)) - defined)
+            if unknown:
+                out.append(f"{where}: переменная {', '.join('{{' + u + '}}' for u in unknown)} не задана предыдущими шагами.")
+        if st.save_as and VAR_NAME_RE.match(st.save_as):
+            defined.add(st.save_as)
         if st.action in NEEDS_TARGET and (not st.target or not st.target.value.strip()):
             out.append(f"{where}: не указан элемент страницы.")
         if st.action == "press_key" and not st.key.strip():
@@ -187,11 +274,8 @@ def problems(sc: Scenario, *, for_run: bool) -> list[str]:
             out.append(f"{where}: не указан текст для проверки.")
         if for_run and st.action == "todo":
             out.append(f"{where}: заготовка — выберите действие и элемент.")
-    if for_run:
-        if not sc.steps:
-            out.append("В сценарии нет шагов.")
-        elif sc.steps[0].action != "goto":
-            out.append("Первый шаг должен открывать адрес (действие «Открыть адрес»).")
+    if for_run and not sc.steps:
+        out.append("В сценарии нет шагов.")
     return out
 
 

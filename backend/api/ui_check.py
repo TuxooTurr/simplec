@@ -11,6 +11,12 @@
   POST   /api/ui-check/scenarios/validate        что мешает сохранить / запустить
   POST   /api/ui-check/scenarios/preset          пресет «smoke URL» (не сохраняется)
   POST   /api/ui-check/drafts                    202 — черновик из Zephyr / требований / текста (фоновая задача)
+  POST   /api/ui-check/openapi/inspect           что в документе OpenAPI: сервер, теги, число методов
+  POST   /api/ui-check/openapi/drafts            202 — сценарии из OpenAPI (фоновая задача, прогресс и отмена)
+  GET    /api/ui-check/connection                подключение: способ авторизации (суперпользователь, без паролей)
+  PUT    /api/ui-check/connection                сохранить (пароли шифруются)
+  DELETE /api/ui-check/connection                убрать — способ «браузер»
+  POST   /api/ui-check/connection/test           прочитать сертификат с паролем и, если задан адрес, запросить его
   POST   /api/ui-check/inspect                   202 — снять элементы страницы (фоновая задача, браузер)
   GET    /api/ui-check/jobs/{id}                 состояние задачи черновика / снятия элементов
   DELETE /api/ui-check/jobs/{id}                 отменить
@@ -24,12 +30,15 @@
 
 Задачи живут в памяти процесса (бэкенд — один worker). Браузер DevTools один на машину (порт 9222), поэтому
 одновременно идёт не больше одной браузерной задачи (прогон или снятие элементов) на весь сервер — 409 иначе.
+Сценарий только из запросов к API/БД браузер не занимает и идёт без SberBrowser.
 """
 from __future__ import annotations
 
 import asyncio
 import logging
 import shutil
+import threading
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from time import monotonic
 from typing import Awaitable, Callable, Literal, Optional
@@ -38,14 +47,19 @@ from uuid import uuid4
 import anyio
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SecretStr
 
 from agents import ui_check_author as author
+from agents import ui_check_db as uidb
 from agents import ui_check_mcp as mcp
+from agents import ui_check_openapi as openapi
+from agents.ui_check_http import CertError, HttpClient, HttpFailed, cert_info
 from agents.ui_check_runner import Runner, inspect_page
-from agents.ui_check_scenario import Scenario, Source, problems, smoke_preset
+from agents.ui_check_scenario import MAX_STEPS, Scenario, Source, Step, needs_browser, problems, smoke_preset, var_refs
 from backend.api.auth import require_superuser, require_user
+from db import ui_check_auth as ui_auth
 from db import ui_check_store as store
+from webconnect.secrets import SecretError
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/ui-check", tags=["UI check"])
@@ -69,6 +83,7 @@ class Job:
     detail: str = ""
     run_id: str = ""
     task: asyncio.Task | None = None
+    browser: bool = False                # занимает браузер DevTools (прогон с шагами в браузере, снятие элементов)
 
 
 _jobs: dict[str, Job] = {}
@@ -79,7 +94,7 @@ def _login(user: dict) -> str:
 
 
 def _browser_job() -> tuple[str, Job] | None:
-    return next(((i, j) for i, j in _jobs.items() if j.kind in ("run", "inspect") and j.finished_at is None), None)
+    return next(((i, j) for i, j in _jobs.items() if j.browser and j.finished_at is None), None)
 
 
 def _start(job: Job, work: Callable[[Job], Awaitable[dict]], *, on_done: Callable[[Job], None] | None = None) -> str:
@@ -144,6 +159,7 @@ def health(_: dict = Depends(require_user)) -> dict:
     active = _browser_job()
     h["busy"] = ({"kind": active[1].kind, "label": active[1].label, "owner": active[1].owner,
                   "run_id": active[1].run_id or None} if active else None)
+    h["auth"] = ui_auth.summary()
     return h
 
 
@@ -349,7 +365,7 @@ async def start_inspect(body: InspectBody, user: dict = Depends(require_user)) -
             async with mcp.open_browser(_inspect_dir(job_id)) as s:
                 return await inspect_page(s, url, _inspect_dir(job_id))
 
-    job = Job("inspect", _login(user), f"Снять элементы {url}", run_id=job_id)
+    job = Job("inspect", _login(user), f"Снять элементы {url}", run_id=job_id, browser=True)
     _start(job, work)
     return {"id": job_id}
 
@@ -392,6 +408,184 @@ def job_screenshot(job_id: str, user: dict = Depends(require_user)) -> FileRespo
     return FileResponse(path, media_type="image/png", headers={"Cache-Control": "no-store"})
 
 
+# ── Сценарии из OpenAPI ──────────────────────────────────────────────────────
+
+MAX_SPEC_CHARS = openapi.MAX_SPEC_BYTES
+
+
+class SpecBody(BaseModel):
+    spec: str = Field(min_length=2, max_length=MAX_SPEC_CHARS)
+
+
+class OpenApiDraftBody(SpecBody):
+    base_url: str = Field(default="", max_length=2000)
+    name: str = Field(default="", max_length=200)
+    tags: list[str] = Field(default_factory=list, max_length=500)
+    include_unsafe: bool = False
+    negative: bool = False
+    split_by_tag: bool = False
+    prepend: list[Step] = Field(default_factory=list, max_length=5)   # «Запрос к БД» из «Тестовых данных» первым шагом
+
+
+def _parse_spec(text: str) -> dict:
+    try:
+        return openapi.load(text)
+    except openapi.SpecError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/openapi/inspect")
+async def openapi_inspect(body: SpecBody, _: dict = Depends(require_user)) -> dict:
+    spec = await asyncio.to_thread(_parse_spec, body.spec)
+    return openapi.summary(spec)
+
+
+@router.post("/openapi/drafts", status_code=202)
+async def openapi_draft(body: OpenApiDraftBody, user: dict = Depends(require_user)) -> dict:
+    """Фоновая задача: разбор документа → шаги по методам. Один сценарий — черновик в редактор;
+    несколько (по тегам или больше 200 шагов) — сохраняются сразу, чтобы результат не потерялся при закрытой форме."""
+    if sum(j.kind == "draft" and j.finished_at is None for j in _jobs.values()) >= MAX_DRAFT_JOBS:
+        raise HTTPException(429, "Сейчас составляется несколько черновиков. Повторите чуть позже.")
+    if body.base_url.strip() and not body.base_url.strip().startswith(("http://", "https://")):
+        raise HTTPException(400, "Базовый адрес — полный http(s)-адрес стенда.")
+    stop = threading.Event()
+    owner = _login(user)
+
+    async def work(job: Job) -> dict:
+        job.text = "Читаю документ OpenAPI"
+        spec = await asyncio.to_thread(_parse_spec, body.spec)
+
+        def progress(i: int, total: int) -> None:
+            job.progress, job.text = 10 + int(80 * i / max(total, 1)), f"Метод {i} из {total}"
+
+        try:
+            out = await asyncio.to_thread(openapi.build, spec, base_url=body.base_url, tags=body.tags,
+                                          include_unsafe=body.include_unsafe, negative=body.negative,
+                                          split_by_tag=body.split_by_tag, name=body.name, progress=progress, stop=stop)
+        except asyncio.CancelledError:
+            stop.set()
+            raise
+        except openapi.SpecError as exc:
+            raise mcp.UiCheckError(str(exc)) from exc
+        scenarios = [Scenario.model_validate(x) for x in out["scenarios"]]
+        for sc in scenarios:
+            sc.steps = [*body.prepend, *sc.steps][:MAX_STEPS]
+        if len(scenarios) == 1:
+            return {"scenario": scenarios[0].model_dump(), "warnings": out["warnings"]}
+        job.text, job.progress = "Сохраняю сценарии", 95
+        saved = [store.create_scenario(sc, owner) for sc in scenarios]
+        return {"saved": [{"id": s.id, "name": s.name, "steps": len(s.steps)} for s in saved],
+                "folder": saved[0].folder if saved else "", "warnings": out["warnings"]}
+
+    return {"id": _start(Job("draft", owner, "Сценарии из OpenAPI"), work)}
+
+
+# ── Подключение: способ авторизации ──────────────────────────────────────────
+
+class ConnectionBody(BaseModel):
+    method: Literal["browser", "cert_password"] = "browser"
+    cert_path: str = Field(default="", max_length=1000)
+    key_path: str = Field(default="", max_length=1000)
+    ca_path: str = Field(default="", max_length=1000)
+    cert_password: Optional[SecretStr] = Field(default=None, max_length=4096)   # None — не менять, "" — убрать
+    login: str = Field(default="", max_length=200)
+    password: Optional[SecretStr] = Field(default=None, max_length=4096)
+    basic_auth: bool = False
+
+
+def _secret(v: Optional[SecretStr]) -> Optional[str]:
+    return None if v is None else v.get_secret_value()
+
+
+@router.get("/connection", dependencies=[Depends(require_superuser)])
+def connection() -> dict:
+    return ui_auth.public() | {"demo": mcp.MOCK}
+
+
+@router.put("/connection")
+def save_connection(body: ConnectionBody, user: dict = Depends(require_superuser)) -> dict:
+    if body.method == "cert_password" and not body.cert_path.strip():
+        raise HTTPException(422, "Укажите файл клиентского сертификата (.p12/.pfx или .pem).")
+    try:
+        saved = ui_auth.save(method=body.method, cert_path=body.cert_path, key_path=body.key_path, ca_path=body.ca_path,
+                             login=body.login, basic_auth=body.basic_auth, cert_password=_secret(body.cert_password),
+                             password=_secret(body.password), by=_login(user))
+    except (OSError, SecretError, ValueError) as exc:
+        raise HTTPException(503, "Не удалось зашифровать и сохранить подключение на сервере Shark.") from exc
+    return saved | {"demo": mcp.MOCK}
+
+
+@router.delete("/connection", dependencies=[Depends(require_superuser)])
+def clear_connection() -> dict:
+    try:
+        ui_auth.clear()
+    except OSError as exc:
+        raise HTTPException(503, "Не удалось удалить подключение.") from exc
+    return ui_auth.public() | {"demo": mcp.MOCK}
+
+
+class ConnectionTestBody(BaseModel):
+    url: str = Field(default="", max_length=2000)
+
+
+@router.post("/connection/test", dependencies=[Depends(require_superuser)])
+async def test_connection(body: ConnectionTestBody) -> dict:
+    """Сохранённое подключение: сертификат читается с паролем (владелец, срок), затем — GET по адресу, если задан."""
+    try:
+        cfg = ui_auth.resolve()
+    except SecretError as exc:
+        return {"ok": False, "message": str(exc)}
+    lines, cert = [], None
+    if cfg.method == "browser":
+        lines.append("Способ «браузер»: сертификат и вход берутся из SberBrowser — проверяются прогоном.")
+    else:
+        try:
+            cert = await asyncio.to_thread(cert_info, cfg)
+        except CertError as exc:
+            return {"ok": False, "message": str(exc)}
+        lines.append(f"Сертификат прочитан: {cert['subject']}, действует до {cert['valid_to']}.")
+        if cert["expired"]:
+            return {"ok": False, "message": f"Сертификат истёк {cert['valid_to']}.", "cert": cert}
+    url = body.url.strip()
+    status = None
+    if url:
+        if not url.startswith(("http://", "https://")):
+            return {"ok": False, "message": "Адрес проверки — полный http(s)-адрес.", "cert": cert}
+        try:
+            async with HttpClient(cfg, store.root() / ".tls", timeout=float(mcp.call_timeout())) as client:
+                r = await client.request("GET", url, headers={}, body="", use_auth=True)
+        except CertError as exc:
+            return {"ok": False, "message": str(exc), "cert": cert}
+        except HttpFailed as exc:
+            return {"ok": False, "message": f"{url}: {exc}", "cert": cert}
+        status = r.status
+        lines.append(f"GET {url} → {r.status} за {r.ms} мс." + (" Сервер не принял учётные данные." if r.status in (401, 403) else ""))
+        if r.status in (401, 403, 495, 496):
+            return {"ok": False, "message": " ".join(lines), "cert": cert, "status": status}
+    return {"ok": True, "message": " ".join(lines), "cert": cert, "status": status}
+
+
+def _run_auth(sc: Scenario):
+    """Подключение для прогона: расшифровка и HttpClient, если в сценарии есть запросы к API или {{auth.*}}."""
+    uses_api = any(st.action == "api" for st in sc.steps)
+    uses_vars = any(r.startswith("auth.") for st in sc.steps for r in var_refs(st.url, st.value, st.text, st.body, st.sql,
+                                                                              *st.headers.values()))
+    if not uses_api and not uses_vars:
+        return ui_auth.AuthConfig(), None
+    try:
+        cfg = ui_auth.resolve()
+    except SecretError as exc:
+        raise HTTPException(409, f"Подключение «Проверки UI»: {exc}") from exc
+    if uses_vars and not cfg.login:
+        raise HTTPException(400, "В шагах есть {{auth.login}}/{{auth.password}}, а логин в подключении «Проверки UI» не задан.")
+    if not uses_api:
+        return cfg, None
+    try:
+        return cfg, HttpClient(cfg, store.root() / ".tls", timeout=float(mcp.call_timeout()))
+    except CertError as exc:
+        raise HTTPException(400, f"Подключение «Проверки UI»: {exc}") from exc
+
+
 # ── Прогоны ──────────────────────────────────────────────────────────────────
 
 class RunBody(BaseModel):
@@ -422,11 +616,14 @@ async def start_run(body: RunBody, user: dict = Depends(require_user)) -> dict:
     errs = problems(sc, for_run=True)
     if errs:
         raise HTTPException(400, " ".join(errs))
-    h = mcp.health()
-    if not h["enabled"]:
-        raise HTTPException(503, h["reason"])
-    if _browser_job():
-        raise _busy_error()
+    browser = needs_browser(sc)
+    if browser:
+        h = mcp.health()
+        if not h["enabled"]:
+            raise HTTPException(503, h["reason"])
+        if _browser_job():
+            raise _busy_error()
+    auth_cfg, http = _run_auth(sc)
 
     run_id = store.new_run_id()
     owner = _login(user)
@@ -436,7 +633,8 @@ async def start_run(body: RunBody, user: dict = Depends(require_user)) -> dict:
     from datetime import datetime, timezone
     entry["started_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     store.put_run(entry, mcp.keep_runs())
-    runner = Runner(sc, None, rdir)          # сессия появится после запуска MCP; отчёт пишется и при сбое запуска
+    # Сессия появится после запуска MCP; отчёт пишется и при сбое запуска.
+    runner = Runner(sc, None, rdir, http=http, db_exec=uidb.execute, auth=auth_cfg)
 
     def progress(p: int, text: str) -> None:
         job.progress, job.text = max(job.progress, min(p, 99)), text
@@ -447,8 +645,12 @@ async def start_run(body: RunBody, user: dict = Depends(require_user)) -> dict:
         limit = mcp.run_timeout()
         try:
             with anyio.fail_after(limit):
-                async with mcp.open_browser(rdir) as session:
-                    runner.s = session
+                async with AsyncExitStack() as stack:
+                    if http is not None:
+                        await stack.enter_async_context(http)
+                    if not browser:
+                        return await runner.run()
+                    runner.s = await stack.enter_async_context(mcp.open_browser(rdir))
                     return await runner.run()
         except TimeoutError:
             return runner.finish(blocked_reason=f"Прогон превысил общий лимит {limit} с (UI_CHECK_TIMEOUT).")
@@ -467,7 +669,7 @@ async def start_run(body: RunBody, user: dict = Depends(require_user)) -> dict:
                        "problems": len(rep.get("problems") or [])}, mcp.keep_runs())
         _jobs.pop(run_id, None)
 
-    job = Job("run", owner, f"Прогон «{sc.name}»", run_id=run_id, text="В очереди")
+    job = Job("run", owner, f"Прогон «{sc.name}»", run_id=run_id, text="В очереди", browser=browser)
     _start(job, work, on_done=on_done)
     return {"run_id": run_id}
 

@@ -1,0 +1,98 @@
+openapi: 3.0.3
+info:
+  title: Демо-стенд клиентов
+  version: 1.4.2
+  description: Пример для «Проверки UI» → «Новый сценарий» → «Из OpenAPI». В мок-режиме Shark отвечает сам.
+servers:
+  - url: https://demo-api.shark.mock/api/v1
+paths:
+  /health:
+    get:
+      tags: [Служебные]
+      summary: Состояние сервиса
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: {type: string, example: UP}
+  /clients:
+    get:
+      tags: [Клиенты]
+      summary: Список клиентов
+      parameters:
+        - {name: status, in: query, required: false, schema: {type: string, enum: [active, blocked]}}
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, total]
+                properties:
+                  items: {type: array, items: {$ref: "#/components/schemas/Client"}}
+                  total: {type: integer}
+    post:
+      tags: [Клиенты]
+      summary: Создать клиента
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/NewClient"}
+      responses:
+        "201":
+          description: Создан
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Client"}
+        "400": {description: Ошибка запроса}
+  /clients/{clientId}:
+    get:
+      tags: [Клиенты]
+      summary: Клиент по id
+      parameters:
+        - {name: clientId, in: path, required: true, schema: {type: integer, example: 1}}
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Client"}
+        "404": {description: Не найден}
+  /search:
+    get:
+      tags: [Клиенты]
+      summary: Поиск клиента по имени
+      parameters:
+        - {name: q, in: query, required: true, schema: {type: string, example: Иван}}
+      responses:
+        "200": {description: OK}
+        "400": {description: Нет параметра q}
+  /reports:
+    get:
+      tags: [Отчёты]
+      summary: Отчёт (в демо отвечает 500)
+      responses:
+        "200": {description: OK}
+components:
+  schemas:
+    NewClient:
+      type: object
+      required: [name]
+      properties:
+        name: {type: string, example: Анна Тестова}
+        phone: {type: string, example: "+79990000009"}
+    Client:
+      type: object
+      required: [id, name, status]
+      properties:
+        id: {type: integer}
+        name: {type: string}
+        phone: {type: string}
+        status: {type: string, enum: [active, blocked]}

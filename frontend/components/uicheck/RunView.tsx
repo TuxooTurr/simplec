@@ -20,7 +20,9 @@ const STEP_STYLE: Record<UiStepResult["status"], string> = {
   skipped: "text-text-muted", pending: "text-text-muted",
 };
 const STEP_TEXT: Record<UiStepResult["status"], string> = { ok: "выполнен", fail: "провален", error: "не выполнен", skipped: "пропущен", pending: "—" };
-const KIND_TEXT: Record<UiProblem["kind"], string> = { network: "Сеть", console: "Консоль", step: "Шаг", assert: "Проверка", dom: "Страница" };
+const KIND_TEXT: Record<UiProblem["kind"], string> = {
+  network: "Сеть", console: "Консоль", step: "Шаг", assert: "Проверка", dom: "Страница", api: "API", db: "БД",
+};
 
 /** Прогон: ход выполнения (прогресс, текущий шаг, отмена) или отчёт — вердикт, находки, шаги, скриншоты. */
 export default function RunView({ run }: { run: UiRun }) {
@@ -107,6 +109,32 @@ export default function RunView({ run }: { run: UiRun }) {
           ))}
         </ol>
       </section>
+
+      {(rep.db ?? []).length > 0 && (
+        <section>
+          <h3 className="mb-2 text-sm font-semibold text-text-main">Выборки из БД</h3>
+          <div className="space-y-2">
+            {(rep.db ?? []).map((q, i) => (
+              <details key={i} className="rounded-lg border border-border-main text-xs">
+                <summary className="cursor-pointer px-3 py-2 text-text-main">
+                  Шаг {q.step} · {q.db} · строк {q.row_count}{q.rows.length < q.row_count ? ` (показано ${q.rows.length})` : ""}
+                </summary>
+                <pre className="mx-3 mb-2 whitespace-pre-wrap break-all rounded bg-bg-subtle p-2 font-mono text-[11px] text-text-muted">{q.sql}</pre>
+                {q.columns.length > 0 && (
+                  <div className="mx-3 mb-3 overflow-x-auto scrollbar-thin">
+                    <table className="min-w-full text-[11px]">
+                      <thead><tr>{q.columns.map(c => <th key={c} className="border-b border-border-main px-2 py-1 text-left font-medium text-text-main">{c}</th>)}</tr></thead>
+                      <tbody>{q.rows.map((r, j) => (
+                        <tr key={j}>{r.map((v, k) => <td key={k} className="border-b border-border-main/60 px-2 py-1 text-text-muted">{v === null ? "NULL" : String(v)}</td>)}</tr>
+                      ))}</tbody>
+                    </table>
+                  </div>
+                )}
+              </details>
+            ))}
+          </div>
+        </section>
+      )}
 
       {rep.shots.length > 0 && (
         <section>

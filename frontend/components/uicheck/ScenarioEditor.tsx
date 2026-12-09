@@ -5,8 +5,8 @@ import { Braces, Crosshair, Loader2, Play, Plus, Save, Settings2, Trash2, Triang
 import { Button, Modal, Select } from "@/components/ui";
 import { notify } from "@/lib/notifications";
 import {
-  ACTIONS, createScenario, deleteScenario, emptyStep, inspectPage, inspectShotPath, parseScenarioJson, startRun, updateScenario,
-  validateScenario, type UiAction, type UiHealth, type UiInspect, type UiScenario,
+  ACTIONS, createScenario, deleteScenario, emptyStep, inspectPage, inspectShotPath, needsBrowser, normalizeScenario, parseScenarioJson,
+  startRun, updateScenario, validateScenario, type UiAction, type UiHealth, type UiInspect, type UiScenario,
 } from "@/lib/uiCheckApi";
 import AuthImage from "./AuthImage";
 import StepRow, { FIELD } from "./StepRow";
@@ -30,7 +30,7 @@ export default function ScenarioEditor({ initial, warnings, health, onSaved, onD
   onSaved: (sc: UiScenario) => void; onDeleted: () => void; onRun: (runId: string, name: string) => void;
   onDirtyChange?: (dirty: boolean) => void;
 }) {
-  const [sc, setSc] = useState<UiScenario>(initial);
+  const [sc, setSc] = useState<UiScenario>(() => normalizeScenario(initial));
   const [dirty, setDirty] = useState(!initial.id);
   useEffect(() => { onDirtyChange?.(dirty); }, [dirty, onDirtyChange]);
   const [busy, setBusy] = useState<"" | "save" | "run" | "delete">("");
@@ -71,7 +71,7 @@ export default function ScenarioEditor({ initial, warnings, health, onSaved, onD
     setBusy("save");
     try {
       const saved = sc.id ? await updateScenario(sc) : await createScenario(sc);
-      setSc(saved); setDirty(false); onSaved(saved);
+      setSc(normalizeScenario(saved)); setDirty(false); onSaved(saved);
       notify({ kind: "success", title: `Сценарий «${saved.name}» сохранён`, text: `Версия ${saved.version}`, silent: true });
     } catch (e) {
       notify({ kind: "error", title: "Сценарий не сохранён", text: (e as Error).message });
@@ -118,8 +118,10 @@ export default function ScenarioEditor({ initial, warnings, health, onSaved, onD
   };
 
   const addStep = (a: UiAction) => edit({ steps: [...sc.steps, emptyStep(a)] });
-  const canRun = !!health?.enabled && errors.run.length === 0 && busy === "";
-  const runTitle = !health?.enabled ? (health?.reason || "Проверка UI недоступна")
+  // Сценарий только из запросов к API/БД браузер не требует — запуск доступен и без SberBrowser.
+  const browser = needsBrowser(sc);
+  const canRun = (!browser || !!health?.enabled) && errors.run.length === 0 && busy === "";
+  const runTitle = browser && !health?.enabled ? (health?.reason || "Проверка UI недоступна")
     : errors.run.length ? errors.run[0] : dirty ? "Запустить текущую (несохранённую) редакцию" : `Запустить версию ${sc.version}`;
   const todo = sc.steps.filter(s => s.action === "todo").length;
 
@@ -132,9 +134,10 @@ export default function ScenarioEditor({ initial, warnings, health, onSaved, onD
             value={sc.name} onChange={e => edit({ name: e.target.value })} aria-label="Название сценария" />
           <div className="flex flex-wrap gap-2 text-[11px] text-text-muted">
             {sc.id ? <span>v{sc.version}{dirty && " · изменён, не сохранён"}</span> : <span className="text-amber-700 dark:text-amber-400">новый, не сохранён</span>}
-            {sc.source.kind !== "manual" && sc.source.ref && <span>· из {sc.source.kind === "zephyr" ? "Zephyr" : sc.source.kind === "requirement" ? "требований" : "импорта"} {sc.source.ref}</span>}
+            {sc.source.kind !== "manual" && sc.source.ref && <span>· из {sc.source.kind === "zephyr" ? "Zephyr" : sc.source.kind === "requirement" ? "требований" : sc.source.kind === "openapi" ? "OpenAPI" : "импорта"} {sc.source.ref}</span>}
             {sc.author && <span>· {sc.author}</span>}
             {todo > 0 && <span className="text-amber-700 dark:text-amber-400">· заготовок: {todo}</span>}
+            {!browser && sc.steps.length > 0 && <span>· без браузера (API/БД)</span>}
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">

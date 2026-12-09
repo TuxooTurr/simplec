@@ -69,3 +69,15 @@ export function takeDrafts(): UiDraft[] {
 const subscribeInbox = (l: () => void) => { inboxListeners.add(l); return () => { inboxListeners.delete(l); }; };
 const NO_DRAFTS: UiDraft[] = [];
 export const useDraftInbox = () => useSyncExternalStore(subscribeInbox, () => inbox, () => NO_DRAFTS);
+
+// ── Список сценариев изменился вне раздела ──────────────────────────────────
+// Форма «Из OpenAPI» может сохранить сразу несколько сценариев (по тегам): открытый раздел перечитывает список.
+
+let scenariosVersion = 0;
+const scenarioListeners = new Set<() => void>();
+export function scenariosChanged(): void {
+  scenariosVersion += 1;
+  scenarioListeners.forEach(l => l());
+}
+const subscribeScenarios = (l: () => void) => { scenarioListeners.add(l); return () => { scenarioListeners.delete(l); }; };
+export const useScenariosVersion = () => useSyncExternalStore(subscribeScenarios, () => scenariosVersion, () => 0);

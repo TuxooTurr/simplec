@@ -50,7 +50,8 @@ def _plain(html: str) -> str:
 def build_prompt(kind: str, material: str, *, base_url: str, hints: str, elements: list[dict]) -> str:
     if len(material) > MAX_MATERIAL:
         material = material[:MAX_MATERIAL] + "\n[…материал обрезан по длине…]"
-    actions = "\n".join(f"  {k} — {v}" for k, v in ACTION_LABELS.items())
+    # Запросы к API/БД в черновик по тексту не входят: их дают OpenAPI и «Подключить базу» в форме.
+    actions = "\n".join(f"  {k} — {v}" for k, v in ACTION_LABELS.items() if k not in ("api", "db_query"))
     el_block = ""
     if elements:
         el_rows = "\n".join(f"  {e.get('role', '')} «{e.get('name', '')}»" for e in elements[:MAX_ELEMENTS])

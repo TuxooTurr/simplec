@@ -10,9 +10,14 @@
 
 Правила работы с DevTools MCP: элементы — по uid из СВЕЖЕГО снапшота (после навигации/изменения DOM — переснимать,
 uid не угадывать); консоль и сеть живут до следующей навигации, поэтому собираются после каждого шага.
+
+Шаги «Запрос к API» и «Запрос к БД» исполняются без браузера (HttpClient с сертификатом подключения, SELECT по
+подключению «Тестовых данных»). Их провал — находка kind=api|db. Переменные `{{имя}}` подставляются перед шагом;
+значения паролей подключения в отчёт не попадают (маска ••••).
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
@@ -25,7 +30,10 @@ from agents.ui_check_mcp import (
     _PORT_HINTS, BrowserUnavailable, ConsoleMsg, DevtoolsSession, NetRequest, Node, ToolFailed, explain_start_failure,
     parse_console, parse_network, parse_script_result, parse_snapshot, redact, snapshot_url,
 )
-from agents.ui_check_scenario import NAVIGATING, Scenario, Step, Target, resolve_url
+from agents.ui_check_scenario import (
+    NAVIGATING, NO_BROWSER, ROWS_RE, STATUS_RE, VAR_REF_RE, Scenario, Step, Target, resolve_url,
+)
+from db.ui_check_auth import AuthConfig
 
 MAX_DETAILS = 25            # подробностей запросов/сообщений консоли на прогон (get_network_request / get_console_message)
 MAX_DETAIL_CHARS = 8000
@@ -36,6 +44,8 @@ FILLABLE = {"textbox", "searchbox", "combobox", "spinbutton", "listbox"}
 SECRET_FIELD = re.compile(r"парол|password|passwd|pin|secret|токен|token", re.I)
 
 Progress = Callable[[int, str], None]
+DbExec = Callable[[str, str], dict]
+MASK = "••••"
 
 # Скрипт поиска элемента по css/xpath/testid: ТОЛЬКО читает DOM и возвращает имена найденных элементов —
 # сам элемент потом берётся из снапшота по имени (клик/ввод — штатными инструментами MCP).
@@ -108,9 +118,23 @@ def _section(text: str, title: str) -> str:
 
 
 class Runner:
-    def __init__(self, sc: Scenario, session: DevtoolsSession, run_dir: Path, progress: Progress | None = None):
+    def __init__(self, sc: Scenario, session: DevtoolsSession | None, run_dir: Path, progress: Progress | None = None, *,
+                 http=None, db_exec: DbExec | None = None, auth: AuthConfig | None = None):
         self.sc = sc
         self.s = session
+        self.http = http                      # HttpClient (agents/ui_check_http.py) — для шагов «Запрос к API»
+        self.db_exec = db_exec                # agents/ui_check_db.execute — для шагов «Запрос к БД»
+        self.auth = auth or AuthConfig()
+        self.vars: dict[str, str] = {}
+        if self.auth.login:
+            self.vars["auth.login"] = self.auth.login
+        if self.auth.password:
+            self.vars["auth.password"] = self.auth.password
+        self.secrets = [x for x in self.auth.secrets() if len(x) >= 3]
+        self.secret_vars: set[str] = {"auth.password"}
+        self.api_calls = 0
+        self.db_rows: list[dict] = []
+        self.browser_used = False
         self.dir = run_dir
         self.progress = progress or (lambda p, t: None)
         self.started = time.monotonic()
@@ -141,9 +165,31 @@ class Runner:
     def _title(st: Step) -> str:
         title = st.title()
         if st.action == "fill":
-            secret = SECRET_FIELD.search((st.target.value if st.target else "") + " " + st.note)
+            secret = SECRET_FIELD.search((st.target.value if st.target else "") + " " + st.note) or "auth.password" in st.value
             title += f": {'••••' if secret else st.value[:80]}"
         return title
+
+    def mask(self, text: str) -> str:
+        """Секреты подключения и переменные-пароли → ••••, затем общая маскировка заголовков/тела."""
+        for sec in self.secrets:
+            text = text.replace(sec, MASK)
+        return redact(text)
+
+    def render(self, text: str) -> str:
+        """{{имя}} → значение переменной. Неизвестная переменная — провал шага, а не пустая подстановка."""
+        def sub(m: re.Match) -> str:
+            name = m[1]
+            if name not in self.vars:
+                raise _StepFail(f"Переменная {{{{{name}}}}} не задана", "step",
+                                "Её задаёт «Сохранить в переменную» у предыдущего запроса к API или БД.")
+            return self.vars[name]
+        return VAR_REF_RE.sub(sub, text or "")
+
+    def _save_var(self, name: str, value, secret: bool = False) -> None:
+        text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        self.vars[name] = text[:5000]
+        if secret and len(text) >= 3:
+            self.secrets.append(text)
 
     def _limit(self, text: str) -> None:
         if text not in self.limitations:
@@ -352,8 +398,17 @@ class Runner:
     async def exec_step(self, st: Step, res: StepResult) -> None:
         a = st.action
         timeout_ms = st.timeout_s * 1000 if st.timeout_s else None
+        if a == "api":
+            await self.exec_api(st, res)
+            return
+        if a == "db_query":
+            await self.exec_db(st, res)
+            return
+        if self.s is None:
+            raise _Blocked("Браузер не запущен: сценарий с шагами в браузере запускается при доступном SberBrowser.")
+        self.browser_used = True
         if a == "goto":
-            url = resolve_url(self.sc.base_url, st.url)
+            url = resolve_url(self.sc.base_url, self.render(st.url))
             try:
                 await self.s.call("navigate_page", type="url", url=url, timeout=timeout_ms)
             except ToolFailed as exc:
@@ -367,7 +422,7 @@ class Runner:
         elif a in ("click", "hover", "fill"):
             node = await self.resolve(st.target, a)
             if a == "fill":
-                await self.s.call("fill", uid=node.uid, value=st.value)
+                await self.s.call("fill", uid=node.uid, value=self.render(st.value))
             else:
                 await self.s.call(a, uid=node.uid)
             res.detail = f"{node.role} «{node.name}» ({node.uid})"
@@ -377,18 +432,18 @@ class Runner:
             self.nodes_fresh = False
         elif a == "wait_for":
             try:
-                await self.s.call("wait_for", text=st.text, timeout=timeout_ms)
+                await self.s.call("wait_for", text=self.render(st.text), timeout=timeout_ms)
             except ToolFailed as exc:
                 raise _StepFail(f"Текст «{st.text}» не появился", "assert", str(exc)) from exc
             self.nodes_fresh = False
         elif a == "assert_text":
             nodes = await self.snapshot(force=True)
-            want = st.text.casefold()
+            want = self.render(st.text).casefold()
             if not any(want in n.name.casefold() for n in nodes):
                 raise _StepFail(f"На странице нет текста «{st.text}»", "assert", st.expected)
         elif a == "assert_url":
             await self.snapshot(force=True)
-            if st.text not in self.url:
+            if self.render(st.text) not in self.url:
                 raise _StepFail(f"Адрес {self.url or '(неизвестен)'} не содержит «{st.text}»", "assert", st.expected)
         elif a == "screenshot":
             res.screenshot = await self.shot(st.name or f"step-{res.index}")
@@ -397,6 +452,91 @@ class Runner:
             self._check_dom(await self.snapshot(force=True), res.index)
         if a in NAVIGATING or a in ("fill", "wait_for"):
             await self.collect(res.index)
+
+    async def exec_api(self, st: Step, res: StepResult) -> None:
+        if self.http is None:
+            raise _Blocked("HTTP-клиент для запросов к API не создан.")
+        method = st.method or "GET"
+        url = resolve_url(self.sc.base_url, self.render(st.url))
+        headers = {k.strip(): self.render(v) for k, v in st.headers.items() if k.strip()}
+        body = self.render(st.body)
+        self.api_calls += 1
+        row = {"step": res.index, "kind": "api", "method": method, "url": self.mask(url), "status": None, "failed": False, "bad": False}
+        self.net_rows.append(row)
+        from agents.ui_check_http import HttpFailed
+        try:
+            r = await self.http.request(method, url, headers=headers, body=body, use_auth=st.use_auth,
+                                        timeout=float(st.timeout_s) if st.timeout_s else None)
+        except HttpFailed as exc:
+            row.update(failed=True, bad=True, raw=str(exc))
+            raise _StepFail(f"{method} {_short(url)} → нет HTTP-ответа: {exc}", "api", "",
+                            method=method, url=url, status="нет ответа",
+                            hint="Проверьте адрес, доступность стенда, CA и клиентский сертификат в подключении «Проверки UI».") from exc
+        row.update(status=r.status, ms=r.ms)
+        res.detail = f"{method} {_short(self.mask(url))} → {r.status} за {r.ms} мс"
+        expect = st.expect_status.strip() or "2xx"
+        if not _status_ok(r.status, expect):
+            row["bad"] = True
+            raise _StepFail(f"{method} {_short(url)} → {r.status}, ожидался {expect}", "api",
+                            self.mask(r.text[:MAX_BODY_CHARS]), method=method, url=url, status=str(r.status),
+                            hint="Сверьте статус с документацией метода; тело ответа — в деталях находки.")
+        data, parsed = None, False
+        if st.expect_json or (st.save_as and st.save_path):
+            try:
+                data, parsed = json.loads(r.text), True
+            except ValueError:
+                raise _StepFail(f"{method} {_short(url)}: ответ не JSON", "api", self.mask(r.text[:MAX_BODY_CHARS]),
+                                method=method, url=url, status=str(r.status)) from None
+        missing = [p for p in st.expect_json if _json_path(data, p) is _MISSING]
+        if missing:
+            raise _StepFail(f"{method} {_short(url)}: в ответе нет полей {', '.join(missing)}", "api",
+                            self.mask(r.text[:MAX_BODY_CHARS]), method=method, url=url, status=str(r.status))
+        want = self.render(st.text)
+        if want and want not in r.text and want not in _unescaped(r.text, data if parsed else _MISSING):
+            raise _StepFail(f"{method} {_short(url)}: в ответе нет «{want[:80]}»", "api", self.mask(r.text[:MAX_BODY_CHARS]),
+                            method=method, url=url, status=str(r.status))
+        if st.save_as:
+            value = _json_path(data, st.save_path) if parsed and st.save_path else r.text.strip()
+            if value is _MISSING:
+                raise _StepFail(f"Поле {st.save_path} для переменной {st.save_as} не найдено в ответе", "api",
+                                self.mask(r.text[:MAX_BODY_CHARS]), method=method, url=url, status=str(r.status))
+            self._save_var(st.save_as, value)
+            res.detail += f"; {st.save_as} = {self.mask(self.vars[st.save_as])[:80]}"
+
+    async def exec_db(self, st: Step, res: StepResult) -> None:
+        if self.db_exec is None:
+            raise _Blocked("Выполнение запросов к БД недоступно.")
+        from agents.ui_check_db import MAX_ROWS_IN_REPORT, DbError
+        sql = self.render(st.sql)
+        try:
+            out = await asyncio.to_thread(self.db_exec, st.connection_id, sql)
+        except DbError as exc:
+            raise _StepFail(f"Запрос к БД не выполнен: {self.mask(str(exc))[:300]}", "db", self.mask(sql)[:2000],
+                            hint="Проверьте подключение в «Тестовых данных» и SQL (только чтение).") from exc
+        rows, cols = out.get("rows") or [], out.get("columns") or []
+        self.db_rows.append({"step": res.index, "db": out.get("db_name", ""), "sql": self.mask(sql)[:2000], "columns": cols,
+                             "rows": [[self.mask(str(v)) if isinstance(v, str) else v for v in r] for r in rows[:MAX_ROWS_IN_REPORT]],
+                             "row_count": out.get("row_count", len(rows)), "demo": bool(out.get("demo"))})
+        if out.get("demo"):
+            self._limit("Мок-режим: запросы к БД выполнены в демо-SQLite, а не в базе «Тестовых данных».")
+        res.detail = f"{out.get('db_name', '')}: строк {len(rows)}"
+        if st.expect_rows and not _rows_ok(len(rows), st.expect_rows):
+            raise _StepFail(f"Строк {len(rows)}, ожидалось {st.expect_rows.strip()}", "db", self.mask(sql)[:2000])
+        want = self.render(st.text)
+        if want:
+            first = [str(v) for v in (rows[0] if rows else [])]
+            if not any(want in v for v in first):
+                raise _StepFail(f"В первой строке нет значения «{want[:80]}»", "db", self.mask(sql)[:2000])
+        if st.save_as:
+            if not rows:
+                raise _StepFail(f"Запрос не вернул строк — переменная {st.save_as} не задана", "db", self.mask(sql)[:2000])
+            col = st.save_path.strip()
+            idx = next((i for i, c in enumerate(cols) if str(c).lower() == col.lower()), None) if col else 0
+            if idx is None:
+                raise _StepFail(f"Колонки {col} нет в результате ({', '.join(map(str, cols))})", "db", self.mask(sql)[:2000])
+            value = rows[0][idx]
+            self._save_var(st.save_as, "" if value is None else str(value))
+            res.detail += f"; {st.save_as} = {self.mask(self.vars[st.save_as])[:80]}"
 
     def _check_dom(self, nodes: list[Node], step: int | None) -> None:
         if len(nodes) < self.sc.checks.dom_min_nodes and self.dom == "ok":
@@ -409,9 +549,10 @@ class Runner:
 
     async def run(self) -> dict:
         n = len(self.steps)
-        self.progress(1, "Запуск браузера")
+        self.progress(1, "Запуск браузера" if self.s else "Запуск проверки")
         try:
-            await self.prepare()
+            if self.s:
+                await self.prepare()
             stop = False
             for st, res in zip(self.sc.steps, self.steps):
                 if stop:
@@ -423,11 +564,13 @@ class Runner:
                     await self.exec_step(st, res)
                     res.status = "ok"
                 except _StepFail as exc:
-                    res.status, res.detail = "fail", exc.title
-                    res.screenshot = res.screenshot or await self._safe_shot(f"fail-step-{res.index}")
-                    self.problems.append(Problem(severity="high", kind=exc.kind, title=f"Шаг {res.index}: {exc.title}",
+                    res.status, res.detail = "fail", self.mask(exc.title)
+                    if st.action not in NO_BROWSER:
+                        res.screenshot = res.screenshot or await self._safe_shot(f"fail-step-{res.index}")
+                    self.problems.append(Problem(severity="high", kind=exc.kind, title=self.mask(f"Шаг {res.index}: {exc.title}"),
                                                  detail=exc.detail, step=res.index, screenshot=res.screenshot,
-                                                 next_action="Сверьте ожидание шага с экраном на скриншоте."))
+                                                 method=exc.method, url=self.mask(exc.url), status=exc.status,
+                                                 next_action=exc.hint or "Сверьте ожидание шага с экраном на скриншоте."))
                     stop = self.sc.on_fail == "stop"
                 except ToolFailed as exc:
                     res.status, res.detail = "fail", str(exc)
@@ -438,8 +581,8 @@ class Runner:
                     stop = self.sc.on_fail == "stop"
                 finally:
                     res.ms = int((time.monotonic() - t0) * 1000)
-            self.progress(92, "Итоговая проверка страницы")
-            if not self.blocked_reason:
+            self.progress(92, "Итоговая проверка страницы" if self.browser_used else "Итог")
+            if not self.blocked_reason and self.browser_used:
                 await self.collect(None)
                 self._check_dom(await self.snapshot(force=True), None)
                 await self._safe_shot("final")
@@ -460,6 +603,8 @@ class Runner:
                     res.detail = self.blocked_reason
 
     async def _safe_shot(self, name: str) -> str:
+        if self.s is None:
+            return ""
         try:
             return await self.shot(name)
         except (ToolFailed, BrowserUnavailable):
@@ -481,19 +626,26 @@ class Runner:
         line = (f"STATUS: {status} console_errors={console_errors} network_errors={network_errors} "
                 f"dom={self.dom} url={self.url or '-'}")
         done = sum(r.status == "ok" for r in self.steps)
-        checked = [f"Шагов выполнено: {done} из {len(self.steps)}",
-                   f"Сетевых запросов просмотрено: {self.requests_seen}",
-                   f"Сообщений консоли просмотрено: {len(self.console_rows)}"]
+        checked = [f"Шагов выполнено: {done} из {len(self.steps)}"]
+        if self.browser_used or self.s is not None and any(st.action not in NO_BROWSER for st in self.sc.steps):
+            checked += [f"Сетевых запросов просмотрено: {self.requests_seen}",
+                        f"Сообщений консоли просмотрено: {len(self.console_rows)}"]
+        if self.api_calls:
+            checked.append(f"Запросов к API: {self.api_calls}")
+        if self.db_rows:
+            checked.append(f"Запросов к БД: {len(self.db_rows)}")
         order = {"high": 0, "medium": 1}
         report = {
             "verdict": line, "status": status, "blocked_reason": self.blocked_reason,
             "counts": {"console": console_errors, "network": network_errors, "dom": self.dom,
-                       "steps_ok": done, "steps_total": len(self.steps)},
+                       "steps_ok": done, "steps_total": len(self.steps),
+                       "api": sum(p.kind == "api" for p in self.problems), "db": sum(p.kind == "db" for p in self.problems)},
             "url": self.url, "started_at": self.started_at, "duration_s": round(time.monotonic() - self.started, 1),
             "scenario": {"id": self.sc.id, "version": self.sc.version, "name": self.sc.name},
             "steps": [r.__dict__ for r in self.steps],
             "problems": [p.__dict__ for p in sorted(self.problems, key=lambda p: order.get(p.severity, 9))],
             "ignored": self.ignored, "limitations": self.limitations, "checked": checked, "shots": self.shots,
+            "db": self.db_rows,
         }
         self._write(report)
         return report
@@ -512,9 +664,57 @@ class _Blocked(Exception):
 
 
 class _StepFail(Exception):
-    def __init__(self, title: str, kind: str, detail: str = ""):
+    def __init__(self, title: str, kind: str, detail: str = "", *, method: str = "", url: str = "", status: str = "",
+                 hint: str = ""):
         super().__init__(title)
         self.title, self.kind, self.detail = title, kind, detail
+        self.method, self.url, self.status, self.hint = method, url, status, hint
+
+
+_MISSING = object()
+
+
+def _unescaped(text: str, data=_MISSING) -> str:
+    """JSON-ответ с кириллицей как \\uXXXX → читаемый текст для проверки «в ответе есть …»."""
+    if data is _MISSING:
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return ""
+    return json.dumps(data, ensure_ascii=False)
+
+
+def _json_path(data, path: str):
+    """Значение по пути «items.0.id» (точки; число — индекс массива). Нет — _MISSING."""
+    cur = data
+    for part in [p for p in path.strip().split(".") if p != ""]:
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        elif isinstance(cur, list) and part.lstrip("-").isdigit() and -len(cur) <= int(part) < len(cur):
+            cur = cur[int(part)]
+        else:
+            return _MISSING
+    return cur
+
+
+def _status_ok(status: int, expect: str) -> bool:
+    if not STATUS_RE.match(expect):
+        return 200 <= status < 300
+    for item in expect.split(","):
+        item = item.strip().lower()
+        if item.endswith("xx") and str(status)[0] == item[0]:
+            return True
+        if item == str(status):
+            return True
+    return False
+
+
+def _rows_ok(n: int, expect: str) -> bool:
+    m = ROWS_RE.match(expect)
+    if not m:
+        return True
+    op, want = m[1] or "=", int(m[2])
+    return {"=": n == want, ">=": n >= want, "<=": n <= want, ">": n > want, "<": n < want}[op]
 
 
 def _short(url: str, size: int = 110) -> str:

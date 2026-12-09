@@ -5,7 +5,7 @@ import { fetchEtherState } from "@/lib/etherApi";
 import { MessagesSquare } from "lucide-react";
 
 import { useCallback, useEffect, useState, type ComponentType, type ReactNode } from "react";
-import { BookOpen, ChevronRight, Cpu, Database, FileSearch, GitBranch, HardDrive, Network, Play, Rocket, Ticket } from "lucide-react";
+import { BookOpen, ChevronRight, Cpu, Database, FileSearch, GitBranch, HardDrive, MonitorCheck, Network, Play, Rocket, Ticket } from "lucide-react";
 
 import { Modal, Tabs } from "@/components/ui";
 import { LlmProvidersPanel, SystemStoresPanel } from "@/components/settings/LlmSettings";
@@ -14,12 +14,14 @@ import ConfluenceSettingsModal from "@/components/settings/ConfluenceSettingsMod
 import KafkaMetricsSettingsModal from "@/components/settings/KafkaMetricsSettingsModal";
 import TestDataSettingsModal from "@/components/settings/TestDataSettingsModal";
 import PvsSettingsModal from "@/components/settings/PvsSettingsModal";
+import UiCheckSettingsModal from "@/components/settings/UiCheckSettingsModal";
 import AqaSettingsModal from "@/components/aqa/AqaSettingsModal";
 import { BackupPanel } from "@/components/BackupModal";
 import { getCorpAuthStatus, getProviders, listTestDataConnections } from "@/lib/api";
 import { getSettings } from "@/lib/settingsApi";
 import { getAqaSettings } from "@/lib/aqaApi";
 import { getPixso } from "@/lib/pixso";
+import { getUiConnection } from "@/lib/uiCheckApi";
 
 /**
  * «Настройки» — три вкладки: «Интеграции» (внешние сервисы и модели), «Подключения» (MCP, Kafka и базы данных),
@@ -31,8 +33,8 @@ import { getPixso } from "@/lib/pixso";
  * (запрос в модель, в базу) — по кнопке внутри окна.
  */
 
-type PanelId = "jira" | "confluence" | "testops" | "bitbucket" | "jenkins" | "llm" | "kafka" | "testdata" | "stores" | "pvs" | "ether" | "pixso";
-const PANEL_IDS: PanelId[] = ["jira", "confluence", "testops", "bitbucket", "jenkins", "llm", "kafka", "testdata", "stores", "pvs", "ether", "pixso"];
+type PanelId = "jira" | "confluence" | "testops" | "bitbucket" | "jenkins" | "llm" | "kafka" | "testdata" | "stores" | "pvs" | "ether" | "pixso" | "uicheck";
+const PANEL_IDS: PanelId[] = ["jira", "confluence", "testops", "bitbucket", "jenkins", "llm", "kafka", "testdata", "stores", "pvs", "ether", "pixso", "uicheck"];
 
 type TabId = "integrations" | "connections" | "backup";
 const TABS: { id: TabId; label: string }[] = [
@@ -64,6 +66,7 @@ const TAB_ROWS: Record<Exclude<TabId, "backup">, Row[]> = {
       { id: "pvs", icon: FileSearch, title: "PVS MCP", description: "Логи ИФТ, сервисная учётная запись и проверка подключения" },
       { id: "ether", icon: MessagesSquare, title: "Эфир MCP", description: "Чат, почта, встречи и рассылка виджетов · вход в браузере" },
       { id: "pixso", icon: BookOpen, title: "Pixso MCP", description: "Доступ к экранам и слоям для генерации тестов" },
+      { id: "uicheck", icon: MonitorCheck, title: "Проверка UI", description: "Вход на стенд: браузер или сертификат и пароль" },
       { id: "kafka", icon: Network, title: "Kafka", description: "Поток для «Метрик ОД»: SASL, SSL, сертификаты" },
       { id: "testdata", icon: Database, title: "Базы для тестовых данных", description: "Подключения к внешним БД и JDBC-драйверы" },
       { id: "stores", icon: HardDrive, title: "Служебные хранилища", description: "PostgreSQL самого приложения" },
@@ -99,8 +102,9 @@ function writeUrl(tab: TabId, panel: PanelId | null) {
 
 /** Каждый запрос — сам по себе: упал один, остальные строки всё равно показывают своё. */
 async function loadChips(): Promise<Partial<Record<PanelId, Chip>>> {
-  const [providers, corp, settings, conns, aqa, ether, pixso] = await Promise.allSettled([
+  const [providers, corp, settings, conns, aqa, ether, pixso, uicheck] = await Promise.allSettled([
     getProviders(), getCorpAuthStatus(), getSettings(), listTestDataConnections(), getAqaSettings(), fetchEtherState(), getPixso(),
+    getUiConnection(),
   ]);
   const chips: Partial<Record<PanelId, Chip>> = {};
 
@@ -137,6 +141,13 @@ async function loadChips(): Promise<Partial<Record<PanelId, Chip>>> {
       : a.jenkinsUser && a.jenkinsToken ? { tone: "ok", text: "Подключено" } : { tone: "warn", text: "Нужны логин и токен" };
   }
   if (ether.status === "fulfilled") { const e = ether.value; chips.ether = e.source === "cookie" || e.state === "connected" ? {tone:"ok",text:"Подключено"} : e.source === "env" ? {tone:"ok",text:"Из окружения"} : e.source === "broken" ? {tone:"bad",text:"Ошибка хранилища"} : {tone:"idle",text:"Не настроено"}; }
+  if (uicheck.status === "fulfilled") {
+    const u = uicheck.value;
+    chips.uicheck = u.source === "unavailable" ? { tone: "bad", text: "Ошибка хранилища" }
+      : u.method === "browser" ? { tone: "idle", text: "Через браузер" }
+      : u.cert_path ? { tone: "ok", text: u.has_cert_password ? "Сертификат и пароль" : "Сертификат без пароля" }
+      : { tone: "warn", text: "Нет сертификата" };
+  }
   if (pixso.status === "fulfilled") chips.pixso = pixso.value.configured ? { tone: "ok", text: "Токен настроен" } : { tone: "idle", text: "Нужен токен" };
   return chips;
 }
@@ -269,6 +280,7 @@ export default function SettingsSection() {
       <ConfluenceSettingsModal open={panel === "confluence"} onClose={close} />
       <KafkaMetricsSettingsModal open={panel === "kafka"} onClose={close} onSaved={refreshChips} />
       <PvsSettingsModal open={panel === "pvs"} onClose={close} />
+      <UiCheckSettingsModal open={panel === "uicheck"} onClose={close} onChanged={refreshChips} />
       <EtherSettingsModal open={panel === "ether"} onClose={close} onChanged={refreshChips} />
       <TestDataSettingsModal open={panel === "testdata"} onClose={close} onChanged={refreshChips} />
       <AqaSettingsModal open={panel === "testops"} only="testops" onClose={close} onSaved={refreshChips} />
@@ -280,6 +292,6 @@ export default function SettingsSection() {
 
 /** Строки, у которых есть состояние: пока оно грузится, вместо него — заглушка. */
 const STATUS_ROWS: Partial<Record<PanelId, true>> = {
-  ether: true,
+  ether: true, uicheck: true,
   jira: true, confluence: true, testops: true, bitbucket: true, jenkins: true, llm: true, kafka: true, testdata: true,
 };

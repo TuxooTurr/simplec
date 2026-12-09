@@ -36,7 +36,8 @@ def _commits(branch: str) -> list[dict]:
 
 
 def _commit(cid: str) -> dict:
-    for b in ("", "develop"):
+    # Все ветки: «По сотрудникам» открывает коммиты и из feature-веток.
+    for b in ("", *BRANCHES):
         for c in _commits(b):
             if c["id"] == cid or c["displayId"] == cid:
                 return c

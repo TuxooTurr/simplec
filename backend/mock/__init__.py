@@ -20,7 +20,7 @@ import time
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
-from backend.mock import confluence, devtools, jira
+from backend.mock import confluence, devtools, jira, uicheck_api
 from backend.mock.common import Reply
 
 logger = logging.getLogger("shark.mock")
@@ -42,7 +42,9 @@ def route(method: str, url: str, params: dict, body: Any) -> Reply:
     host = parts.hostname or ""
     try:
         reply = None
-        if path.startswith(_CONFLUENCE_PATHS) or (path == "/rest/pat/latest/tokens" and "confluence" in host):
+        if host == uicheck_api.HOST:
+            reply = uicheck_api.handle(method, path, q, body)
+        elif path.startswith(_CONFLUENCE_PATHS) or (path == "/rest/pat/latest/tokens" and "confluence" in host):
             reply = confluence.handle(method, path, q, body)
         elif path.startswith("/rest/api/1.0/") or "/plugins/servlet/applinks/" in path or "/rest/access-tokens/" in path:
             reply = devtools.bitbucket(method, path, q, body)

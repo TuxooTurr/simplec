@@ -1,12 +1,13 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Info, ListChecks, Loader2, MonitorCheck, Plus, Search, Trash2, TriangleAlert } from "lucide-react";
+import { Info, KeyRound, ListChecks, Loader2, MonitorCheck, Plus, Search, Trash2, TriangleAlert } from "lucide-react";
 import { Button, Modal, Tabs } from "@/components/ui";
 import { usePanelRefresh } from "@/components/ui/RefreshButton";
 import NewScenarioForm from "@/components/uicheck/NewScenarioForm";
 import RunView, { VERDICT_STYLE } from "@/components/uicheck/RunView";
 import ScenarioEditor from "@/components/uicheck/ScenarioEditor";
+import UiCheckSettingsModal from "@/components/settings/UiCheckSettingsModal";
 import { useWorkspace } from "@/contexts/WorkspaceContext";
 import { openForm } from "@/lib/backgroundForms";
 import { notify } from "@/lib/notifications";
@@ -14,7 +15,7 @@ import {
   deleteRun, getHealth, getRun, getScenario, listRuns, listScenarios,
   type UiHealth, type UiRun, type UiScenario, type UiScenarioSummary,
 } from "@/lib/uiCheckApi";
-import { takeDrafts, useDraftInbox, useUiRuns, watchUiRun } from "@/lib/uiCheckWatch";
+import { takeDrafts, useDraftInbox, useScenariosVersion, useUiRuns, watchUiRun } from "@/lib/uiCheckWatch";
 
 type Editing = { scenario: UiScenario; warnings: string[]; key: number };
 const fmtWhen = (iso: string) => (iso ? new Date(iso).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : "—");
@@ -42,6 +43,8 @@ export default function UiCheckSection() {
   const [pendingSwitch, setPendingSwitch] = useState<(() => void) | null>(null);
   const [confirmDeleteRun, setConfirmDeleteRun] = useState<UiRun | null>(null);
   const [busy, setBusy] = useState(false);
+  const [connOpen, setConnOpen] = useState(false);
+  const scenariosVersion = useScenariosVersion();
   const dirtyRef = useRef(false);
   const nonce = useRef(0);
   const live = useUiRuns();
@@ -62,6 +65,9 @@ export default function UiCheckSection() {
     const q = new URLSearchParams(window.location.search).get("run");
     if (q) { setTab("runs"); setRunId(q); }
   }, [refresh]);
+
+  // Форма «Из OpenAPI» сохранила несколько сценариев — перечитать список.
+  useEffect(() => { if (scenariosVersion) loadList(); }, [scenariosVersion, loadList]);
 
   // Заменить открытый сценарий — с вопросом, если в нём несохранённые правки.
   const guard = useCallback((action: () => void) => {
@@ -150,6 +156,10 @@ export default function UiCheckSection() {
           </span>
         )}
         <span className="flex-1" />
+        <Button variant="ghost" icon={<KeyRound className="h-3.5 w-3.5" />} onClick={() => setConnOpen(true)}
+          title="Подключение к стенду: через браузер или по сертификату и паролю">
+          Подключение{health?.auth && <span className="ml-1 text-text-muted">· {health.auth.method === "cert_password" ? (health.auth.ready ? "сертификат" : "нет сертификата") : "браузер"}</span>}
+        </Button>
         <Button icon={<Plus className="h-3.5 w-3.5" />} onClick={newScenario}>Новый сценарий</Button>
       </div>
 
@@ -259,6 +269,7 @@ export default function UiCheckSection() {
           </div>
       </div>
 
+      <UiCheckSettingsModal open={connOpen} onClose={() => setConnOpen(false)} onChanged={loadHealth} />
       <Modal open={!!pendingSwitch} onClose={() => setPendingSwitch(null)} title="Несохранённые изменения" minimizable={false}
         footer={<div className="flex justify-end gap-2">
           <Button variant="ghost" onClick={() => setPendingSwitch(null)}>Остаться</Button>

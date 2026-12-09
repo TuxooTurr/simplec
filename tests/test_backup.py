@@ -350,3 +350,37 @@ def test_пароли_подключений_бд_по_выбору_перено
     r = bk.import_backup(bk.ImportBody(backup=b, sections=["test_data"]), db=db, user={"login": "tester"})
     assert not r["errors"]
     assert json.loads((data / "testdata_connections.json").read_text("utf-8"))[0]["password"] == "s3cret"
+
+
+def test_корзины_всех_генераторов_в_разделе_генераторы_событий(env):
+    db, data = env
+    stores = {"incident_gen.json": {"baskets": [{"id": "b1", "messages": [{"number": "INC1"}]}]},
+              "incident_chat.json": {"baskets": [{"id": "c1", "cis": ["CI002"]}]},
+              "mpr_gen.json": {"examples": [], "baskets": [{"id": "m1", "params": {"scenario": "Change"}}]}}
+    for name, value in stores.items():
+        (data / name).write_text(json.dumps(value), "utf-8")
+    files = bk.export("event_generators", db=db)["server"]["files"]
+    assert set(stores) <= set(files)
+    for name in stores:
+        (data / name).unlink()
+    result = bk.restore(db, {"files": files, "tables": {}}, {"event_generators"}, mode="replace")
+    assert not result["errors"]
+    assert {n: json.loads((data / n).read_text())["baskets"][0]["id"] for n in stores} == \
+        {"incident_gen.json": "b1", "incident_chat.json": "c1", "mpr_gen.json": "m1"}
+
+
+# Хранилища, которые намеренно относятся к «Настройкам и общему».
+_SETTINGS_STORES = {"llm_bridge.json", "pvs_credentials.json"}
+
+
+def test_каждое_хранилище_привязано_к_разделу_копии():
+    """Новое хранилище DATA_DIR / "x.json" без строки в FILE_SECTION молча уходит в «Настройки» и пропадает из
+    выгрузки своего раздела — так было с корзинами МПР."""
+    import re
+    from pathlib import Path
+    root = Path(bk.__file__).resolve().parents[2]
+    found = set()
+    for folder in ("db", "backend/api", "agents"):
+        for f in (root / folder).glob("*.py"):
+            found |= set(re.findall(r'DATA_DIR\s*/\s*"([\w.-]+\.json)"', f.read_text("utf-8")))
+    assert found - set(bk.FILE_SECTION) - _SETTINGS_STORES == set()

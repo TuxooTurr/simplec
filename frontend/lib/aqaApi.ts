@@ -196,6 +196,45 @@ const qs = (p: Record<string, string | boolean | undefined>) => {
 
 export const getAqaBranches = (filter = "", refresh = false) => fetchJson<AqaBranches>(`/api/aqa/branches${qs({ filter, refresh })}`);
 export const getAqaCommits = (branch = "", refresh = false) => fetchJson<AqaCommits>(`/api/aqa/commits${qs({ branch, refresh })}`);
+
+/* ── Bitbucket по сотрудникам ─────────────────────────────────────────────── */
+
+/** Сотрудник для выбора: из справочника людей (key «p:<id>») или автор Bitbucket вне справочника («a:<логин>»). */
+export interface AqaEmployee {
+  key: string; name: string; inDirectory: boolean;
+  /** Логины Bitbucket, с которыми сопоставлен. */
+  logins: string[];
+  /** Коммитов за последние дни (days в ответе списка). */
+  commits: number;
+  /** Из справочника, но в Bitbucket за эти дни не найден (нет коммитов или не задан логин Jira). */
+  matched: boolean;
+}
+export interface AqaEmployees { employees: AqaEmployee[]; days: number; partial: boolean; loadedAt: string }
+
+/** Коммит сотрудника: ветки, где он есть (невлитые — первыми); files/added/removed — null, если не посчитаны. */
+export interface AqaEmployeeCommit extends AqaCommit {
+  branches: string[]; merge: boolean; login: string;
+  files: number | null; added: number | null; removed: number | null; truncated: boolean;
+}
+export interface AqaEmployeeBranch { name: string; default: boolean; commits: number; files: number; added: number; removed: number; last: string }
+export interface AqaEmployeeCommits {
+  employee: { key: string; name: string; inDirectory: boolean; logins: string[] };
+  from: string; to: string; repo: string; repoUrl: string; defaultBranch: string;
+  totals: { commits: number; merges: number; files: number; filesUnique: number; added: number; removed: number;
+    /** По скольким коммитам посчитаны файлы и строки и сколько можно было (без merge). */
+    counted: number; countable: number };
+  branches: AqaEmployeeBranch[];
+  commits: AqaEmployeeCommit[];
+  scan: { branches: number; branchesSkippedOld: number; branchesMore: boolean; pagesCut: string[] };
+  /** Выборка неполная — почему, в notes. */
+  partial: boolean; notes: string[];
+  loadedAt: string;
+}
+
+export const getAqaEmployees = (refresh = false) => fetchJson<AqaEmployees>(`/api/aqa/employees${qs({ refresh })}`);
+export const getAqaEmployeeCommits = (employee: string, from: string, to: string, refresh = false) =>
+  fetchJson<AqaEmployeeCommits>(`/api/aqa/employee-commits${qs({ employee, from, to, refresh })}`);
+
 export const getAqaTestops = (refresh = false) => fetchJson<AqaTestops>(`/api/aqa/testops${qs({ refresh })}`);
 export const getAqaResult = (id: number) => fetchJson<AqaResultDetails>(`/api/aqa/testops/result/${id}`);
 export const getAqaAttachment = (id: number) => fetchJson<AqaAttachmentContent>(`/api/aqa/testops/attachment/${id}`);

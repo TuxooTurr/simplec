@@ -6,7 +6,7 @@ import AqaIssueModal from "@/components/aqa/AqaIssueModal";
 import AqaNewIssue from "@/components/aqa/AqaNewIssue";
 import AqaSettingsModal from "@/components/aqa/AqaSettingsModal";
 import CommitModal from "@/components/aqa/CommitModal";
-import CommitsCard from "@/components/aqa/CommitsCard";
+import CommitsCard, { type CommitsMode } from "@/components/aqa/CommitsCard";
 import JenkinsRunModal from "@/components/aqa/JenkinsRunModal";
 import LaunchesCard from "@/components/aqa/LaunchesCard";
 import LaunchModal from "@/components/aqa/LaunchModal";
@@ -25,6 +25,7 @@ const VIEW_KEY = "st_aqa_view";
 const ZOOM_KEY = "st_aqa_zoom";
 const COLOR_KEY = "st_aqa_color";
 const BRANCH_KEY = "st_aqa_branch";
+const MODE_KEY = "st_aqa_commits_mode";
 
 type Load<T> = { data: T | null; err: string; busy: boolean };
 const EMPTY = { data: null, err: "", busy: false };
@@ -50,6 +51,7 @@ export default function AqaTrackingSection() {
   const [road, setRoad] = useState<Load<AqaRoadmap>>(EMPTY);
   const [open, setOpen] = useState(false);
   const [branch, setBranch] = useState<string | null>(null);
+  const [mode, setMode] = useState<CommitsMode>("branch");
   const [launch, setLaunch] = useState<{ open: boolean; id: number | null }>({ open: false, id: null });
   const [commit, setCommit] = useState<string | null>(null);
   const [issueKey, setIssueKey] = useState<string | null>(null);
@@ -62,6 +64,7 @@ export default function AqaTrackingSection() {
     setView(readLs(VIEW_KEY, "timeline") === "list" ? "list" : "timeline");
     setColorBy(readLs(COLOR_KEY, "status") === "assignee" ? "assignee" : "status");
     setBranch(readLs(BRANCH_KEY, ""));
+    setMode(readLs(MODE_KEY, "branch") === "people" ? "people" : "branch");
     const raw = readLs(ZOOM_KEY, "");
     const z = Number(raw);
     if (raw !== "" && Number.isFinite(z) && z >= 0) setDayW(z);     // 0 — «3 квартала»
@@ -148,6 +151,7 @@ export default function AqaTrackingSection() {
   const pickView = (v: "timeline" | "list") => { setView(v); writeLs(VIEW_KEY, v); };
   const pickZoom = (w: number) => { setDayW(w); writeLs(ZOOM_KEY, String(w)); };
   const pickColor = (c: ColorBy) => { setColorBy(c); writeLs(COLOR_KEY, c); };
+  const pickMode = (m: CommitsMode) => { setMode(m); writeLs(MODE_KEY, m); };
   const pickBranch = (b: string) => { setBranch(b); writeLs(BRANCH_KEY, b); loadCommits(false, b); };
 
   /** Эпики роадмапа меняются прямо с графика: сохраняем в настройках (маркеры — масками, они не меняются) и перечитываем. */
@@ -188,7 +192,8 @@ export default function AqaTrackingSection() {
         {/* Одинаковая высота виджетов: списки внутри дотягиваются до низа и прокручиваются */}
         <div className="grid grid-cols-1 gap-4 lg:h-[540px] lg:grid-cols-2">
           <CommitsCard ok={!!settings?.bitbucketOk} state={commits} branch={branch ?? ""} onBranch={pickBranch}
-            onRefresh={() => loadCommits(true, branch ?? "")} onSettings={() => setOpen(true)} onOpen={setCommit} />
+            onRefresh={() => loadCommits(true, branch ?? "")} onSettings={() => setOpen(true)} onOpen={setCommit}
+            mode={mode} onMode={pickMode} repoKey={settings?.bitbucketUrl ?? ""} />
           <LaunchesCard ok={!!settings?.testopsOk} state={testops} onRefresh={() => loadTestops(true)} onSettings={() => setOpen(true)}
             onOpen={id => setLaunch({ open: true, id })} />
         </div>

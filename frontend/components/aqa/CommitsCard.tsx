@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { Check, ChevronDown, ChevronRight, GitBranch, GitCommitHorizontal, Loader2, Search } from "lucide-react";
+import EmployeeCommits from "@/components/aqa/EmployeeCommits";
 import { Card, Kpi, Problem, ago, fmtWhen } from "@/components/aqa/widgets";
 import { getAqaBranches, type AqaBranches, type AqaCommits } from "@/lib/aqaApi";
 
@@ -106,18 +107,41 @@ function Daily({ daily }: { daily: AqaCommits["daily"] }) {
   );
 }
 
+export type CommitsMode = "branch" | "people";
+
+/** Переключатель режима карточки: коммиты ветки ↔ изменения по сотрудникам. */
+function ModeSwitch({ mode, onMode }: { mode: CommitsMode; onMode: (m: CommitsMode) => void }) {
+  const items: { id: CommitsMode; label: string; title: string }[] = [
+    { id: "branch", label: "Ветка", title: "Коммиты выбранной ветки: сегодня, 7 дней, всего" },
+    { id: "people", label: "По сотрудникам", title: "Изменения одного сотрудника за период по всем веткам" },
+  ];
+  return (
+    <div role="group" aria-label="Режим" className="inline-flex flex-shrink-0 rounded-md border border-border-main p-0.5">
+      {items.map(x => (
+        <button key={x.id} type="button" aria-pressed={mode === x.id} title={x.title} onClick={() => onMode(x.id)}
+          className={`rounded px-2 py-0.5 text-xs transition-colors ${mode === x.id ? "bg-primary text-white" : "text-text-muted hover:text-text-main"}`}>
+          {x.label}</button>
+      ))}
+    </div>
+  );
+}
+
 /**
  * Виджет коммитов репозитория автотестов: ветка, сегодня / 7 дней / всего, столбики по дням, авторы недели
- * и последние коммиты (щелчок — окно коммита: файлы и строки, onOpen).
+ * и последние коммиты (щелчок — окно коммита: файлы и строки, onOpen). Режим «По сотрудникам» — EmployeeCommits.
  */
-export default function CommitsCard({ ok, state, branch, onBranch, onRefresh, onSettings, onOpen }: {
+export default function CommitsCard({ ok, state, branch, onBranch, onRefresh, onSettings, onOpen, mode, onMode, repoKey }: {
   ok: boolean; state: Load<AqaCommits>; branch: string; onBranch: (b: string) => void; onRefresh: () => void; onSettings: () => void;
-  onOpen: (hash: string) => void;
+  onOpen: (hash: string) => void; mode: CommitsMode; onMode: (m: CommitsMode) => void;
+  /** Ссылка на репозиторий из настроек: ключ кэша режима «По сотрудникам». */
+  repoKey: string;
 }) {
   const d = state.data;
+  const modeSwitch = ok ? <ModeSwitch mode={mode} onMode={onMode} /> : null;
+  if (mode === "people") return <EmployeeCommits ok={ok} repoUrl={repoKey} modeSwitch={modeSwitch} onSettings={onSettings} onOpen={onOpen} />;
   return (
     <Card icon={<GitCommitHorizontal className="h-4 w-4 text-primary" />} title="Коммиты автотестов" link={d?.repoUrl}
-      extra={ok && <BranchPicker value={branch} onChange={onBranch} disabled={!!state.err && !d} />} onRefresh={onRefresh} busy={state.busy}>
+      extra={ok && <>{modeSwitch}<BranchPicker value={branch} onChange={onBranch} disabled={!!state.err && !d} /></>} onRefresh={onRefresh} busy={state.busy}>
       {!ok ? <Problem err="Репозиторий Bitbucket не подключён." onSettings={onSettings} />
         : state.err ? <Problem err={state.err} onSettings={onSettings} />
         : !d ? <p className="flex items-center gap-2 text-sm text-text-muted"><Loader2 className="h-4 w-4 animate-spin" /> Считаю коммиты…</p>

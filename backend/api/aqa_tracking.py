@@ -4,6 +4,8 @@
   • Bitbucket (stash): коммиты репозитория автотестов — за сегодня, за 7 дней (с сегодняшним), всего, по дням за две
     недели, последние и авторы недели; по коммиту — файлы и строки добавлено/удалено. Ветка выбирается (по умолчанию — ветка по умолчанию репозитория); считаются
     коммиты, как их показывает Bitbucket (с merge-коммитами).
+    Режим «По сотрудникам»: изменения одного человека за период (сегодня, 7, 30 дней или свои даты) по всем
+    недавно изменённым веткам — коммиты, ветки, файлы и строки +/−; как просматриваются ветки — у bb_scan.
   • Allure TestOps: запуски проекта — сколько сегодня, последние с кейсами по статусам, кейсы всех запусков за сегодня;
     по запуску — подробности: кейсы с результатами.
   • Роадмап: эпики AQA (ключи в настройках) с задачами и дефектами — их стори/задачи/дефекты по Epic Link и задачи,
@@ -22,6 +24,8 @@ API-токен TestOps вставляется в настройках (по па
   POST /api/aqa/bitbucket/token-from-login   — маркер Bitbucket по логину/паролю
   GET  /api/aqa/branches?filter=             — ветки репозитория
   GET  /api/aqa/commits?branch=&refresh=     — коммиты ветки (пусто — ветка по умолчанию)
+  GET  /api/aqa/employees?refresh=           — сотрудники: справочник людей и авторы Bitbucket за 30 дней
+  GET  /api/aqa/employee-commits?employee=&from=&to=&refresh= — изменения сотрудника за период: коммиты, ветки, строки
   GET  /api/aqa/testops?refresh=             — запуски
   GET  /api/aqa/testops/launch/{id}          — запуск подробно: кейсы с результатами
   GET  /api/aqa/testops/result/{id}          — результат кейса: описание, ошибка, шаги (какой упал), вложения
@@ -57,7 +61,7 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from backend.api import http_pool
 from pydantic import BaseModel, Field
@@ -460,6 +464,251 @@ def bb_file_diff(cfg: dict, commit_id: str, path: str, src_path: str = "") -> di
         cut.append(h)
         total += len(h)
     return {"path": path, "binary": bool(d.get("binary")), "hunks": [h for h in cut if h], "truncated": truncated}
+
+
+# ── Bitbucket: изменения по сотрудникам ──────────────────────────────────────
+#
+# В Bitbucket Server нет фильтра коммитов по автору, поэтому период просматривается по веткам:
+#   • ветки — недавно изменённые сверху (orderBy=MODIFICATION), не больше EMP_MAX_BRANCHES; когда подряд
+#     EMP_OLD_STREAK веток последний коммит старше начала периода — дальше ветки ещё старее, просмотр заканчивается;
+#   • ветка по умолчанию — все её коммиты периода; остальные ветки — с since=<ветка по умолчанию>, то есть только то,
+#     чего в ней ещё нет. Влитое в ветку по умолчанию относится к ней, невлитое — к своей ветке. Коммит, который есть
+#     в нескольких невлитых ветках (одна сделана от другой), показывается во всех;
+#   • страницы коммитов ветки — пока последний коммит страницы не старше начала периода, не больше EMP_MAX_PAGES.
+# Автор коммита сопоставляется со справочником людей (people.json): логин Jira (jiraName — тот же логин Сигмы, что в
+# Bitbucket), отображаемое имя Jira (jiraDisplay) или ФИО. Кого нет в справочнике — показывается как автор Bitbucket.
+# Файлы и строки +/− считаются по diff коммита (как в окне коммита) для первых EMP_STATS_LIMIT коммитов, merge-коммиты
+# в строки не входят: их diff — это всё влитое, сумма задвоится. Что не просмотрено или не посчитано — помечается.
+
+EMP_MAX_BRANCHES = 60                  # веток за один просмотр периода
+EMP_OLD_STREAK = 3                     # подряд «старых» веток — конец просмотра
+EMP_PAGE = 200                         # коммитов на страницу
+EMP_MAX_PAGES = 10                     # страниц на ветку
+EMP_STATS_LIMIT = 60                   # коммитов, по которым считаются файлы и строки
+EMP_MAX_DAYS = 92                      # самый длинный период
+EMPLOYEE_SCAN_DAYS = 30                # период, по которому собирается список авторов
+_EMP_WORKERS = 6
+
+
+def _ts(c: dict) -> int:
+    return int(c.get("committerTimestamp") or c.get("authorTimestamp") or 0)
+
+
+def _author_keys(a: dict) -> set[str]:
+    """Как узнать автора: логин, отображаемое имя, почта до @ — в нижнем регистре."""
+    keys = {str(a.get("name") or "").strip().lower(), str(a.get("displayName") or "").strip().lower(),
+            str(a.get("emailAddress") or "").split("@")[0].strip().lower()}
+    return {k for k in keys if k}
+
+
+def _person_keys(p: dict) -> set[str]:
+    keys = {str(p.get("jiraName") or "").strip().lower(), str(p.get("jiraDisplay") or "").strip().lower(),
+            str(p.get("name") or "").strip().lower()}
+    return {k for k in keys if k}
+
+
+def _branch_commits(cfg: dict, branch: dict, since_ms: int, default: str) -> dict:
+    """Коммиты ветки, не старше since_ms (новые сверху): {values, newest, pagesCut}."""
+    params: dict[str, Any] = {"until": _ref(branch["name"]), "limit": EMP_PAGE, "start": 0}
+    if default and branch["name"] != default:
+        params["since"] = _ref(default)
+    out: list[dict] = []
+    newest = 0
+    for page in range(EMP_MAX_PAGES):
+        data = _http("Bitbucket", "GET", f"{_repo_url(cfg)}/commits", cfg["ssl_verify"], token=cfg["token"], params=params.copy())
+        values = data.get("values") or []
+        for c in values:
+            ts = _ts(c)
+            newest = max(newest, ts)
+            if ts >= since_ms:
+                out.append(c)
+        more = not data.get("isLastPage", True) and data.get("nextPageStart") is not None
+        if not more or not values or _ts(values[-1]) < since_ms:
+            return {"values": out, "newest": newest, "pagesCut": False}
+        params["start"] = int(data["nextPageStart"])
+    return {"values": out, "newest": newest, "pagesCut": True}
+
+
+def bb_scan(cfg: dict, since_ms: int, until_ms: int) -> dict:
+    """Все коммиты периода [since_ms, until_ms) по веткам — см. описание выше.
+    → {commits: {hash: {c, branches}}, branchesScanned, branchesMore, pagesCut: [ветки], default}."""
+    from concurrent.futures import ThreadPoolExecutor
+    data = _http("Bitbucket", "GET", f"{_repo_url(cfg)}/branches", cfg["ssl_verify"], token=cfg["token"],
+                 params={"limit": EMP_MAX_BRANCHES, "orderBy": "MODIFICATION", "details": "false"})
+    branches = [{"name": str(b.get("displayId") or ""), "default": bool(b.get("isDefault"))}
+                for b in data.get("values") or [] if b.get("displayId")]
+    branches_more = not data.get("isLastPage", True)
+    default = next((b["name"] for b in branches if b["default"]), "")
+    if not default:
+        try:
+            d = _http("Bitbucket", "GET", f"{_repo_url(cfg)}/branches/default", cfg["ssl_verify"], token=cfg["token"])
+            default = str(d.get("displayId") or "")
+        except HTTPException:
+            default = ""
+    if default and all(b["name"] != default for b in branches):
+        branches.insert(0, {"name": default, "default": True})
+    # Ветка по умолчанию — первой: её коммиты нужны всегда, сколько бы веток ни было.
+    branches.sort(key=lambda b: not b["default"])
+
+    commits: dict[str, dict] = {}
+    pages_cut: list[str] = []
+    scanned = streak = 0
+    stopped = False
+    with ThreadPoolExecutor(_EMP_WORKERS) as pool:
+        for i in range(0, len(branches), _EMP_WORKERS):
+            batch = branches[i:i + _EMP_WORKERS]
+            for b, r in zip(batch, pool.map(lambda b: _branch_commits(cfg, b, since_ms, default), batch)):
+                scanned += 1
+                if r["pagesCut"]:
+                    pages_cut.append(b["name"])
+                for c in r["values"]:
+                    if _ts(c) >= until_ms:
+                        continue
+                    e = commits.setdefault(str(c.get("id", "")), {"c": c, "branches": []})
+                    if b["name"] not in e["branches"]:
+                        e["branches"].append(b["name"])
+                streak = 0 if b["default"] or r["newest"] >= since_ms else streak + 1
+            if streak >= EMP_OLD_STREAK:
+                stopped = True
+                break
+    rest = len(branches) - scanned
+    return {"commits": commits, "branchesScanned": scanned, "branchesSkippedOld": rest if stopped else 0,
+            "branchesMore": branches_more and not stopped, "pagesCut": pages_cut, "default": default}
+
+
+def _period(date_from: str, date_to: str) -> tuple[datetime, datetime]:
+    """Даты ГГГГ-ММ-ДД включительно → [начало первого дня, начало дня после последнего)."""
+    try:
+        d0 = datetime.strptime(date_from.strip(), "%Y-%m-%d")
+        d1 = datetime.strptime(date_to.strip(), "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(422, "Период: даты нужны в виде ГГГГ-ММ-ДД")
+    if d1 < d0:
+        raise HTTPException(422, "Период: дата окончания раньше даты начала")
+    if (d1 - d0).days + 1 > EMP_MAX_DAYS:
+        raise HTTPException(422, f"Период длиннее {EMP_MAX_DAYS} дней — выберите короче")
+    return d0, d1 + timedelta(days=1)
+
+
+def _scan_cached(cfg: dict, d0: datetime, d1: datetime, refresh: bool) -> dict:
+    return _cached(f"bbs:{cfg['url']}:{d0.date()}:{d1.date()}", refresh, lambda: bb_scan(cfg, _ms(d0), _ms(d1)))
+
+
+def employees(cfg: dict, people: list[dict], scan: dict) -> list[dict]:
+    """Сотрудники для выбора: справочник людей (кто сопоставился с автором — с его логином) и авторы Bitbucket
+    за EMPLOYEE_SCAN_DAYS дней, которых в справочнике нет. У каждого — коммитов за эти дни."""
+    authors: dict[str, dict] = {}
+    for e in scan["commits"].values():
+        a = (e["c"].get("author") or {})
+        login = str(a.get("name") or a.get("emailAddress") or a.get("displayName") or "").strip()
+        if not login:
+            continue
+        x = authors.setdefault(login.lower(), {"login": login, "name": str(a.get("displayName") or login),
+                                               "keys": set(), "commits": 0})
+        x["keys"] |= _author_keys(a)
+        x["commits"] += 1
+    out: list[dict] = []
+    used: set[str] = set()
+    for p in people:
+        pk = _person_keys(p)
+        hits = [k for k, a in authors.items() if a["keys"] & pk]
+        used.update(hits)
+        out.append({"key": f"p:{p.get('id', '')}", "name": str(p.get("name") or ""), "inDirectory": True,
+                    "logins": sorted(authors[k]["login"] for k in hits) or ([p["jiraName"]] if p.get("jiraName") else []),
+                    "commits": sum(authors[k]["commits"] for k in hits), "matched": bool(hits)})
+    for k, a in authors.items():
+        if k not in used:
+            out.append({"key": f"a:{a['login']}", "name": a["name"], "inDirectory": False, "logins": [a["login"]],
+                        "commits": a["commits"], "matched": True})
+    return sorted(out, key=lambda e: (-e["commits"], e["name"].lower()))
+
+
+def _employee_matcher(key: str, people: list[dict]) -> tuple[dict, set[str]]:
+    """Ключ сотрудника («p:<id>» — из справочника, «a:<логин>» — автор Bitbucket) → он сам и как узнать его коммиты."""
+    if key.startswith("p:"):
+        p = next((p for p in people if str(p.get("id", "")) == key[2:]), None)
+        if not p:
+            raise HTTPException(404, "Сотрудника нет в справочнике людей — обновите список")
+        return {"key": key, "name": str(p.get("name") or ""), "inDirectory": True}, _person_keys(p)
+    if key.startswith("a:") and key[2:].strip():
+        login = key[2:].strip()
+        return {"key": key, "name": login, "inDirectory": False}, {login.lower()}
+    raise HTTPException(422, "Не выбран сотрудник")
+
+
+def _stats_of(cfg: dict, hash_: str) -> Optional[dict]:
+    try:
+        return _cached(f"bbc:{cfg['url']}:{hash_.lower()}", False, lambda: bb_commit(cfg, hash_))
+    except HTTPException as e:
+        logger.warning("Трекинг AQA: не посчитаны строки коммита %s: %s", hash_[:11], e.detail)
+        return None
+
+
+def employee_commits(cfg: dict, people: list[dict], key: str, scan: dict, date_from: str, date_to: str) -> dict:
+    """Изменения сотрудника за период: коммиты (ветки, файлы, строки +/−), итоги и разбивка по веткам."""
+    from concurrent.futures import ThreadPoolExecutor
+    who, keys = _employee_matcher(key, people)
+    mine = [e for e in scan["commits"].values() if _author_keys(e["c"].get("author") or {}) & keys]
+    mine.sort(key=lambda e: -_ts(e["c"]))
+    default = scan["default"]
+    rows: list[dict] = []
+    for e in mine:
+        c = e["c"]
+        branches = sorted(e["branches"], key=lambda b: (b == default, b))     # невлитые ветки — первыми
+        a = c.get("author") or {}
+        rows.append({**_commit_view(c, cfg, _ts(c)), "branches": branches, "merge": len(c.get("parents") or []) > 1,
+                     "login": str(a.get("name") or ""), "files": None, "added": None, "removed": None, "truncated": False})
+    if not who["inDirectory"] and rows and rows[0]["author"]:
+        who["name"] = rows[0]["author"]
+    who["logins"] = sorted({r["login"] for r in rows if r["login"]})
+
+    countable = [r for r in rows if not r["merge"]]
+    todo = countable[:EMP_STATS_LIMIT]
+    paths: set[str] = set()
+    counted = 0
+    with ThreadPoolExecutor(_EMP_WORKERS) as pool:
+        for r, d in zip(todo, pool.map(lambda r: _stats_of(cfg, r["hash"]), todo)):
+            if not d:
+                continue
+            counted += 1
+            r["files"], r["added"], r["removed"] = d["totals"]["files"], d["totals"]["added"], d["totals"]["removed"]
+            r["truncated"] = bool(d.get("truncated") or d.get("filesMore"))
+            paths.update(f["path"] for f in d.get("files") or [])
+
+    by_branch: dict[str, dict] = {}
+    for r in rows:
+        for b in r["branches"]:
+            x = by_branch.setdefault(b, {"name": b, "default": b == default, "commits": 0, "added": 0, "removed": 0,
+                                         "files": 0, "last": ""})
+            x["commits"] += 1
+            x["added"] += r["added"] or 0
+            x["removed"] += r["removed"] or 0
+            x["files"] += r["files"] or 0
+            x["last"] = max(x["last"], r["date"])
+    notes: list[str] = []
+    if scan["branchesMore"]:
+        notes.append(f"Просмотрены {scan['branchesScanned']} недавно изменённых веток из большего числа — "
+                     "коммиты в остальных ветках не учтены")
+    if scan["pagesCut"]:
+        notes.append(f"В ветках {', '.join(scan['pagesCut'][:5])}{' и др.' if len(scan['pagesCut']) > 5 else ''} "
+                     f"коммитов больше {EMP_PAGE * EMP_MAX_PAGES} за период — учтены не все")
+    if len(countable) > counted:
+        notes.append(f"Файлы и строки посчитаны по {counted} коммитам из {len(countable)}"
+                     + (f" (не больше {EMP_STATS_LIMIT})" if len(countable) > EMP_STATS_LIMIT else ""))
+    if any(r["truncated"] for r in rows):
+        notes.append("Bitbucket обрезал большой diff у части коммитов — строки в них посчитаны не все")
+    return {
+        "employee": who, "from": date_from, "to": date_to, "repo": cfg["repo"], "defaultBranch": default,
+        "repoUrl": f"{cfg['base_url']}/projects/{cfg['project']}/repos/{cfg['repo']}/browse",
+        "totals": {"commits": len(rows), "merges": len(rows) - len(countable), "files": sum(r["files"] or 0 for r in rows),
+                   "filesUnique": len(paths), "added": sum(r["added"] or 0 for r in rows),
+                   "removed": sum(r["removed"] or 0 for r in rows), "counted": counted, "countable": len(countable)},
+        "branches": sorted(by_branch.values(), key=lambda x: (-x["commits"], x["name"])),
+        "commits": rows,
+        "scan": {"branches": scan["branchesScanned"], "branchesSkippedOld": scan["branchesSkippedOld"],
+                 "branchesMore": scan["branchesMore"], "pagesCut": scan["pagesCut"]},
+        "partial": bool(notes), "notes": notes,
+    }
 
 
 # ── Allure TestOps ───────────────────────────────────────────────────────────
@@ -1308,6 +1557,29 @@ def branches(filter: str = "", refresh: bool = False, db: Session = Depends(get_
 def commits(branch: str = "", refresh: bool = False, db: Session = Depends(get_db)) -> dict:
     cfg = _bb_ready(db)
     return {**_cached(f"bb:{cfg['url']}:{branch.strip()}", refresh, lambda: bb_commits(cfg, branch)),
+            "loadedAt": datetime.now().isoformat(timespec="seconds")}
+
+
+@router.get("/api/aqa/employees")
+def employees_route(refresh: bool = False, db: Session = Depends(get_db)) -> dict:
+    """Сотрудники для режима «По сотрудникам»: справочник людей и авторы Bitbucket за EMPLOYEE_SCAN_DAYS дней."""
+    from db import people_store
+    cfg = _bb_ready(db)
+    d0, d1 = _day_start(EMPLOYEE_SCAN_DAYS - 1), _day_start() + timedelta(days=1)
+    scan = _scan_cached(cfg, d0, d1, refresh)
+    return {"employees": employees(cfg, people_store.load()["people"], scan), "days": EMPLOYEE_SCAN_DAYS,
+            "partial": bool(scan["branchesMore"] or scan["pagesCut"]), "loadedAt": datetime.now().isoformat(timespec="seconds")}
+
+
+@router.get("/api/aqa/employee-commits")
+def employee_commits_route(employee: str, date_from: str = Query(..., alias="from"), date_to: str = Query(..., alias="to"),
+                           refresh: bool = False, db: Session = Depends(get_db)) -> dict:
+    """Изменения сотрудника в Bitbucket за период (даты включительно, ГГГГ-ММ-ДД)."""
+    from db import people_store
+    d0, d1 = _period(date_from, date_to)
+    cfg = _bb_ready(db)
+    scan = _scan_cached(cfg, d0, d1, refresh)
+    return {**employee_commits(cfg, people_store.load()["people"], employee.strip(), scan, date_from.strip(), date_to.strip()),
             "loadedAt": datetime.now().isoformat(timespec="seconds")}
 
 

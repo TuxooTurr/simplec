@@ -10,7 +10,7 @@
  * его в настройках — старое не показываем. Секретов в кэше нет — маркеры в настройках приходят масками.
  */
 
-import type { AqaCommits, AqaRoadmap, AqaSettings, AqaTestops } from "./aqaApi";
+import type { AqaCommits, AqaEmployeeCommits, AqaEmployees, AqaRoadmap, AqaSettings, AqaTestops } from "./aqaApi";
 
 const KEY = "st_aqa_cache";
 export const AQA_REFRESH_MS = 30 * 60 * 1000;
@@ -25,6 +25,9 @@ export interface AqaCache {
   commits: Record<string, Entry<AqaCommits>>;
   testops: Entry<AqaTestops> | null;
   roadmap: Entry<AqaRoadmap> | null;
+  /** «По сотрудникам»: список сотрудников (ключ — ссылка на репозиторий) и изменения по ключу «ссылка|сотрудник|с|по». */
+  employees?: Entry<AqaEmployees> | null;
+  byEmployee?: Record<string, Entry<AqaEmployeeCommits>>;
 }
 
 let mem: AqaCache | null = null;
@@ -37,7 +40,8 @@ export function aqaCache(): AqaCache {
     const raw = sessionStorage.getItem(KEY);
     if (raw) {
       const s = JSON.parse(raw) as Partial<AqaCache>;
-      mem = { settings: s.settings ?? null, commits: s.commits ?? {}, testops: s.testops ?? null, roadmap: s.roadmap ?? null };
+      mem = { settings: s.settings ?? null, commits: s.commits ?? {}, testops: s.testops ?? null, roadmap: s.roadmap ?? null,
+              employees: s.employees ?? null, byEmployee: s.byEmployee ?? {} };
     }
   } catch { /* битая копия — начинаем с пустого кэша */ }
   return mem;
@@ -54,6 +58,16 @@ export function putCommits(key: string, data: AqaCommits): void {
   c.commits[key] = { key, data, at: Date.now() };
   const keys = Object.values(c.commits).sort((a, b) => b.at - a.at).map(e => e.key);
   for (const k of keys.slice(MAX_BRANCHES)) delete c.commits[k];
+  persistAqaCache();
+}
+
+/** Изменения сотрудника за период; держим последние MAX_BRANCHES выборок. */
+export function putEmployeeCommits(key: string, data: AqaEmployeeCommits): void {
+  const c = aqaCache();
+  const all = (c.byEmployee ??= {});
+  all[key] = { key, data, at: Date.now() };
+  const keys = Object.values(all).sort((a, b) => b.at - a.at).map(e => e.key);
+  for (const k of keys.slice(MAX_BRANCHES)) delete all[k];
   persistAqaCache();
 }
 

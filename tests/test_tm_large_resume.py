@@ -196,6 +196,23 @@ def test_таймаут_посреди_генерации_дозапускает
     assert s["resumes"] == 2 and s["review"]["remarks"] and s.get("review_draft") is None
 
 
+def test_арбитр_после_таймаута_делит_порцию_а_не_повторяет_тот_же_запрос(env):
+    long_step = {"action": "Шаг " + "x" * 3000, "test_data": "", "ui": "", "api": "", "db": ""}
+    cases = [{"name": f"[W][Фича] Кейс {i}", "steps": [long_step] * 3, "labels": []} for i in range(12)]
+    env.fail_on = {"REVIEW": 1}
+    s = _plan_session(0, status="reviewing", cases=cases)
+    asyncio.run(_run(s["id"], T._do_review))
+    s = _Store.get_session(s["id"])
+    assert s["status"] == "review_ready" and s.get("review_draft") is None
+    first, second = env.prompts[0], env.prompts[1]
+    count = lambda p: len(re.findall(r"^\[\d+\] \[W\]\[Фича\] Кейс \d+\n  Папка", p, re.M))
+    assert count(second) < count(first)                 # повтор — порцией меньше
+    covered = set()
+    for p in env.prompts[1:]:
+        covered |= set(re.findall(r"^\[(\d+)\] \[W\]\[Фича\] Кейс \d+\n  Папка", p, re.M))
+    assert covered == {str(i) for i in range(1, 13)}    # все кейсы проверены, без пропусков
+
+
 def test_неустранимая_ошибка_не_затирает_готовые_кейсы(env, monkeypatch):
     monkeypatch.setattr(T, "RESUME_DELAYS", ())
     env.fail_on = {"CASE": 2}

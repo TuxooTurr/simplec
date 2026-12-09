@@ -1308,12 +1308,17 @@ def _cases_brief(cases: list[dict], start: int = 1) -> str:
 # кейсов, каждая порция — отдельный вызов и чекпоинт; арбитр видит имена всего набора, чтобы судить о покрытии.
 
 REVIEW_BATCH_CHARS = 40_000   # символов кейсов в одной порции проверки
+# Порция не уложилась в таймаут моста или ответ не разобрался — следующая попытка идёт порцией вдвое меньше,
+# а не тем же огромным запросом (09.12.2026: на большом наборе арбитр повторял один запрос до бюджета этапа — «зависал»).
+REVIEW_MIN_CHARS = 5_000
 
 
-def review_batches(cases: list[dict], limit: int = REVIEW_BATCH_CHARS) -> list[list[int]]:
-    """Номера кейсов (с нуля) по порциям: порция не длиннее limit символов, в порции хотя бы один кейс."""
+def review_batches(cases: list[dict], limit: int = REVIEW_BATCH_CHARS, start: int = 0) -> list[list[int]]:
+    """Номера кейсов (с нуля) по порциям, начиная с кейса start: порция не длиннее limit символов, в порции хотя бы один кейс."""
     out, cur, size = [], [], 0
     for i, c in enumerate(cases):
+        if i < start:
+            continue
         n = len(_case_brief(i + 1, c))
         if cur and size + n > limit:
             out.append(cur)
@@ -1322,7 +1327,7 @@ def review_batches(cases: list[dict], limit: int = REVIEW_BATCH_CHARS) -> list[l
         size += n
     if cur:
         out.append(cur)
-    return out or [[]]
+    return out or ([[]] if start == 0 else [])
 
 
 def review_key(cases: list[dict]) -> str:

@@ -405,21 +405,34 @@ async def _do_review(sid: str):
     llm = _llm(s["provider"])
     cases = s.get("cases") or []
     materials = _materials(s)
-    batches = tm.review_batches(cases)
     key = tm.review_key(cases)
     draft = s.get("review_draft") or {}
     if draft.get("key") != key:
         draft = {"key": key, "parts": []}
+    limit = int(draft.get("limit") or tm.REVIEW_BATCH_CHARS)
+    if "done" not in draft:   # черновик до 09.12.2026: число готовых порций при прежнем размере → число проверенных кейсов
+        draft["done"] = sum(len(b) for b in tm.review_batches(cases)[:len(draft["parts"])])
     _upd(sid, status="reviewing", error=None)
     # Порции кейсов — отдельные вызовы; готовые ответы порций в review_draft переживают обрыв и дозапуск.
-    for n, batch in enumerate(batches, 1):
-        if n <= len(draft["parts"]):
-            continue
-        _upd(sid, progress={"current": n, "total": len(batches),
-                            "name": "Проверка набора" + (f": кейсы {batch[0] + 1}–{batch[-1] + 1}" if len(batches) > 1 else "")})
-        part = await _call(tm.review_part, llm, s["requirement"], s["feature"], s["plan"], cases, batch, n, len(batches),
-                           materials)
-        draft = {**draft, "parts": [*draft["parts"], part]}
+    while True:
+        batches = tm.review_batches(cases, limit, draft["done"])
+        if not batches:
+            break
+        batch = batches[0]
+        n, total = len(draft["parts"]) + 1, len(draft["parts"]) + len(batches)
+        prog = {"current": n, "total": total,
+                "name": "Проверка набора" + (f": кейсы {batch[0] + 1}–{batch[-1] + 1} из {len(cases)}" if total > 1 else "")}
+        if limit < tm.REVIEW_BATCH_CHARS:
+            prog["note"] = "Модель не успела ответить на большую порцию — проверяю меньшими"
+        _upd(sid, progress=prog)
+        try:
+            part = await _call(tm.review_part, llm, s["requirement"], s["feature"], s["plan"], cases, batch, n, total,
+                               materials)
+        except Exception as e:     # noqa: BLE001 — решение о дозапуске принимает _launch, здесь только уменьшаем порцию
+            if _resumable(e) and limit > tm.REVIEW_MIN_CHARS and len(batch) > 1:
+                _upd(sid, review_draft={**draft, "limit": max(tm.REVIEW_MIN_CHARS, limit // 2)})
+            raise
+        draft = {**draft, "parts": [*draft["parts"], part], "done": batch[-1] + 1}
         _upd(sid, review_draft=draft)
     rev = tm.review_merge(draft["parts"], cases)
     prev = (s.get("review") or {}).get("remarks") or []

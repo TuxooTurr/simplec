@@ -143,7 +143,9 @@ class GenerationLog(Base):
     """Лог отправок (ротация: записи старше 7 дней удаляются)."""
     __tablename__ = "generation_log"
 
-    id              = Column(BigInteger, primary_key=True, autoincrement=True)
+    # В SQLite сам нумеруется только INTEGER PRIMARY KEY: с BIGINT каждая запись лога падала (NOT NULL id),
+    # и плановая отправка откатывала last_sent_at / last_metadata_sent_at. В PostgreSQL остаётся BIGINT.
+    id              = Column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
     test_metric_id  = Column(Integer, ForeignKey("test_metrics.id"), nullable=False)
     sent_at         = Column(DateTime, server_default=func.now(), nullable=False)
     value_sent      = Column(Numeric, nullable=True)

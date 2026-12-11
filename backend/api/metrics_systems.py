@@ -216,10 +216,14 @@ def update_system(system_id: int, body: SystemUpdate, db: Session = Depends(get_
 
 
 @router.delete("/api/metrics/systems/{system_id}")
-def delete_system(system_id: int, db: Session = Depends(get_db)):
+async def delete_system(system_id: int, db: Session = Depends(get_db)):
     s = db.query(TestSystem).filter(TestSystem.id == system_id).first()
     if not s:
         raise HTTPException(404, "Услуга не найдена")
+    # Метрики удаляются каскадом — их задачи в планировщике останавливаются сразу.
+    from agents.metrics_scheduler import scheduler
+    for m in s.metrics:
+        await scheduler.stop_metric(m.id)
     db.delete(s)
     db.commit()
     return {"status": "deleted", "id": system_id}
@@ -327,10 +331,17 @@ async def create_metric(system_id: int, body: MetricCreate, db: Session = Depend
     if not s:
         raise HTTPException(404, "Услуга не найдена")
 
+    if not body.metricName.strip():
+        raise HTTPException(400, "metricName не может быть пустым")
     if body.metricType not in VALID_TYPES:
         raise HTTPException(400, f"metricType должен быть одним из: {', '.join(sorted(VALID_TYPES))}")
     if body.metricPeriodSec < 10:
         raise HTTPException(400, "Минимальный период отправки — 10 секунд")
+    # Неверный паттерн раньше молча становился random — ошибка интерфейса не была видна.
+    if body.valuePattern not in VALID_PATTERNS:
+        raise HTTPException(400, f"valuePattern должен быть одним из: {', '.join(sorted(VALID_PATTERNS))}")
+    if body.valueMin > body.valueMax:
+        raise HTTPException(400, "valueMin не может быть больше valueMax")
 
     # Лимиты
     sys_count   = db.query(func.count(TestMetric.id)).filter(TestMetric.test_system_id == system_id).scalar() or 0
@@ -350,7 +361,7 @@ async def create_metric(system_id: int, body: MetricCreate, db: Session = Depend
 
     metric_hash = _compute_hash(s.it_service_ci, s.mon_system_ci, object_id, mon_sm_id)
 
-    pattern = body.valuePattern if body.valuePattern in VALID_PATTERNS else "random"
+    pattern = body.valuePattern
 
     m = TestMetric(
         test_system_id       = system_id,
@@ -411,6 +422,15 @@ async def update_metric(metric_id: int, body: MetricUpdate, db: Session = Depend
         raise HTTPException(404, "Метрика не найдена")
 
     period_changed = False
+    if body.valuePattern is not None and body.valuePattern not in VALID_PATTERNS:
+        raise HTTPException(400, f"valuePattern должен быть одним из: {', '.join(sorted(VALID_PATTERNS))}")
+    vc = m.values_config
+    new_min = body.valueMin if body.valueMin is not None else (float(vc.value_min) if vc else 0.0)
+    new_max = body.valueMax if body.valueMax is not None else (float(vc.value_max) if vc else 100.0)
+    if new_min > new_max:
+        raise HTTPException(400, "valueMin не может быть больше valueMax")
+    # Поля METADATA: изменилось хоть одно — METADATA уйдёт с ближайшей отправкой, а не через 24 часа.
+    meta_before = (m.metric_name, m.metric_type, m.metric_unit, m.metric_period_sec, m.object_ci, m.object_id, m.object_name)
 
     if body.metricName is not None:
         if not body.metricName.strip():
@@ -437,15 +457,16 @@ async def update_metric(metric_id: int, body: MetricUpdate, db: Session = Depend
         m.object_name = ke if ke else (s.name if s else m.object_name)
 
     # Обновляем ValuesConfig
-    vc = m.values_config
     if vc:
         if body.valueMin is not None:
             vc.value_min = body.valueMin
         if body.valueMax is not None:
             vc.value_max = body.valueMax
         if body.valuePattern is not None:
-            vc.pattern = body.valuePattern if body.valuePattern in VALID_PATTERNS else "random"
+            vc.pattern = body.valuePattern
 
+    if meta_before != (m.metric_name, m.metric_type, m.metric_unit, m.metric_period_sec, m.object_ci, m.object_id, m.object_name):
+        m.last_metadata_sent_at = None
     db.commit()
     db.refresh(m)
 
@@ -459,10 +480,13 @@ async def update_metric(metric_id: int, body: MetricUpdate, db: Session = Depend
 
 
 @router.delete("/api/metrics/metrics/{metric_id}")
-def delete_metric(metric_id: int, db: Session = Depends(get_db)):
+async def delete_metric(metric_id: int, db: Session = Depends(get_db)):
     m = db.query(TestMetric).filter(TestMetric.id == metric_id).first()
     if not m:
         raise HTTPException(404, "Метрика не найдена")
+    # Задача планировщика удалённой метрики останавливается сразу, а не на следующем круге.
+    from agents.metrics_scheduler import scheduler
+    await scheduler.stop_metric(metric_id)
     db.delete(m)
     db.commit()
     return {"status": "deleted", "id": metric_id}

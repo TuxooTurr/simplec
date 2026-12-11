@@ -71,6 +71,30 @@ def _apply_column_migrations():
             conn.execute(text(stmt))
 
 
+def _fix_sqlite_generation_log():
+    """SQLite: таблица generation_log, созданная с id BIGINT, пересоздаётся с INTEGER PRIMARY KEY (автонумерация).
+    Строки переносятся как есть; индексы старой таблицы удаляются и создаются заново."""
+    from db.metrics_models import GenerationLog
+    with engine.begin() as conn:
+        cols = conn.execute(text("PRAGMA table_info(generation_log)")).fetchall()
+        id_col = next((c for c in cols if c[1] == "id"), None)
+        if not id_col or str(id_col[2]).upper() == "INTEGER":
+            return
+        keep = [c[1] for c in cols if c[1] in GenerationLog.__table__.columns]
+        names = ", ".join(keep)
+        # Обязательные в новой схеме колонки: пустые значения старых строк — значения по умолчанию.
+        fill = {"thresholds_sent": "COALESCE(thresholds_sent, 0)", "status": "COALESCE(status, 'error')",
+                "sent_at": "COALESCE(sent_at, CURRENT_TIMESTAMP)"}
+        source = ", ".join(fill.get(n, n) for n in keep)
+        for (idx,) in conn.execute(text("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='generation_log' "
+                                        "AND sql IS NOT NULL")).fetchall():
+            conn.execute(text(f'DROP INDEX "{idx}"'))
+        conn.execute(text("ALTER TABLE generation_log RENAME TO generation_log_old"))
+        GenerationLog.__table__.create(bind=conn)
+        conn.execute(text(f"INSERT INTO generation_log ({names}) SELECT {source} FROM generation_log_old"))
+        conn.execute(text("DROP TABLE generation_log_old"))
+
+
 def init_db():
     """Создать все таблицы если не существуют (идемпотентно).
 
@@ -78,7 +102,8 @@ def init_db():
     create_all. Первый успевает создать таблицы, второй получает IntegrityError
     на pg_catalog — это нормально, таблицы уже есть.
 
-    Для SQLite миграции пропускаются: create_all создаёт схему сразу актуальной.
+    Для SQLite колоночные миграции пропускаются (create_all создаёт схему сразу актуальной); отдельно чинится
+    generation_log, созданный раньше с id BIGINT без автонумерации.
     """
     from db.metrics_models import Base as MetricsBase  # noqa: F401
     from sqlalchemy.exc import IntegrityError
@@ -86,6 +111,8 @@ def init_db():
         MetricsBase.metadata.create_all(bind=engine)
         if not _is_sqlite:
             _apply_column_migrations()
+        else:
+            _fix_sqlite_generation_log()
     except IntegrityError:
         # Race condition: другой воркер уже создал таблицы — всё OK
         pass

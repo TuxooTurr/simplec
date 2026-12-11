@@ -211,7 +211,10 @@ class MetricsScheduler:
             now = datetime.now(timezone.utc)
 
             # ── DATA (всегда) ─────────────────────────────────────────────────
-            data_msg = build_data_message(m.metric_hash, value, baseline, health)
+            # Как «Отправить сейчас» и превью: текущая точка + точки за 24 часа (spec 015, FR-3).
+            from backend.api.metrics_builder import _collect_historical_points
+            history = _collect_historical_points(m.metric_hash, metric_id, db)
+            data_msg = build_data_message(m.metric_hash, value, baseline, health, historical_points=history)
             data_str = json.dumps(data_msg, ensure_ascii=False)
             data_result = KafkaClient.send(topic_data, data_str, key=m.metric_hash, kafka_cfg=cfg)
 

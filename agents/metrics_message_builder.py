@@ -120,9 +120,6 @@ def _evaluate_thresholds(
 
 
 # in-process flap counter — safe при workers=1
-_flap_counter: dict[int, int] = {}
-
-
 def calculate_health(
     metric_id: int,
     enabled: bool,
@@ -161,10 +158,10 @@ def calculate_health(
                 progress = 0.5
             return min(5, max(1, int(1 + progress * 4)))
         if pat == "flapping":
-            interval_calls = max(1, int((flap_interval_min or 5) * 60 / 10))
-            count = _flap_counter.get(metric_id, 0)
-            _flap_counter[metric_id] = count + 1
-            return 1 if (count // interval_calls) % 2 == 0 else 3
+            # По часам, а не по числу вызовов: раньше счётчик считал период отправки равным 10 с, и при периоде
+            # 60 с «раз в 5 минут» превращалось в «раз в 30 минут»; ещё и сбрасывался при перезапуске.
+            interval_sec = max(1, int(flap_interval_min or 5)) * 60
+            return 1 if int(time.time() // interval_sec) % 2 == 0 else 3
         return 1
 
     if calc_method == "auto":

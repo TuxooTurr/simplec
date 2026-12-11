@@ -260,6 +260,12 @@ def update_thresholds(metric_id: int, body: ThresholdsConfigUpdate, db: Session 
     m = _get_metric_or_404(metric_id, db)
     if len(body.rows) > 5:
         raise HTTPException(400, "Максимум 5 строк порогов")
+    # Проверка — до изменений: раньше строки удалялись, а 400 за неверный health_type прилетало уже после.
+    for row in body.rows:
+        if row.health_type not in range(1, 6):
+            raise HTTPException(400, "health_type должен быть от 1 до 5")
+        if row.min_value is not None and row.max_value is not None and row.min_value > row.max_value:
+            raise HTTPException(400, "min_value порога не может быть больше max_value")
 
     tc = m.thresholds_config
     if not tc:
@@ -280,8 +286,6 @@ def update_thresholds(metric_id: int, body: ThresholdsConfigUpdate, db: Session 
     db.flush()
 
     for row in body.rows:
-        if row.health_type not in range(1, 6):
-            raise HTTPException(400, "health_type должен быть от 1 до 5")
         db.add(TestMetricThresholdRow(
             thresholds_config_id=tc.id,
             health_type=row.health_type,
@@ -290,6 +294,8 @@ def update_thresholds(metric_id: int, body: ThresholdsConfigUpdate, db: Session 
             is_percent=row.is_percent,
         ))
 
+    # Пороги изменились — THRESHOLDS уйдёт с ближайшей отправкой, а не через 24 часа.
+    m.last_thresholds_sent_at = None
     db.commit()
     db.refresh(tc)
     return _ser_thresholds(tc)

@@ -26,13 +26,25 @@ import { INPUT_CLS, INPUT_SM } from "./Input";
 
 interface Opt { value: string; label: ReactNode; disabled: boolean }
 
+/** Текст варианта: строки и числа из children (вложенные элементы — их текст), с обрезкой пробелов, как у браузера. */
+function optionText(children: ReactNode): string {
+  const parts: string[] = [];
+  Children.forEach(children, (ch) => {
+    if (typeof ch === "string" || typeof ch === "number") parts.push(String(ch));
+    else if (isValidElement(ch)) parts.push(optionText((ch.props as { children?: ReactNode }).children));
+  });
+  return parts.join("").replace(/\s+/g, " ").trim();
+}
+
 function collectOptions(children: ReactNode, acc: Opt[]) {
   Children.forEach(children, (ch) => {
     if (!isValidElement(ch)) return;
     if (ch.type === Fragment) { collectOptions((ch.props as { children?: ReactNode }).children, acc); return; }
     if (ch.type === "option") {
       const p = ch.props as { value?: string | number; children?: ReactNode; disabled?: boolean };
-      acc.push({ value: String(p.value ?? ""), label: p.children ?? "", disabled: !!p.disabled });
+      // Как у родного <option>: без value значение — текст варианта. Раньше было "", и <option>{t}</option>
+      // отдавал пустую строку (Метрики ОД: «metricType должен быть одним из…», паттерн молча становился random).
+      acc.push({ value: String(p.value ?? optionText(p.children)), label: p.children ?? "", disabled: !!p.disabled });
     }
   });
 }

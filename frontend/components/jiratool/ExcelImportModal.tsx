@@ -18,8 +18,11 @@ const AUTO = "__auto__";
 export type { ExcelTarget };
 
 export interface ExcelImport {
-  target: "current" | "new";
+  /** «by-date» — каждая дата своим списком: имя = префикс + подпись даты; список с таким именем дополняется. */
+  target: "current" | "new" | "by-date";
   name: string;
+  /** Режим «по датам»: префикс имени списка («Релиз» → «Релиз 17.11.2026»). */
+  listPrefix: string;
   items: ExcelItem[];
   /** Колонки Jira, которые нужно показать в списке (у задач Jira значения приходят из Jira). */
   jiraCols: string[];
@@ -35,9 +38,16 @@ type Sheet = { name: string; rows: string[][] };
  * профилем (по названиям колонок) — файл поменялся, профиль поправили и сохранили заново.
  * Строка с номером Jira — задача Jira (данные из Jira), без номера — задача Shark. Дата фильтрует строки диапазоном.
  * Люди из справочника — в поля направлений и «Тестировщик», остальное — текстом в своё поле. «Стадия» — ручной «Статус (st)».
+ * Режим «Каждая дата — свой список»: одна дата релиза — один список, «Команда» (папка) — папки внутри него;
+ * список с тем же именем уже есть — задачи добавляются в него.
  */
-export default function ExcelImportModal({ list, participants, stages, onImport, onClose }: {
+export default function ExcelImportModal({ list, initialName = "", lists, participants, stages, onImport, onClose }: {
+  /** Открытый список — режим «в текущий список»; при создании списков — null. */
   list: TaskList | null;
+  /** Название, введённое в «Новый список», — имя для режима «один новый список». */
+  initialName?: string;
+  /** Списки в работе — чтобы показать, какие дополнятся, а какие создадутся. */
+  lists: { id: string; name: string }[];
   participants: Participant[];
   /** Статусы (st) Shark для сопоставления «Стадии». */
   stages: { id: string; label: string }[];
@@ -48,8 +58,9 @@ export default function ExcelImportModal({ list, participants, stages, onImport,
   const [sheets, setSheets] = useState<Sheet[] | null>(null);
   const [sheetIdx, setSheetIdx] = useState(0);
   const [map, setMap] = useState<ExcelTarget[]>([]);
-  const [target, setTarget] = useState<"current" | "new">(list ? "current" : "new");
-  const [name, setName] = useState("");
+  const [target, setTarget] = useState<ExcelImport["target"]>(list ? "current" : "new");
+  const [prefix, setPrefix] = useState("Релиз");
+  const [name, setName] = useState(initialName);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const [profiles, setProfiles] = useState<ExcelProfile[]>(() => loadProfiles());
@@ -67,11 +78,15 @@ export default function ExcelImportModal({ list, participants, stages, onImport,
   const header = sheet?.rows[0] ?? [];
   const body = useMemo(() => (sheet?.rows.slice(1) ?? []).filter(r => r.some(v => v.trim())), [sheet]);
   const forList = target === "current" ? list : null;
+  const listName = (label: string) => `${prefix.trim()} ${label}`.trim();
   const profile = profiles.find(p => p.id === profileId);
 
   const applyMapping = (rows: string[][], p: ExcelProfile | undefined) => {
-    setMap(mapColumns(rows[0] ?? [], rows, forList, p));
-    if (p) { setStageMap(p.stageMap); setDrafts(p.drafts); }
+    const m = mapColumns(rows[0] ?? [], rows, forList, p);
+    setMap(m);
+    if (p) { setStageMap(p.stageMap); setDrafts(p.drafts); if (p.listPrefix !== undefined) setPrefix(p.listPrefix); }
+    // Дата — это список: колонка даты найдена — по умолчанию каждая дата своим списком (профиль может сказать иначе).
+    setTarget(p?.byDate === false ? (list ? "current" : "new") : m.includes("date") ? "by-date" : list ? "current" : "new");
   };
   const pickSheet = (all: Sheet[], i: number) => { setSheetIdx(i); applyMapping(all[i]?.rows ?? [], profile); };
   const pickProfile = (id: string) => {
@@ -89,7 +104,7 @@ export default function ExcelImportModal({ list, participants, stages, onImport,
       const res = await fetch(`${API_BASE}/api/import/xlsx`, { method: "POST", headers: authHeaders(), body: fd });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(typeof data?.detail === "string" ? data.detail : `Ошибка ${res.status}`);
-      setFile(f.name); setName(f.name.replace(/\.xlsx?$/i, ""));
+      setFile(f.name); setName(n => n || f.name.replace(/\.xlsx?$/i, ""));
       const all: Sheet[] = data.sheets;
       // Профиль, у которого больше всего колонок совпадает с файлом, — выбирается сам.
       const first = Math.max(0, all.findIndex(s => s.rows.length > 1));
@@ -117,25 +132,44 @@ export default function ExcelImportModal({ list, participants, stages, onImport,
     header, rows: body, map, people: participants,
     stageMap: Object.fromEntries(stageValues.map(v => [norm(v), stageOf(v)])),
     dateFrom, dateTo, noDate, refDate: refDate || new Date().toISOString().slice(0, 10), drafts, newId: () => newId("own"),
-  }) : null, [sheet, body, map, participants, stageValues, stageMap, dateFrom, dateTo, noDate, refDate, drafts]); // eslint-disable-line react-hooks/exhaustive-deps
+    byDate: target === "by-date",
+  }) : null, [sheet, body, map, participants, stageValues, stageMap, dateFrom, dateTo, noDate, refDate, drafts, target]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const ready = !!result && result.items.length > 0 && (target === "current" ? !!list : !!name.trim());
+  // Режим «по датам»: какие списки получатся и сколько в них задач.
+  const plan = useMemo(() => {
+    if (target !== "by-date" || !result) return [];
+    const by = new Map<string, number>();
+    for (const i of result.items) by.set(i.list ?? "", (by.get(i.list ?? "") ?? 0) + 1);
+    return [...by].map(([label, n]) => ({ name: listName(label), n, exists: lists.some(l => l.name === listName(label)) }));
+  }, [result, target, prefix, lists]); // eslint-disable-line react-hooks/exhaustive-deps
+  const ready = !!result && result.items.length > 0
+    && (target === "current" ? !!list : target === "new" ? !!name.trim() : dateCol >= 0);
+
+  /** Имя профиля по файлу: «Бэклог команды 911 (10.12.2026) (1).xlsx» → «Бэклог команды 911». */
+  const profileTitle = () => profileName.trim()
+    || file.replace(/\.xlsx?$/i, "").replace(/\([^)]*\)/g, " ").replace(/\d{1,2}\.\d{1,2}\.\d{2,4}/g, " ").replace(/\s+/g, " ").trim() || "Профиль";
 
   const run = () => {
     if (!ready || !result) return;
-    onImport({ target, name: name.trim(), items: result.items, jiraCols: result.jiraCols, newOwn: result.newOwn, skipped: result.stats.skipped });
+    // Сопоставление запоминается само: выбранный профиль обновляется, иначе создаётся по имени файла.
+    // В следующий раз файл с теми же колонками подхватит его без настройки.
+    saveProfile(false, true);
+    onImport({ target, name: name.trim(), listPrefix: prefix.trim(), items: result.items, jiraCols: result.jiraCols, newOwn: result.newOwn, skipped: result.stats.skipped });
   };
 
-  const saveProfile = (asNew: boolean) => {
-    const title = profileName.trim() || file.replace(/\.xlsx?$/i, "") || "Профиль";
+  const saveProfile = (asNew: boolean, silent = false) => {
+    const title = profileTitle();
+    // Без выбранного профиля «обновить» значит: профиль с тем же именем (повторная загрузка того же файла).
+    const same = asNew ? undefined : profile ?? profiles.find(p => p.name === title);
     const data: ExcelProfile = {
-      id: !asNew && profile ? profile.id : newId("xlp"), name: title,
+      id: same?.id ?? newId("xlp"), name: title,
       map: Object.fromEntries(header.map((h, c) => [norm(h), map[c] ?? "skip"]).filter(([h]) => h)),
       stageMap: Object.fromEntries(stageValues.map(v => [norm(v), stageOf(v)])), drafts,
+      byDate: target === "by-date", listPrefix: prefix.trim(),
     };
-    const next = asNew || !profile ? [...profiles, data] : profiles.map(p => (p.id === data.id ? data : p));
+    const next = same ? profiles.map(p => (p.id === data.id ? data : p)) : [...profiles, data];
     setProfiles(next); saveProfiles(next); setProfileId(data.id); setProfileName(title);
-    setNote(`Профиль «${title}» сохранён`); setTimeout(() => setNote(""), 3000);
+    if (!silent) { setNote(`Профиль «${title}» сохранён`); setTimeout(() => setNote(""), 3000); }
   };
   const deleteProfile = () => {
     if (!profile) return;
@@ -198,8 +232,8 @@ export default function ExcelImportModal({ list, participants, stages, onImport,
               {profile && <button type="button" onClick={() => saveProfile(true)} className="text-primary hover:underline">Сохранить как новый</button>}
               {profile && <button type="button" onClick={deleteProfile} className="inline-flex items-center gap-1 text-red-600 hover:underline">
                 <Trash2 className="h-3.5 w-3.5" /> Удалить</button>}
-              <span className="basis-full text-text-muted">Профиль помнит, куда идёт каждая колонка (по её названию), и сопоставление «Стадии».
-                Поменялся формат файла — поправьте колонки ниже и обновите профиль.</span>
+              <span className="basis-full text-text-muted">Сопоставление сохраняется само при загрузке: колонки (по названию), «Стадия», режим списков.
+                Следующий файл с теми же колонками подхватит его без настройки. Поменялся формат — поправьте колонки ниже и загрузите.</span>
             </div>
 
             <div className="flex flex-wrap items-center gap-3">
@@ -215,6 +249,16 @@ export default function ExcelImportModal({ list, participants, stages, onImport,
               <label className="flex items-center gap-1.5 text-xs">
                 <input type="radio" checked={target === "new"} onChange={() => setTarget("new")} /> Новый список
               </label>
+              <label className="flex items-center gap-1.5 text-xs" title={dateCol < 0 ? "Отметьте колонку с датой: «Дата — фильтр строк»" : ""}>
+                <input type="radio" checked={target === "by-date"} disabled={dateCol < 0} onChange={() => setTarget("by-date")} />
+                Каждая дата — свой список
+              </label>
+              {target === "by-date" && (
+                <label className="flex items-center gap-1 text-xs text-text-muted">префикс имени
+                  <input value={prefix} onChange={e => setPrefix(e.target.value)} maxLength={40} aria-label="Префикс имени списка"
+                    className="w-28 rounded-lg border border-border-main bg-[var(--color-input-bg)] px-2 py-1 text-xs text-text-main" />
+                </label>
+              )}
               {target === "new" && (
                 <input value={name} onChange={e => setName(e.target.value)} maxLength={80} placeholder="Название списка" aria-label="Название нового списка"
                   className="min-w-0 flex-1 rounded-lg border border-border-main bg-[var(--color-input-bg)] px-2.5 py-1.5 text-sm text-text-main" />
@@ -263,6 +307,20 @@ export default function ExcelImportModal({ list, participants, stages, onImport,
               </table>
             </div>
 
+            {plan.length > 0 && (
+              <div className="space-y-1.5">
+                <p className="text-xs font-medium text-text-main">Списки: {plan.length}
+                  {map.includes("folder") && <span className="font-normal text-text-muted"> · папки внутри — по колонке «{header[map.indexOf("folder")]}»</span>}</p>
+                <div className="flex flex-wrap gap-1.5">
+                  {plan.map(p => (
+                    <span key={p.name} className={`rounded-full border px-2 py-0.5 text-xs ${p.exists ? "border-primary/40 bg-primary/5 text-text-main" : "border-border-main text-text-main"}`}
+                      title={p.exists ? "Такой список уже есть — задачи добавятся в него" : "Будет создан новый список"}>
+                      {p.name} · {p.n}{p.exists ? " · дополнится" : ""}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
             {stageValues.length > 0 && (
               <div className="space-y-1.5">
                 <p className="text-xs font-medium text-text-main">«{header[stageCol]}» → Статус (st)</p>

@@ -9,7 +9,8 @@
  *     ближайший к опорной дате (в декабре «29 янв.» — январь следующего года);
  *   * люди: одна фамилия, найденная в справочнике, — в поле направления (или «Тестировщик»), иначе текст
  *     остаётся в своём поле с названием колонки;
- *   * «Стадия» — ручной «Статус (st)» по таблице «значение файла → статус Shark».
+ *   * «Стадия» — ручной «Статус (st)» по таблице «значение файла → статус Shark»;
+ *   * режим «по датам»: каждая дата — свой список (у задачи list = подпись даты), «Команда» — папки внутри списка.
  * Профиль сопоставления хранит выбор по названию колонки: формат файла поменялся — профиль правится, код не нужен.
  */
 import { FIELD_BY_ID } from "./jiraModel";
@@ -30,6 +31,8 @@ export interface ExcelItem {
   /** Направление → id человека из справочника. */
   roles: Record<string, string>;
   tester?: string;
+  /** Режим «по датам»: подпись даты строки — по ней задача попадает в свой список («17.11.2026», «2027», «Q1 2027»). */
+  list?: string;
 }
 
 export interface ExcelProfile {
@@ -40,6 +43,9 @@ export interface ExcelProfile {
   /** Значение «Стадии» в файле (нормализованное) → статус (st) Shark; "" — не ставить. */
   stageMap: Record<string, string>;
   drafts: boolean;
+  /** Каждая дата — свой список (нет — как раньше: один список). */
+  byDate?: boolean;
+  listPrefix?: string;
 }
 
 export const norm = (s: string) => s.trim().toLowerCase().replace(/ё/g, "е").replace(/\s+/g, " ");
@@ -108,6 +114,18 @@ export function parseDateCell(raw: string, ref: string): { from: string; to: str
   return null;
 }
 
+/** Подпись даты для названия списка: день — «17.11.2026», весь год — «2027», квартал — «Q1 2027»; иначе текст ячейки. */
+export function dateLabel(raw: string, d: { from: string; to: string } | null): string {
+  if (!d) return (raw ?? "").trim();
+  const [fy, fm, fd] = d.from.split("-"), [ty, tm] = d.to.split("-");
+  if (d.from === d.to) return `${fd}.${fm}.${fy}`;
+  if (fy === ty && fm === "01" && tm === "12") return fy;
+  if (fy === ty && Number(tm) - Number(fm) === 2 && Number(fm) % 3 === 1) return `Q${(Number(fm) + 2) / 3} ${fy}`;
+  return `${fd}.${fm}.${fy}–${d.to.split("-").reverse().join(".")}`;
+}
+
+export const NO_DATE_LIST = "Без даты";
+
 /** Попадает ли дата строки в фильтр: пустая граница — без ограничения; нет даты — по галочке noDate. */
 export function inRange(cell: { from: string; to: string } | null, from: string, to: string, noDate: boolean): boolean {
   if (!cell) return noDate;
@@ -150,7 +168,7 @@ export function guessTarget(header: string, rows: string[][], col: number, list:
   if (/^(тест|тестировщик|qa|тест \/ прочие|тестирование)$/.test(h)) return "tester";
   const role = ROLE_HEADERS.find(([re]) => re.test(h));
   if (role) return `role:${role[1]}`;
-  if (/^(папка|folder|раздел)$/.test(h)) return "folder";
+  if (/^(папка|folder|раздел|команда|команда разработки)$/.test(h)) return "folder";
   const own = list?.ownFields.find(f => norm(f.name) === h);
   if (own) return `own:${own.id}`;
   const jira = Object.values(FIELD_BY_ID).find(f => norm(f.name) === h || norm(f.id) === h);
@@ -185,6 +203,8 @@ export interface BuildInput {
   /** Опорная дата (ISO) для дат без года. */
   refDate: string;
   drafts: boolean;
+  /** Каждая дата — свой список: у задачи заполняется list. */
+  byDate?: boolean;
   /** Новый id своего поля (для «Новое своё поле» и запасных полей людей). */
   newId: () => string;
 }
@@ -225,6 +245,7 @@ export function buildImport(x: BuildInput): BuildResult {
     if (dateCol >= 0 && !inRange(date, x.dateFrom, x.dateTo, x.noDate)) continue;
     stats.inRange++;
     const base: ExcelItem = { values: {}, roles: {} };
+    if (x.byDate) base.list = dateLabel(r[dateCol] ?? "", date) || NO_DATE_LIST;
     if (folderCol >= 0 && r[folderCol]?.trim()) base.folder = r[folderCol].trim();
     if (stageCol >= 0) { const st = x.stageMap[norm(r[stageCol] ?? "")]; if (st) base.stage = st; }
     for (const [c, id] of ownOf) { const v = (r[c] ?? "").trim(); if (v) base.values[id] = v; }
@@ -243,8 +264,9 @@ export function buildImport(x: BuildInput): BuildResult {
     const keys = keyCol >= 0 ? parseKeys(r[keyCol] ?? "") : [];
     if (keys.length) {
       for (const key of keys) {
-        if (seen.has(key)) continue;          // тот же ключ в двух строках — берём первую
-        seen.add(key);
+        const once = `${base.list ?? ""}|${key}`;   // тот же ключ дважды в одном списке — берём первую строку
+        if (seen.has(once)) continue;
+        seen.add(once);
         items.push({ ...base, key, values: { ...base.values }, roles: { ...base.roles } });
         stats.jira++;
       }

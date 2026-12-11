@@ -7,17 +7,20 @@ import { ChevronDown, LogOut, Moon, Settings, SlidersHorizontal, Sparkles, Sun }
 import { NAV_EDIT_EVENT } from "./Sidebar";
 import NotificationBell from "./NotificationBell";
 import AuditAction, { type PanelAudit } from "./PanelAudit";
+import BackupButton from "./BackupButton";
 import WhatsNewModal from "./WhatsNewModal";
 import { applyTheme, useTheme } from "./ui";
 import { useAuth } from "@/contexts/AuthContext";
+import { sectionOfPath } from "@/lib/backupApi";
 import { CURRENT_VERSION, LATEST_RELEASE, isReleaseSeen, markReleaseSeen } from "@/lib/releaseNotes";
 
 const ITEM = "flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm text-text-main transition-colors hover:bg-bg-subtle " +
   "focus-visible:bg-bg-subtle focus-visible:outline-none";
 
 /**
- * Верхний правый угол всего окна: аудит активной панели, колокольчик и ФИО. По ФИО — меню: настроить разделы, тема, настройки, «Что нового», выход.
- * Резервная копия — в «Настройках». Стоит в шапке крайней справа панели: отдельная полоса над панелями
+ * Верхний правый угол всего окна: аудит активной панели, резервная копия (рядом с аудитом, только суперюзеру),
+ * колокольчик и ФИО. По ФИО — меню: настроить разделы, тема, настройки, «Что нового», выход.
+ * Резервная копия открывается с разделом активной панели («только этот раздел»); то же содержимое есть в «Настройках». Стоит в шапке крайней справа панели: отдельная полоса над панелями
  * отняла бы высоту у рабочих зон.
  */
 export default function TopActions({ audit, auditContext, sectionTitle }: {
@@ -55,6 +58,7 @@ export default function TopActions({ audit, auditContext, sectionTitle }: {
   return (
     <div className="flex min-w-0 items-center gap-1">
       {audit && <AuditAction audit={audit} auditContext={auditContext} sectionTitle={sectionTitle} />}
+      <BackupButton section={sectionOfPath("/" + auditContext.replace(/^(left|right):\/?/, ""))} />
       <NotificationBell />
       {user && (
         <div ref={wrap} className="relative min-w-0">

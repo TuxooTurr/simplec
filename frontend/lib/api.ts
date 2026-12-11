@@ -591,6 +591,10 @@ export interface TestDataQueryResult {
   row_count: number;
   db_name?:  string;
   error?:    string;
+  /** Поиск агентом: итоговый SQL этой БД, все попытки (исправления по ошибке, ослабление условий) и пометка. */
+  sql?:      string;
+  attempts?: { sql: string; error: string; row_count: number }[];
+  note?:     string;
 }
 
 export async function listTestDataConnections(): Promise<TestDataConnection[]> {
@@ -672,6 +676,20 @@ export async function generateTestDataQuery(params: {
   provider:       string;
 }, signal?: AbortSignal): Promise<{ sql: string; db_type: string }> {
   return fetchJson("/api/testdata/generate-query", {
+    method:  "POST",
+    headers: { "Content-Type": "application/json" },
+    body:    JSON.stringify(params),
+    signal,
+  });
+}
+
+/** Поиск агентом: SQL под каждую БД (диалект и таблицы этой БД), исправление по ошибке, ослабление при 0 строк. */
+export async function searchTestData(params: {
+  connection_ids: string[];
+  requirement:    string;
+  provider:       string;
+}, signal?: AbortSignal): Promise<{ results: Record<string, TestDataQueryResult> }> {
+  return fetchJson("/api/testdata/search", {
     method:  "POST",
     headers: { "Content-Type": "application/json" },
     body:    JSON.stringify(params),

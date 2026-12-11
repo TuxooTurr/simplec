@@ -8,7 +8,7 @@
  */
 
 import { fetchJson } from "./jiraApi";
-import { backupItemKey, mergeBackupValues } from "./backupMerge";
+import { backupItemKey, mergeBackupValues, mergeJiraToolState } from "./backupMerge";
 
 export const BACKUP_FORMAT = "simpletest.backup";
 const REDACTED = "__SIMPLETEST_REDACTED__";
@@ -167,7 +167,10 @@ export async function restoreBackup(b: BackupFile, sections: string[], mode: Res
       try {
         const current = old === null ? undefined : JSON.parse(old);
         const incoming = unredact(JSON.parse(v), current);
-        value = JSON.stringify(mode === "merge" && old !== null ? mergeBackupValues(current, incoming) : incoming);
+        let merged = mode === "merge" && old !== null ? mergeBackupValues(current, incoming) : incoming;
+        // Списки Jira tool: порядок, архив и сортировки — как в файле (иначе при слиянии побеждали бы здешние).
+        if (k === "st_jira_tool" && merged !== incoming) merged = mergeJiraToolState(merged, incoming);
+        value = JSON.stringify(merged);
       } catch { if (mode === "merge" && old !== null) value = old; }
       localStorage.setItem(k, value);
       browserKeys++;

@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Database, FileCode2, FileJson, FlaskConical, Loader2, Minus, PencilLine, ScrollText, Sparkles } from "lucide-react";
+import { Circle, Database, FileCode2, FileJson, FlaskConical, Loader2, Minus, PencilLine, ScrollText, Sparkles, Square } from "lucide-react";
 import { FORM_DOCK_ID } from "@/components/FormHost";
 import { Button, Modal, Select, Tabs } from "@/components/ui";
 import { listRequirements, type Requirement } from "@/lib/api";
@@ -10,14 +10,15 @@ import type { FormControl } from "@/lib/backgroundForms";
 import { notify, onPage } from "@/lib/notifications";
 import {
   emptyScenario, emptyStep, inspectOpenApi, inspectPage, makeDraft, makeOpenApiDraft, normalizeScenario, parseScenarioJson,
-  presetScenario, type DraftRequest, type UiDraft, type UiHealth, type UiOpenApiInfo, type UiStep,
+  ACTIONS, presetScenario, recordActions, stopRecording, type DraftRequest, type UiDraft, type UiHealth, type UiOpenApiInfo, type UiStep,
 } from "@/lib/uiCheckApi";
 import { UI_CHECK_PATH, pushDraft, scenariosChanged } from "@/lib/uiCheckWatch";
 import { FIELD, useDbConnections } from "./StepRow";
 
-type Mode = "manual" | "openapi" | "zephyr" | "requirement" | "text" | "import";
+type Mode = "manual" | "record" | "openapi" | "zephyr" | "requirement" | "text" | "import";
 const TABS = [
   { id: "manual", label: "Вручную", icon: <PencilLine className="h-3.5 w-3.5" /> },
+  { id: "record", label: "Запись действий", icon: <Circle className="h-3.5 w-3.5" /> },
   { id: "openapi", label: "Из OpenAPI", icon: <FileCode2 className="h-3.5 w-3.5" /> },
   { id: "zephyr", label: "Из Zephyr", icon: <FlaskConical className="h-3.5 w-3.5" /> },
   { id: "requirement", label: "Из требований", icon: <ScrollText className="h-3.5 w-3.5" /> },
@@ -26,7 +27,8 @@ const TABS = [
 ];
 
 /**
- * Новый сценарий: вручную (пустой или пресет «smoke URL»), из документа OpenAPI (шаги «Запрос к API» по методам),
+ * Новый сценарий: вручную (пустой или пресет «smoke URL»), записью действий (человек кликает и вводит в открывшемся
+ * браузере — шаги записываются сами), из документа OpenAPI (шаги «Запрос к API» по методам),
  * из тест-кейса Zephyr, из документа требований («Данные»), по текстовому описанию или импортом JSON.
  * ИИ составляет только черновик — шаги потом правятся в редакторе. OpenAPI разбирается без ИИ: методы описаны точно.
  * К любому сценарию можно подключить базу из «Тестовых данных» — первым шагом встанет «Запрос к БД» с выборкой
@@ -59,6 +61,8 @@ export default function NewScenarioForm({ control, health, provider }: { control
   const [dbSql, setDbSql] = useState("");
   const [dbVar, setDbVar] = useState("test_data");
   const [busy, setBusy] = useState("");
+  const [recId, setRecId] = useState("");
+  const [recSteps, setRecSteps] = useState<UiStep[]>([]);
   const [err, setErr] = useState("");
   const abort = useRef<AbortController | null>(null);
   const minimizedRef = useRef(control.minimized);
@@ -120,6 +124,26 @@ export default function NewScenarioForm({ control, health, provider }: { control
     }
     const ctrl = new AbortController();
     abort.current = ctrl;
+    if (mode === "record") {
+      const start = url.trim();
+      setRecSteps([]);
+      setBusy("Открываю браузер");
+      try {
+        const rec = await recordActions(start, {
+          signal: ctrl.signal, onStart: setRecId,
+          onSteps: (r, t) => { setRecSteps(r.steps); setBusy(`Идёт запись · ${t || "действуйте в окне браузера"}`); },
+        });
+        let origin = "";
+        try { origin = new URL(start).origin; } catch { /* адрес проверен сервером */ }
+        deliver({ scenario: { ...emptyScenario(name.trim() || "Запись действий"), base_url: origin, steps: rec.steps },
+          warnings: rec.steps.length <= 1 ? ["Записан только переход на адрес — действий в браузере не было."] : [] });
+      } catch (e) {
+        if ((e as Error).name === "AbortError") return;
+        setErr((e as Error).message);
+        if (minimizedRef.current) notify({ kind: "error", title: "Запись действий не выполнена", text: (e as Error).message });
+      } finally { setBusy(""); setRecId(""); }
+      return;
+    }
     if (mode === "openapi") {
       try {
         setBusy("Составляю сценарии по методам");
@@ -172,7 +196,7 @@ export default function NewScenarioForm({ control, health, provider }: { control
     } finally { setBusy(""); }
   };
 
-  const ready = mode === "manual" ? true : mode === "openapi" ? !!oa && oaTags.length > 0 : mode === "zephyr" ? /^[A-Z][A-Z0-9_]*-T?\d+$/i.test(zKey.trim())
+  const ready = mode === "manual" ? true : mode === "record" ? /^https?:\/\/\S+$/.test(url.trim()) && !!health?.enabled : mode === "openapi" ? !!oa && oaTags.length > 0 : mode === "zephyr" ? /^[A-Z][A-Z0-9_]*-T?\d+$/i.test(zKey.trim())
     : mode === "requirement" ? !!reqId : mode === "text" ? text.trim().length > 10 : jsonText.trim().length > 2;
   const aiMode = mode === "requirement" || mode === "text" || (mode === "zephyr" && useAi);
 
@@ -187,21 +211,27 @@ export default function NewScenarioForm({ control, health, provider }: { control
   }
 
   return (
-    <Modal open onClose={() => { abort.current?.abort(); control.close(); }} title="Новый сценарий проверки UI" size="max-w-2xl" minimizable={false}
+    <Modal open onClose={() => { abort.current?.abort(); control.close(); }} title="Новый сценарий проверки UI" size="max-w-5xl" minimizable={false}
       headerExtra={<button type="button" onClick={control.minimize} title="Свернуть — черновик продолжит составляться" aria-label="Свернуть"
         className="rounded-md p-1 text-text-muted hover:bg-bg-subtle hover:text-text-main"><Minus className="h-4 w-4" /></button>}
       footer={<div className="flex items-center justify-end gap-2">
         {err && <span className="mr-auto max-w-md text-xs text-red-600 dark:text-red-400">{err}</span>}
         {busy && <span className="mr-auto flex items-center gap-1.5 text-xs text-text-muted"><Loader2 className="h-3.5 w-3.5 animate-spin" /> {busy}</span>}
         {busy
-          ? <Button variant="ghost" onClick={() => abort.current?.abort()}>Остановить</Button>
+          ? <Button variant="ghost" onClick={() => abort.current?.abort()}>{recId ? "Отменить запись" : "Остановить"}</Button>
           : <Button variant="ghost" onClick={control.close}>Отмена</Button>}
-        <Button disabled={!ready || !!busy} onClick={run} icon={aiMode ? <Sparkles className="h-3.5 w-3.5" /> : undefined}>
-          {aiMode ? "Составить черновик" : mode === "openapi" ? "Составить сценарии" : "Создать"}
-        </Button>
+        {recId
+          ? <Button onClick={() => { void stopRecording(recId).catch(e => setErr((e as Error).message)); setBusy("Завершаю запись"); }}
+              icon={<Square className="h-3.5 w-3.5" />}>Остановить и создать</Button>
+          : <Button disabled={!ready || !!busy} onClick={run}
+              icon={aiMode ? <Sparkles className="h-3.5 w-3.5" /> : mode === "record" ? <Circle className="h-3.5 w-3.5" /> : undefined}>
+              {aiMode ? "Составить черновик" : mode === "openapi" ? "Составить сценарии" : mode === "record" ? "Начать запись" : "Создать"}
+            </Button>}
       </div>}>
       <div className="space-y-4">
-        <Tabs tabs={TABS} active={mode} onChange={id => { setMode(id as Mode); setErr(""); }} variant="pills" />
+        {/* Все способы — в одну строку: подписи не переносятся, окно шире прежнего. */}
+        <Tabs tabs={TABS} active={mode} onChange={id => { setMode(id as Mode); setErr(""); }} variant="pills"
+          className="[&>button]:flex-shrink-0 [&>button]:whitespace-nowrap" />
 
         {mode === "manual" && (
           <div className="space-y-3 text-xs text-text-muted">
@@ -216,6 +246,27 @@ export default function NewScenarioForm({ control, health, provider }: { control
               <label className="block space-y-1">Базовый адрес стенда
                 <input className={`${FIELD} font-mono`} value={baseUrl} onChange={e => setBaseUrl(e.target.value)} placeholder="https://stand.example.ru" />
               </label>
+            )}
+          </div>
+        )}
+
+        {mode === "record" && (
+          <div className="space-y-3 text-xs text-text-muted">
+            <label className="block space-y-1">Адрес стенда, с которого начать
+              <input className={`${FIELD} font-mono`} value={url} onChange={e => setUrl(e.target.value)} disabled={!!recId}
+                placeholder="https://stand.example.ru/incidents" />
+            </label>
+            <label className="block space-y-1">Название
+              <input className={FIELD} value={name} onChange={e => setName(e.target.value)} placeholder="Поиск инцидента по номеру" />
+            </label>
+            {!health?.enabled && <p className="text-amber-700 dark:text-amber-400">Браузер DevTools недоступен: {health?.reason || "проверьте подключение раздела"}.</p>}
+            <p>Откроется окно браузера. Кликайте, заполняйте поля и нажимайте Enter как обычно — каждое действие станет шагом.
+              Пароль не записывается: в шаг подставится {"{{auth.password}}"} из подключения. Закончив — «Остановить и создать»,
+              шаги откроются в редакторе для проверок и правок.</p>
+            {recSteps.length > 0 && (
+              <ol className="max-h-56 list-decimal space-y-0.5 overflow-y-auto rounded-lg border border-border-main py-2 pl-8 pr-3 text-text-main">
+                {recSteps.map((st, i) => <li key={i} className="truncate">{recTitle(st)}</li>)}
+              </ol>
             )}
           </div>
         )}
@@ -313,7 +364,7 @@ export default function NewScenarioForm({ control, health, provider }: { control
           </label>
         )}
 
-        {mode !== "import" && <DbAttach on={dbOn} setOn={setDbOn} conn={dbConn} setConn={setDbConn} sql={dbSql} setSql={setDbSql}
+        {mode !== "import" && mode !== "record" && <DbAttach on={dbOn} setOn={setDbOn} conn={dbConn} setConn={setDbConn} sql={dbSql} setSql={setDbSql}
           variable={dbVar} setVariable={setDbVar} />}
 
         {aiMode && (
@@ -335,6 +386,15 @@ export default function NewScenarioForm({ control, health, provider }: { control
       </div>
     </Modal>
   );
+}
+
+/** Строка записанного шага: «Нажать «Найти»», «Ввести значение в «Номер» — 123». */
+function recTitle(st: UiStep): string {
+  const label = ACTIONS.find(a => a.id === st.action)?.label ?? st.action;
+  if (st.action === "goto") return `${label} ${st.url}`;
+  if (st.action === "press_key") return `${label} ${st.key}`;
+  const where = st.target?.value ? ` «${st.target.value}»` : "";
+  return st.action === "fill" ? `${label} в${where} — ${st.value}` : `${label}${where}`;
 }
 
 /** «Подключить БД из Тестовых данных»: первый шаг сценария — SELECT, значение первой строки — в {{переменную}}. */

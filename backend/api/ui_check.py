@@ -71,7 +71,7 @@ INSPECT_KEEP = 10
 
 @dataclass
 class Job:
-    kind: Literal["run", "inspect", "draft"]
+    kind: Literal["run", "inspect", "draft", "record"]
     owner: str
     label: str
     started_at: float = field(default_factory=monotonic)
@@ -84,6 +84,7 @@ class Job:
     run_id: str = ""
     task: asyncio.Task | None = None
     browser: bool = False                # занимает браузер DevTools (прогон с шагами в браузере, снятие элементов)
+    stop: bool = False                   # запись действий: человек нажал «Остановить»
 
 
 _jobs: dict[str, Job] = {}
@@ -370,6 +371,50 @@ async def start_inspect(body: InspectBody, user: dict = Depends(require_user)) -
     return {"id": job_id}
 
 
+class RecordBody(BaseModel):
+    url: str = Field(..., min_length=8, max_length=2000)
+
+
+RECORD_MAX_S = 30 * 60
+
+
+@router.post("/record", status_code=202)
+async def start_record(body: RecordBody, user: dict = Depends(require_user)) -> dict:
+    """Запись действий: видимый браузер на адресе стенда; шаги копятся в result.steps, пока не нажата «Остановить»."""
+    from agents.ui_check_recorder import record
+    url = body.url.strip()
+    if not url.startswith(("http://", "https://")):
+        raise HTTPException(400, "Нужен полный http(s)-адрес страницы.")
+    if not mcp.health()["enabled"]:
+        raise HTTPException(503, mcp.health()["reason"])
+    if _browser_job():
+        raise _busy_error()
+    job_id = uuid4().hex
+
+    def on_steps(steps: list[dict], href: str) -> None:
+        job.result = {"steps": steps, "url": href}
+        job.text = f"Записано шагов: {len(steps)}"
+
+    async def work(job: Job) -> dict:
+        job.text = "Открываю браузер"
+        async with mcp.open_browser(_inspect_dir(job_id), visible=True) as s:
+            steps = await record(s, url, on_steps, lambda: job.stop, RECORD_MAX_S)
+        return {"steps": steps, "url": (job.result or {}).get("url", url)}
+
+    job = Job("record", _login(user), f"Запись действий {url}", run_id=job_id, browser=True)
+    _start(job, work)
+    return {"id": job_id}
+
+
+@router.post("/record/{job_id}/stop")
+def stop_record(job_id: str, user: dict = Depends(require_user)) -> dict:
+    job = _job(job_id, user)
+    if job.kind != "record":
+        raise HTTPException(400, "Это не запись действий.")
+    job.stop = True
+    return {"ok": True}
+
+
 def _job(job_id: str, user: dict) -> Job:
     job = _jobs.get(job_id)
     if not job or job.kind == "run" or (job.owner != _login(user) and user.get("role") != "superuser"):
@@ -383,8 +428,8 @@ def get_job(job_id: str, response: Response, user: dict = Depends(require_user))
     response.headers["Cache-Control"] = "no-store"
     out = {"kind": job.kind, "status": job.status, "progress": job.progress, "text": job.text,
            "seconds": int((job.finished_at or monotonic()) - job.started_at)}
-    if job.status == "done":
-        out["result"] = job.result
+    if job.status == "done" or (job.kind == "record" and job.result):
+        out["result"] = job.result       # запись действий отдаёт шаги и во время записи
     elif job.detail:
         out["detail"] = job.detail
     return out

@@ -5,7 +5,7 @@ import {
   AlertCircle, AlertTriangle, CheckCircle2, ChevronDown, Database, Download, FileText, ListChecks, Loader2, Paperclip, Plus,
   Quote, RefreshCw, Send, ShieldCheck, Sparkles, StopCircle, Trash2, Wrench, X,
 } from "lucide-react";
-import { Select } from "@/components/ui";
+
 import { listTestDataConnections, type TestDataConnection } from "@/lib/api";
 import NotionRenderer from "@/components/NotionRenderer";
 import FolderEditor from "./FolderEditor";
@@ -138,8 +138,11 @@ function initialAnswers(s: TmSession): Record<string, string> {
   return out;
 }
 
-/** Секция «Изучение БД»: подключение «Тестовых данных», схему которого модель сопоставит с картой до генерации. */
-function DbStudyPicker({ value, onChange }: { value: string; onChange: (id: string) => void }) {
+/**
+ * Секция «Изучение БД»: подключения «Тестовых данных», схемы которых модель сопоставит с картой до генерации.
+ * Можно отметить несколько баз; по умолчанию не отмечена ни одна (этап выключен).
+ */
+function DbStudyPicker({ value, onChange }: { value: string[]; onChange: (ids: string[]) => void }) {
   const [conns, setConns] = useState<TestDataConnection[] | null>(null);
   const [err, setErr] = useState("");
   useEffect(() => {
@@ -147,6 +150,8 @@ function DbStudyPicker({ value, onChange }: { value: string; onChange: (id: stri
     listTestDataConnections().then(c => { if (alive) setConns(c); }).catch(e => { if (alive) { setConns([]); setErr((e as Error).message); } });
     return () => { alive = false; };
   }, []);
+  const picked = new Set(value);
+  const toggle = (id: string) => onChange(picked.has(id) ? value.filter(x => x !== id) : [...value, id]);
   return (
     <section className="space-y-2 rounded-xl border border-border-main bg-bg-card p-4">
       <p className={`${H} flex items-center gap-1.5`}><Database className="h-3.5 w-3.5" /> 6. Изучение БД · необязательно</p>
@@ -155,11 +160,23 @@ function DbStudyPicker({ value, onChange }: { value: string; onChange: (id: stri
           ? <p className="text-xs text-text-muted">{err ? `Список подключений не получен: ${err}. ` : ""}Подключения к БД не заведены (раздел «Тестовые данные») — этап будет пропущен.</p>
           : (
             <>
-              <Select value={value} onChange={onChange} aria-label="Подключение к БД для изучения схемы" className="max-w-xl">
-                <option value="">Без изучения БД — кейсы получат только требования</option>
-                {conns.map(c => <option key={c.id} value={c.id}>Живая схема: {c.display_name}</option>)}
-              </Select>
-              <p className="text-[11px] text-text-muted">Перед генерацией модель сопоставит строки карты со схемой базы — в шагах появятся реальные таблицы, поля и выборки.</p>
+              <div className="flex items-center gap-3 text-xs">
+                <button type="button" onClick={() => onChange(conns.map(c => c.id))} disabled={value.length === conns.length}
+                  className="text-primary hover:underline disabled:text-text-muted disabled:no-underline">Выбрать все</button>
+                <button type="button" onClick={() => onChange([])} disabled={!value.length}
+                  className="text-primary hover:underline disabled:text-text-muted disabled:no-underline">Снять все</button>
+                <span className="text-text-muted">{value.length ? `Выбрано: ${value.length} из ${conns.length}` : "Без изучения БД — кейсы получат только требования"}</span>
+              </div>
+              <div className="max-h-48 max-w-xl space-y-0.5 overflow-y-auto rounded-lg border border-border-main p-1" role="group" aria-label="Подключения к БД для изучения схемы">
+                {conns.map(c => (
+                  <label key={c.id} className="flex cursor-pointer items-center gap-2 rounded px-2 py-1 text-xs text-text-main hover:bg-bg-subtle">
+                    <input type="checkbox" checked={picked.has(c.id)} onChange={() => toggle(c.id)} />
+                    <span className="truncate">{c.display_name}</span>
+                    {!c.cached_schema && <span className="text-[10px] text-text-muted">схема прочитается при запуске</span>}
+                  </label>
+                ))}
+              </div>
+              <p className="text-[11px] text-text-muted">Перед генерацией модель сопоставит строки карты со схемами отмеченных баз — в шагах появятся реальные таблицы, поля и выборки.</p>
             </>
           )}
     </section>
@@ -170,9 +187,9 @@ function PlanEditor({ s }: { s: TmSession }) {
   const { approve, cancel } = useTmGen();
   const [plan, setPlan] = useState<TmPlan>(s.plan!);
   const [answers, setAnswers] = useState<Record<string, string>>(() => initialAnswers(s));
-  const [dbConn, setDbConn] = useState("");
+  const [dbConns, setDbConns] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
-  useEffect(() => { setPlan(s.plan!); setAnswers(initialAnswers(s)); setDbConn(""); }, [s.id]);   // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { setPlan(s.plan!); setAnswers(initialAnswers(s)); setDbConns([]); }, [s.id]);   // eslint-disable-line react-hooks/exhaustive-deps
 
   const row = (id: string, p: Partial<TmRow>) => setPlan(cur => ({ ...cur, scenarios: cur.scenarios.map(r => (r.id === id ? { ...r, ...p } : r)) }));
   const add = () => setPlan(cur => ({
@@ -188,7 +205,7 @@ function PlanEditor({ s }: { s: TmSession }) {
   const bad = plan.scenarios.filter(r => !nameRest(r.name).trim() || !r.scenario.trim());
   const go = async () => {
     setBusy(true);
-    try { await approve(s.id, { ...plan, place }, answers, dbConn); } catch { /* текст ошибки — в шапке */ }
+    try { await approve(s.id, { ...plan, place }, answers, dbConns); } catch { /* текст ошибки — в шапке */ }
     setBusy(false);
   };
   const crit = plan.scenarios.filter(r => r.critical).length;
@@ -317,7 +334,7 @@ function PlanEditor({ s }: { s: TmSession }) {
         </section>
       )}
 
-      <DbStudyPicker value={dbConn} onChange={setDbConn} />
+      <DbStudyPicker value={dbConns} onChange={setDbConns} />
 
       <div className="flex flex-wrap items-center justify-end gap-2">
         {bad.length > 0 && <span className="mr-auto text-xs text-red-500">У {bad.length} строк нет сценария или имени кейса</span>}

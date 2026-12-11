@@ -413,8 +413,9 @@ class McpBrowser:
 
 
 @asynccontextmanager
-async def open_browser(work_dir: Path) -> AsyncIterator[DevtoolsSession]:
+async def open_browser(work_dir: Path, visible: bool = False) -> AsyncIterator[DevtoolsSession]:
     """Поднять MCP (браузер стартует лениво — на первом инструменте, которому он нужен) и прочитать tools/list.
+    visible — окно браузера видно человеку даже при режиме headless (запись действий); attach не меняется.
     Выход из контекста закрывает stdio, SDK гасит всю группу процессов (node + браузер)."""
     if MOCK:
         yield DevtoolsSession(MockBrowser())
@@ -423,6 +424,8 @@ async def open_browser(work_dir: Path) -> AsyncIterator[DevtoolsSession]:
     if not h["enabled"]:
         raise BrowserUnavailable(h["reason"])
     s = settings()
+    if visible and s.mode == "headless":
+        s.mode = "visible"
     from mcp import Client
     from mcp.client.stdio import StdioServerParameters, stdio_client
 

@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { Archive, ArchiveRestore, Check, Folder, LayoutTemplate, Pencil, Plus, Rocket, Search, Trash2, X } from "lucide-react";
 import Modal from "@/components/ui/Modal";
+import { Select } from "@/components/ui";
 import { NO_FOLDER, OWN_TYPE_LABEL, type OwnField, type TaskList } from "@/lib/jiraTool";
 
 const INPUT = "min-w-0 flex-1 rounded-lg border border-border-main bg-[var(--color-input-bg)] px-2.5 py-1.5 text-sm text-text-main " +
@@ -14,11 +15,15 @@ const H = "text-[11px] font-semibold uppercase tracking-wide text-text-muted";
  * Колонки и группировка — над таблицей, рядом с «Добавить задачи».
  */
 export default function ListEditModal({
-  list, templateNames, onClose, onRename, onSaveTemplate, onAddFolder, onRenameFolder, onDeleteFolder, onOwn, onUntrack,
+  list, templateNames, templates = [], onApplyTemplate, onClose, onRename, onSaveTemplate, onAddFolder, onRenameFolder, onDeleteFolder, onOwn, onUntrack,
   onArchive, onRestore, onDelete,
 }: {
   list: TaskList;
   templateNames: string[];
+  /** Шаблоны, которые можно применить к этому списку. */
+  templates?: { id: string; name: string }[];
+  /** Применить шаблон: колонки и представления — из шаблона, свои поля и папки — добавить; задачи остаются. */
+  onApplyTemplate?: (templateId: string) => void;
   onClose: () => void;
   onRename: (name: string) => void;
   onSaveTemplate: (name: string) => void;
@@ -36,6 +41,8 @@ export default function ListEditModal({
   const [name, setName] = useState(list.name);
   const [tpl, setTpl] = useState<string | null>(null);
   const [tplDone, setTplDone] = useState("");
+  const [applyId, setApplyId] = useState("");
+  const [applied, setApplied] = useState("");
   const [folder, setFolder] = useState("");
   const [editFolder, setEditFolder] = useState<{ was: string; now: string } | null>(null);
   const [askFolder, setAskFolder] = useState<string | null>(null);
@@ -81,6 +88,22 @@ export default function ListEditModal({
             <p className="flex items-center gap-1 text-xs text-emerald-700 dark:text-emerald-300" role="status"><Check className="h-3.5 w-3.5" /> Шаблон «{tplDone}» сохранён</p>
           ) : (
             <p className="text-xs text-text-muted">Колонки, свои поля и папки этого списка — заготовкой для новых списков.</p>
+          )}
+          {onApplyTemplate && templates.length > 0 && (
+            <div className="space-y-1.5 pt-1">
+              <div className="flex gap-1.5">
+                <Select value={applyId} onChange={setApplyId} placeholder="Применить шаблон к списку…" aria-label="Шаблон для применения" className="min-w-0 flex-1">
+                  {templates.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
+                </Select>
+                <button type="button" disabled={!applyId}
+                  onClick={() => { const t = templates.find(x => x.id === applyId); onApplyTemplate(applyId); setTplDone(""); setApplyId("");
+                    if (t) setApplied(t.name); }}
+                  className="rounded-lg bg-primary px-3 text-xs font-semibold text-white disabled:opacity-40">Применить</button>
+              </div>
+              {applied
+                ? <p className="flex items-center gap-1 text-xs text-emerald-700 dark:text-emerald-300" role="status"><Check className="h-3.5 w-3.5" /> Шаблон «{applied}» применён</p>
+                : <p className="text-[11px] text-text-muted">Колонки и представления заменятся шаблоном, его свои поля и папки добавятся. Задачи и значения останутся.</p>}
+            </div>
           )}
         </section>
 

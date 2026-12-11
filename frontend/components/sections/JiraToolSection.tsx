@@ -36,6 +36,7 @@ import IssueFormModal, { type IssueDraft } from "@/components/jiratool/IssueForm
 import { openForm } from "@/lib/backgroundForms";
 import StageMappingModal from "@/components/jiratool/StageMappingModal";
 import ImportStructureModal, { type StructureImport } from "@/components/jiratool/ImportStructureModal";
+import ExcelImportModal, { type ExcelImport } from "@/components/jiratool/ExcelImportModal";
 import DefectsModal from "@/components/jiratool/DefectsModal";
 import { ChatCopyControls, type ChatFieldsCfg } from "@/components/jiratool/ChatFieldsPicker";
 import { Select } from "@/components/ui/Select";
@@ -51,7 +52,7 @@ import { getPeople, savePeople, saveJiraPeopleFields, type JiraPeopleFields } fr
 import { copyToClipboard } from "@/lib/clipboard";
 import {
   BLOCK_COL, DEFAULT_COLUMNS, DEFAULT_PROJECT, DEFECTS_COL, addView, auditLists, applySourceCheck, composeRelease, deleteView, listViews, newId, renameView, switchView, releaseKeys, upsertSource, withoutMark, moveIssues, LOAD_COL, REQ_COL, MS_COL, MODEL_COL, msOverlaps, type TaskModelRun, chartDateValue, chatReport, chatFieldLines, CHAT_FIXED_COLS, checklistReport, folderSections, loadSkip,
-  type ReportSection, listFromTemplate, templateOf, ROLE_COLS, defaultLoadRange, fmtMinutes, getTimeFmt, setTimeFmt, setTimeDay, type TimeFmt, listLoad, FOLDER_COL, OWN_TYPE_LABEL, PARTICIPANT_COL, STAGE_COL, colLabel,
+  type ReportSection, listFromTemplate, applyTemplate, templateOf, ROLE_COLS, defaultLoadRange, fmtMinutes, getTimeFmt, setTimeFmt, setTimeDay, type TimeFmt, listLoad, FOLDER_COL, OWN_TYPE_LABEL, PARTICIPANT_COL, STAGE_COL, colLabel,
   NO_FOLDER, liveLists, setArchived, startList, applyGroupMove, categoryOf, colValues, setFolder, defectIndex, draftKey, emptyList, flattenStructure, listFields, loadState,
   epicLinkId, makeDefectsOf, moveItem, replaceDraft, fmtJiraDate, jiraDateKind, setCatalog,
   projectKeyOfIssue, saveState, migratePeople, nextColor, inDirection, calendarDays, TESTING, ROLE_FIELDS, DIRECTION_ROLE, DIRECTIONS, directionLoad, directionAssignment, isCommonReserve, ownStageInfo,
@@ -99,7 +100,7 @@ function JiraListAudit({ list, onClose }: { list: TaskList; onClose: () => void 
  */
 const STRUCTURE_ENABLED = false;
 
-type ModalState = null | "add" | "create" | "import" | "participants" | "stages" | "reqs" | "ms" | "msOverlaps" | "loadDetails" | { stageFor: Issue }
+type ModalState = null | "add" | "create" | "import" | "excel" | "participants" | "stages" | "reqs" | "ms" | "msOverlaps" | "loadDetails" | { stageFor: Issue }
   | { own: OwnField | null } | { defectsFor: Issue };
 
 /** Свёрнута ли левая колонка — удобство конкретного человека, живёт в его браузере. */
@@ -157,7 +158,6 @@ export default function JiraToolSection() {
    * сохранённый скрытый фильтр потом путал бы («куда делись задачи»). Сбрасываются при смене списка.
    */
   const [colFilters, setColFilters] = useState<Record<string, string[]>>({});
-  const [sort, setSort] = useState<SortState>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [excelBusy, setExcelBusy] = useState(false);
   /** Режим выбора задач: чекбоксы в таблице и панель действий. Выход — снимает выбор. */
@@ -454,6 +454,12 @@ export default function JiraToolSection() {
     };
   }, [defectIdx, byEpic]);
   const list = state?.lists.find(l => l.id === activeId) ?? null;
+  /** Сортировка — свойство списка: сохраняется в браузере и в резервной копии, при открытии списка восстанавливается. */
+  const sort: SortState = list?.sort ?? null;
+  const setSort = (next: SortState) => updateList(l => {
+    const { sort: _was, ...rest } = l;
+    return next ? { ...rest, sort: next } : rest;
+  });
   const audit = useMemo<PanelAudit | null>(() => list ? {
     id: `jira:${list.id}`,
     render: onClose => <JiraListAudit list={list} onClose={onClose} />,
@@ -778,7 +784,7 @@ export default function JiraToolSection() {
     try {
       if (id && !state?.lists.find(l => l.id === id)?.archivedAt) localStorage.setItem(LAST_LIST_KEY, id);
     } catch { /* приватный режим */ }
-    setActiveId(id); setSort(null); setFilter(""); setColFilters({}); stopSelecting();
+    setActiveId(id); setFilter(""); setColFilters({}); stopSelecting();
   };
   /** В архив: открыт был он — переходим на следующий список в работе. */
   const archiveList = (id: string) => {
@@ -919,6 +925,40 @@ export default function JiraToolSection() {
         structure: meta,
       }));
     }
+  };
+
+  /**
+   * Импорт из Excel: задачи по ключам, папки, колонки Jira и свои поля (новые — текстовые) со значениями из файла.
+   * Задачи подтягиваются из Jira так же, как после «Добавить задачи» (по ключам списка).
+   */
+  const importExcel = (r: ExcelImport) => {
+    const apply = (l: TaskList): TaskList => {
+      const ownFields = [...l.ownFields, ...r.newOwn];
+      const folderNames = Array.from(new Set(Object.values(r.folders)));
+      const values = { ...l.values };
+      for (const [key, v] of Object.entries(r.values)) values[key] = { ...values[key], ...v };
+      const extra = [...r.jiraCols, ...r.newOwn.map(f => `own:${f.id}`)].filter(c => !l.columns.includes(c));
+      return {
+        ...l, ownFields, values,
+        keys: [...l.keys, ...r.keys.filter(k => !l.keys.includes(k))],
+        columns: [...l.columns, ...extra],
+        ...(folderNames.length && {
+          folders: { ...l.folders, ...r.folders },
+          folderList: Array.from(new Set([...(l.folderList ?? []), ...folderNames])),
+        }),
+      };
+    };
+    if (r.target === "new") {
+      const counts = new Map<string, number>();
+      r.keys.forEach(k => counts.set(projectKeyOfIssue(k), (counts.get(projectKeyOfIssue(k)) ?? 0) + 1));
+      const project = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? list?.project ?? DEFAULT_PROJECT;
+      const l = apply(emptyList(r.name || "Импорт из Excel", project));
+      update(s => ({ ...s, lists: [...s.lists, l] }));
+      openList(l.id);
+    } else updateList(apply);
+    setModal(null);
+    notify({ kind: "success", title: `Из Excel: задач ${r.keys.length}`,
+      text: [r.newOwn.length && `новых своих полей ${r.newOwn.length}`, r.skipped && `строк без ключа пропущено ${r.skipped}`].filter(Boolean).join(", ") || undefined });
   };
 
   /** Повторный импорт той же структуры в текущий список: новые задачи и папки подтянутся. */
@@ -1624,6 +1664,10 @@ export default function JiraToolSection() {
                       className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-border-main text-sm text-text-main hover:bg-bg-subtle whitespace-nowrap disabled:opacity-40">
                       <Plus className="w-4 h-4" /> Добавить задачи
                     </button>
+                    <button type="button" onClick={() => setModal("excel")} title="Импорт задач из Excel: колонки файла сопоставляются с полями списка"
+                      className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-border-main text-sm text-text-main hover:bg-bg-subtle whitespace-nowrap">
+                      <FileSpreadsheet className="w-4 h-4" /> Из Excel
+                    </button>
                     <button type="button" onClick={openCreate}
                       className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-primary text-white text-sm font-semibold hover:opacity-90 whitespace-nowrap">
                       <FilePlus2 className="w-4 h-4" /> Создать задачу
@@ -1792,6 +1836,7 @@ export default function JiraToolSection() {
           ownStageOf={i => ownStageInfo(stageOf(i), defectIdx.get(i.key))} onTransitions={afterTransitions} onClose={() => setModal(null)}
           onAdd={modal.stageFor.local ? undefined : () => setLinkFor({ issue: modal.stageFor, kind: "stories" })} />
       )}
+      {modal === "excel" && <ExcelImportModal list={list} onImport={importExcel} onClose={() => setModal(null)} />}
       {STRUCTURE_ENABLED && modal === "import" && list && (
         <ImportStructureModal open listName={list.name} onImport={importStructure} onClose={() => setModal(null)} />
       )}
@@ -1872,6 +1917,8 @@ export default function JiraToolSection() {
         const upd = (fn: (l: TaskList) => TaskList) => update(s => ({ ...s, lists: s.lists.map(l => (l.id === el.id ? fn(l) : l)) }));
         return (
           <ListEditModal list={el} templateNames={state.templates.map(t => t.name)} onClose={() => setEditList(null)}
+            templates={state.templates.map(t => ({ id: t.id, name: t.name }))}
+            onApplyTemplate={id => { const t = state.templates.find(x => x.id === id); if (t) upd(l => applyTemplate(l, t)); }}
             onRename={name => upd(l => ({ ...l, name }))}
             onSaveTemplate={name => { const t = templateOf(el, name); update(s => ({ ...s, templates: [...s.templates.filter(x => x.name !== name), t] })); }}
             onAddFolder={name => upd(l => ({ ...l, folderList: Array.from(new Set([...(l.folderList ?? []), name])) }))}

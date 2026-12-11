@@ -25,7 +25,7 @@ interface Ctx {
   open: (id: string) => void;
   startOne: (b: TmStart) => Promise<void>;
   startBatch: (items: TmStart[]) => Promise<void>;
-  approve: (id: string, plan: TmPlan, answers: Record<string, string>, dbConnectionId?: string) => Promise<void>;
+  approve: (id: string, plan: TmPlan, answers: Record<string, string>, dbConnectionIds?: string[]) => Promise<void>;
   fix: (id: string, remarkIds: string[]) => Promise<void>;
   recheck: (id: string) => Promise<void>;
   accept: (id: string) => Promise<void>;
@@ -125,7 +125,7 @@ export function TmGenProvider({ children }: { children: ReactNode }) {
     active: activeId ? byId[activeId] ?? null : null,
     open: id => { setIds(cur => (cur.includes(id) ? cur : [id])); setActiveId(id); void refresh(id); },
     startOne, startBatch,
-    approve: (id, plan, answers, dbConnectionId) => wrap(() => tmApprove(id, plan, answers, dbConnectionId ?? "")),
+    approve: (id, plan, answers, dbConnectionIds) => wrap(() => tmApprove(id, plan, answers, dbConnectionIds ?? [])),
     fix: (id, r) => wrap(() => tmFix(id, r)),
     recheck: id => wrap(() => tmRecheck(id)),
     accept: id => wrap(() => tmAccept(id)),

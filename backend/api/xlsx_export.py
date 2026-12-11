@@ -4,6 +4,8 @@
 Эндпоинт:
   POST /api/export/xlsx  {filename, sheets: [{name, columns: [{title, width, group?}], rows: [[{v, link?, fill?, ink?, format?}]]}]} → .xlsx
                          (один лист можно и без sheets: {filename, sheet, columns, rows})
+  POST /api/import/xlsx  multipart file=.xlsx → {sheets: [{name, rows: [[str]]}]} — чтение книги для импорта
+                         списка Jira tool (backend/xlsx_reader.py, до 5000 строк на лист, до 10 МБ)
 """
 
 from __future__ import annotations
@@ -11,10 +13,11 @@ from __future__ import annotations
 import re
 from urllib.parse import quote
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, File, HTTPException, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
+from backend.xlsx_reader import read_xlsx
 from backend.xlsx_writer import build_xlsx, sheet_from_payload
 
 router = APIRouter()
@@ -54,3 +57,22 @@ def export_xlsx(body: XlsxBody) -> Response:
         name += ".xlsx"
     return Response(content=data, media_type=XLSX_TYPE,
                     headers={"Content-Disposition": f"attachment; filename=\"export.xlsx\"; filename*=UTF-8''{quote(name)}"})
+
+
+MAX_IMPORT_BYTES = 10 * 1024 * 1024
+
+
+@router.post("/api/import/xlsx")
+async def import_xlsx(file: UploadFile = File(...)) -> dict:
+    data = await file.read(MAX_IMPORT_BYTES + 1)
+    if len(data) > MAX_IMPORT_BYTES:
+        raise HTTPException(413, "Файл больше 10 МБ")
+    try:
+        sheets = read_xlsx(data)
+    except (ValueError, KeyError) as e:
+        raise HTTPException(422, str(e) or "Книга Excel не читается") from e
+    except Exception as e:  # noqa: BLE001 — битый XML внутри книги
+        raise HTTPException(422, f"Книга Excel не читается: {type(e).__name__}") from e
+    if not any(s["rows"] for s in sheets):
+        raise HTTPException(422, "В книге нет заполненных листов")
+    return {"sheets": sheets}

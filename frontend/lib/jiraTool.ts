@@ -607,6 +607,8 @@ export interface TaskList {
    * а у стори в режиме STORY — даты её эпика.
    */
   chartDates?: { start?: ColRef; end?: ColRef };
+  /** Сортировка таблицы по колонке; нет — ручной порядок задач. Хранится со списком (в том числе в резервной копии). */
+  sort?: { col: ColRef; dir: 1 | -1 };
   /** Когда список убран в архив; нет — в работе. Архивный не мешает в колонке, не открывается при входе и не обновляется фоном. */
   archivedAt?: string;
   /** откуда импортирована структура */
@@ -717,6 +719,43 @@ export function listFromTemplate(name: string, project: string, tpl: ListTemplat
   });
   const active = views.find(v => v.id === tpl.activeView) ?? views[0];
   return { ...base, views, activeView: active.id, columns: [...active.columns], pinned: active.pinned, widths: active.widths };
+}
+
+/**
+ * Шаблон на существующий список: колонки и представления — из шаблона; свои поля и папки шаблона добавляются
+ * к имеющимся (своё поле с тем же id или названием не дублируется — колонка шаблона указывает на поле списка).
+ * Задачи, значения, команда, группировка и проект не меняются. Сортировка по исчезнувшей колонке сбрасывается.
+ */
+export function applyTemplate(list: TaskList, tpl: ListTemplate): TaskList {
+  const byId = new Map(list.ownFields.map(f => [f.id, f]));
+  const byName = new Map(list.ownFields.map(f => [f.name.trim().toLowerCase(), f]));
+  const remap = new Map<string, string>();
+  const added: OwnField[] = [];
+  for (const f of tpl.ownFields) {
+    const same = byId.get(f.id) ?? byName.get(f.name.trim().toLowerCase());
+    if (same) remap.set(f.id, same.id);
+    else added.push({ ...f, options: [...f.options], colors: f.colors ? { ...f.colors } : undefined });
+  }
+  const fix = (c: ColRef) => (c.startsWith("own:") && remap.has(c.slice(4)) ? `own:${remap.get(c.slice(4))}` : c);
+  const fixWidths = (w?: Record<string, number>) => (w ? Object.fromEntries(Object.entries(w).map(([k, v]) => [fix(k), v])) : undefined);
+  const shaped = listFromTemplate(list.name, list.project, {
+    ...tpl,
+    columns: tpl.columns.map(fix),
+    ownFields: [...list.ownFields, ...added],
+    folderList: Array.from(new Set([...(list.folderList ?? []), ...tpl.folderList])),
+    views: tpl.views?.map(v => ({ ...v, columns: v.columns.map(fix), pinned: v.pinned?.map(fix), widths: fixWidths(v.widths) })),
+  });
+  const { views: _views, activeView: _active, pinned: _pinned, widths: _widths, sort, ...rest } = list;
+  return {
+    ...rest,
+    columns: shaped.columns,
+    ownFields: shaped.ownFields,
+    folderList: shaped.folderList,
+    ...(shaped.views && { views: shaped.views, activeView: shaped.activeView }),
+    ...(shaped.pinned && { pinned: shaped.pinned }),
+    ...(shaped.widths && { widths: shaped.widths }),
+    ...(sort && shaped.columns.includes(sort.col) && { sort }),
+  };
 }
 
 export const DEFAULT_COLUMNS: ColRef[] = ["jira:summary", "jira:issuetype", "jira:status", STAGE_COL, "jira:priority", PARTICIPANT_COL];

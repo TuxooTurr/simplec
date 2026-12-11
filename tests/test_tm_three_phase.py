@@ -671,3 +671,23 @@ def test_старая_сессия_без_дайджеста_работает(en
     assert _Store.get_session(s["id"])["status"] == "review_ready"
     assert "studying" in T.RUNNING and "db_study" in T.RUNNING
     assert T._stage_fn("studying", None) is T._do_study and T._stage_fn("db_study", None) is T._do_db_study
+
+
+def test_утверждение_с_несколькими_бд_и_общая_схема(env, monkeypatch):
+    launched = []
+    client = _approve_client(monkeypatch, launched)
+    conns = {"c1": {"id": "c1", "display_name": "Основная", "cached_schema": SCHEMA},
+             "c2": {"id": "c2", "display_name": "Архив", "cached_schema": {"arch.log": [{"name": "id", "type": "int"}]}}}
+    monkeypatch.setattr(T, "_db_connection", lambda cid: conns.get(cid))
+    s = _ready_session()
+    r = client.post(f"/api/tm/sessions/{s['id']}/approve",
+                    json={"plan": s["plan"], "answers": {}, "db_connection_ids": ["c1", "нет"]})
+    assert r.status_code == 422
+    r = client.post(f"/api/tm/sessions/{s['id']}/approve",
+                    json={"plan": s["plan"], "answers": {}, "db_connection_ids": ["c1", "c2", "c1"]})
+    assert r.status_code == 200 and r.json()["status"] == "db_study" and launched == [T._do_db_study]
+    got = _Store.get_session(s["id"])
+    assert got["db_connection_ids"] == ["c1", "c2"] and got["db_connection_id"] == "c1"
+    schema, note = asyncio.run(T._db_schemas(s["id"], ["c1", "c2"]))
+    assert note == "" and "[Архив] arch.log" in schema and all(k.startswith("[") for k in schema)
+    assert T._session_db_ids({"db_connection_id": "old"}) == ["old"]

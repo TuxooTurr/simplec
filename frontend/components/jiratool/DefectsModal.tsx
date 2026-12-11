@@ -1,5 +1,6 @@
 "use client";
 import IssueActions from "./IssueActions";
+import AddToListAction from "./AddToListAction";
 
 import { useState } from "react";
 import { Bug, Check, Link2 } from "lucide-react";
@@ -28,6 +29,7 @@ function stageRank(info: StageInfo): number {
  * «Создать дефект» — форма дефекта: у эпика эпик подставлен, у стори дефект после создания связывается с ней.
  * «Добавить» — существующие дефекты из Jira (то же окно, что «Добавить задачи в список»): у эпика им проставляется Epic Link,
  * у стори и прочих задач — связь «Relates».
+ * «Добавить в список» — отмеченные видимые дефекты уходят в выбранный список Jira tool.
  * «Сменить статус» — отмеченные дефекты переводятся в Jira тем же окном, что и в списке (переходы workflow).
  * Поиск и фильтры колонок сужают таблицу; в чат и в смену статуса уходят только видимые отмеченные дефекты.
  */
@@ -87,6 +89,8 @@ export default function DefectsModal({ open, issue, defects, stageOf, chat, onCr
         </p>
         <div className="flex flex-wrap items-center gap-3">
           {onTransitions && <IssueActions issues={toSend} onDone={onTransitions} noun="дефекты" />}
+          {/* Отмеченные дефекты — в любой список Jira tool (выбор галочками в таблице). */}
+          <AddToListAction issues={toSend} noun="дефекты" />
           <label className="inline-flex items-center gap-2 text-sm text-text-main cursor-pointer select-none">
             <input type="checkbox" checked={showFixed} onChange={e => setShowFixed(e.target.checked)} />
             Показать устранённые <span className="text-text-muted">(«Подтверждение исправления», «Исключено», «Отложен», «Закрыт») — отдельной группой</span>

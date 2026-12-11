@@ -19,7 +19,8 @@ LLM-генерация SQL, предложение скриптов создан
 
   Запросы:
     POST   /api/testdata/query                      — выполнить SELECT
-    POST   /api/testdata/generate-query              — LLM генерирует SQL
+    POST   /api/testdata/generate-query              — LLM генерирует SQL (один на все БД; оставлен для совместимости)
+    POST   /api/testdata/search                      — агент: SQL под каждую БД, исправление по ошибке, результат
     POST   /api/testdata/suggest-script              — LLM предлагает скрипт создания данных
 """
 
@@ -45,13 +46,17 @@ router = APIRouter()
 
 # ── SQL Safety ────────────────────────────────────────────────────────────────
 
+# Ключевые слова, меняющие данные или схему. REPLACE (функция строк), COMMENT/SET/LOAD/… как имена колонок и слова
+# внутри строк '…' больше не бракуют запрос: литералы, «идентификаторы» и комментарии вырезаются до проверки,
+# а второй оператор после «;» запрещён отдельно. Слова, которые не могут начать оператор внутри одного SELECT
+# (CALL, COPY, LOCK, VACUUM…), не проверяются: в базе 911 есть таблицы и колонки вроде «call».
+# DML/DDL и EXEC остаются: T-SQL допускает второй оператор без «;». INTO — «SELECT … INTO» создаёт таблицу.
 _FORBIDDEN_KEYWORDS = re.compile(
     r'\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|GRANT|REVOKE|'
-    r'EXEC|EXECUTE|CALL|MERGE|REPLACE|LOAD|COPY|SET|DO|LOCK|UNLOCK|'
-    r'RENAME|VACUUM|REINDEX|CLUSTER|DISCARD|PREPARE|DEALLOCATE|LISTEN|'
-    r'NOTIFY|COMMENT|SECURITY|REASSIGN|IMPORT|EXPORT)\b',
+    r'EXEC|EXECUTE|MERGE|UPSERT|INTO)\b',
     re.IGNORECASE
 )
+_LITERALS = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|`[^`]*`|\[[^\]]*\]|--[^\n]*|/\*.*?\*/", re.S)
 
 _ALLOWED_START = re.compile(
     r'^\s*(SELECT|WITH|EXPLAIN|SHOW|DESCRIBE|DESC)\b',
@@ -68,24 +73,27 @@ def _validate_sql(sql: str, dialect: str = "generic") -> str:
     Возвращает очищенный SQL или поднимает ValueError.
     Для Oracle ограничение строк — через FETCH FIRST, для остальных — LIMIT.
     """
-    cleaned = sql.strip().rstrip(";")
+    cleaned = sql.strip().rstrip(";").strip()
     if not cleaned:
         raise ValueError("Пустой запрос")
+    bare = _LITERALS.sub(" ", cleaned)   # без строк, «идентификаторов» и комментариев
 
-    if not _ALLOWED_START.match(cleaned):
+    if not _ALLOWED_START.match(bare):
         raise ValueError("Разрешены только SELECT-запросы (начало: SELECT, WITH, EXPLAIN, SHOW, DESCRIBE)")
+    if ";" in bare:
+        raise ValueError("Разрешён только один запрос — уберите второй оператор после «;»")
 
-    for match in _FORBIDDEN_KEYWORDS.finditer(cleaned):
-        keyword = match.group(0).upper()
-        # SHOW / DESCRIBE разрешены в начале
-        if keyword in ("SHOW", "DESCRIBE"):
-            continue
-        raise ValueError(f"Запрещённое ключевое слово в запросе: {keyword}. Разрешены только SELECT-запросы")
+    match = _FORBIDDEN_KEYWORDS.search(bare)
+    if match:
+        raise ValueError(f"Запрещённое ключевое слово в запросе: {match.group(0).upper()}. Разрешены только SELECT-запросы")
 
+    if re.match(r'\s*(SHOW|DESCRIBE|DESC|EXPLAIN)\b', bare, re.IGNORECASE):
+        return cleaned
+    if re.search(r'\b(ROWNUM|FETCH\s+FIRST|FETCH\s+NEXT|TOP\s*\(?\s*\d+)', bare, re.IGNORECASE):
+        return cleaned                   # ограничение строк уже есть в синтаксисе диалекта
     if dialect == "oracle":
-        if not re.search(r'\b(ROWNUM|FETCH\s+FIRST)\b', cleaned, re.IGNORECASE):
-            cleaned += f" FETCH FIRST {_MAX_ROWS} ROWS ONLY"
-    elif not re.search(r'\bLIMIT\b', cleaned, re.IGNORECASE):
+        cleaned += f" FETCH FIRST {_MAX_ROWS} ROWS ONLY"
+    elif not re.search(r'\bLIMIT\b', bare, re.IGNORECASE):
         cleaned += f" LIMIT {_MAX_ROWS}"
 
     return cleaned
@@ -409,258 +417,6 @@ def cancel_introspect_job(job_id: str) -> dict:
 
 # ── Execute query ─────────────────────────────────────────────────────────────
 
-def _execute_query(conn, sql: str) -> dict:
-    """
-    Выполняет SELECT-запрос и возвращает результат.
-    Returns: {"columns": [...], "rows": [...], "row_count": int}
-    """
-    cur = conn.cursor()
-    cur.execute(sql)
-    columns = [desc[0] for desc in cur.description] if cur.description else []
-    rows = cur.fetchall()
-    cur.close()
-
-    # Конвертируем значения в JSON-совместимые типы
-    json_rows = []
-    for row in rows:
-        json_row = []
-        for val in row:
-            if val is None:
-                json_row.append(None)
-            elif isinstance(val, (int, float, bool)):
-                json_row.append(val)
-            elif isinstance(val, bytes):
-                json_row.append(val.hex()[:100])
-            else:
-                json_row.append(str(val))
-        json_rows.append(json_row)
-
-    return {
-        "columns": columns,
-        "rows": json_rows,
-        "row_count": len(json_rows),
-    }
-
-
-# ── LLM helpers ──────────────────────────────────────────────────────────────
-
-def _generate_sql_via_llm(
-    provider: str,
-    requirement: str,
-    schemas_text: str,
-    db_type: str = "postgresql",
-) -> str:
-    """LLM генерирует SELECT-запрос на основании требования и схемы БД."""
-    from agents.llm_client import LLMClient, Message
-
-    llm = LLMClient(provider=provider)
-
-    prompt = f"""Ты — эксперт по SQL. Сгенерируй ТОЛЬКО SELECT-запрос для поиска тестовых данных.
-
-ТРЕБОВАНИЕ:
-{requirement}
-
-СХЕМА БАЗЫ ДАННЫХ ({db_type.upper()}):
-{schemas_text}
-
-ПРАВИЛА:
-1. ТОЛЬКО SELECT-запросы. Никаких INSERT, UPDATE, DELETE, DROP, ALTER, CREATE.
-2. Используй синтаксис {db_type.upper()}.
-3. Ограничь результат — добавь LIMIT 100 (или FETCH FIRST 100 ROWS ONLY для Oracle).
-4. Используй понятные алиасы для колонок.
-5. Если требование неоднозначно — выбирай наиболее вероятную интерпретацию.
-6. Верни ТОЛЬКО SQL-запрос, без пояснений, без markdown-разметки.
-
-SQL:"""
-
-    response = llm.chat_continued(
-        [Message(role="user", content=prompt)],
-        continuation_instruction=(
-            "Продолжи SQL-запрос точно с того места, где он оборвался. "
-            "НЕ повторяй уже написанное — только продолжение."
-        ),
-    )
-    # Очищаем от markdown code blocks
-    sql = (response.content or "").strip()
-    sql = re.sub(r'^```(?:sql)?\s*', '', sql)
-    sql = re.sub(r'\s*```$', '', sql)
-    return sql.strip()
-
-
-def _suggest_insert_script(
-    provider: str,
-    requirement: str,
-    schemas_text: str,
-    db_type: str = "postgresql",
-    query_result_empty: bool = True,
-) -> str:
-    """LLM генерирует INSERT-скрипт для создания тестовых данных (НЕ выполняется!)."""
-    from agents.llm_client import LLMClient, Message
-
-    llm = LLMClient(provider=provider)
-
-    prompt = f"""Ты — эксперт по SQL и тестовым данным. Подходящие тестовые данные НЕ НАЙДЕНЫ в базе.
-
-Сгенерируй SQL-скрипт для СОЗДАНИЯ необходимых тестовых данных.
-
-ТРЕБОВАНИЕ:
-{requirement}
-
-СХЕМА БАЗЫ ДАННЫХ ({db_type.upper()}):
-{schemas_text}
-
-ПРАВИЛА:
-1. Создай INSERT-скрипт с реалистичными тестовыми данными.
-2. Используй синтаксис {db_type.upper()}.
-3. Добавь комментарии к каждому блоку INSERT.
-4. Если нужных таблиц нет — добавь CREATE TABLE перед INSERT.
-5. Генерируй 5-10 строк данных для каждой таблицы.
-6. Данные должны соответствовать требованию и быть реалистичными.
-7. Добавь в начале комментарий: -- ⚠️ СКРИПТ НЕ ВЫПОЛНЕН АВТОМАТИЧЕСКИ. Проверьте и запустите вручную.
-8. Верни ТОЛЬКО SQL-скрипт.
-
-SQL:"""
-
-    # Многотабличный INSERT-скрипт легко упирается в лимит — обрыв здесь особенно
-    # вреден: незакрытый оператор, если бы кто-то запустил его не глядя.
-    response = llm.chat_continued(
-        [Message(role="user", content=prompt)],
-        continuation_instruction=(
-            "Продолжи SQL-скрипт точно с того места, где он оборвался. "
-            "НЕ повторяй уже написанное — только продолжение."
-        ),
-    )
-    sql = (response.content or "").strip()
-    sql = re.sub(r'^```(?:sql)?\s*', '', sql)
-    sql = re.sub(r'\s*```$', '', sql)
-    return sql.strip()
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-#  REST API ENDPOINTS
-# ══════════════════════════════════════════════════════════════════════════════
-
-# ── CRUD: Connections ─────────────────────────────────────────────────────────
-
-def _enrich_with_driver(conn: dict) -> dict:
-    """Добавляет driver_name/sql_dialect (для бейджей на фронте) — денормализовано из реестра драйверов."""
-    driver = JdbcDriversStore.get_driver(conn.get("driver_id", ""))
-    conn["driver_name"] = driver["name"] if driver else "неизвестный драйвер"
-    conn["sql_dialect"] = driver["sql_dialect"] if driver else "generic"
-    return conn
-
-
-@router.get("/api/testdata/connections")
-def list_connections() -> list[dict]:
-    return [_enrich_with_driver(c) for c in TestDataConnectionsStore.list_connections()]
-
-
-class ConnectionCreateRequest(BaseModel):
-    display_name: str = Field(..., min_length=1, max_length=100)
-    driver_id: str = Field(..., min_length=1)  # id драйвера из реестра «Настройка драйверов»
-    host: str = Field(default="localhost")
-    port: int = Field(default=5432)
-    db_name: str = Field(default="")
-    login: str = Field(default="")
-    password: str = Field(default="")
-    schema_name: str = Field(default="")  # для Oracle-подобных драйверов: схема
-
-
-@router.post("/api/testdata/connections")
-def create_connection(req: ConnectionCreateRequest) -> dict:
-    if not JdbcDriversStore.get_driver(req.driver_id):
-        raise HTTPException(status_code=400, detail="Драйвер не найден — выберите его в «Настройке драйверов»")
-    conn = TestDataConnectionsStore.create_connection(req.model_dump())
-    # Маскируем пароль в ответе
-    conn_safe = _enrich_with_driver({**conn})
-    if conn_safe.get("password"):
-        conn_safe["password"] = "••••••••"
-    return {"connection": conn_safe}
-
-
-@router.put("/api/testdata/connections/{conn_id}")
-def update_connection(conn_id: str, req: ConnectionCreateRequest) -> dict:
-    if not JdbcDriversStore.get_driver(req.driver_id):
-        raise HTTPException(status_code=400, detail="Драйвер не найден — выберите его в «Настройке драйверов»")
-    updated = TestDataConnectionsStore.update_connection(conn_id, req.model_dump())
-    if not updated:
-        raise HTTPException(status_code=404, detail="Подключение не найдено")
-    safe = _enrich_with_driver({**updated})
-    if safe.get("password"):
-        safe["password"] = "••••••••"
-    return {"connection": safe}
-
-
-@router.delete("/api/testdata/connections/{conn_id}")
-def delete_connection(conn_id: str) -> dict:
-    ok = TestDataConnectionsStore.delete_connection(conn_id)
-    if not ok:
-        raise HTTPException(status_code=404, detail="Подключение не найдено")
-    return {"status": "deleted"}
-
-
-# ── Test connection ───────────────────────────────────────────────────────────
-
-@router.post("/api/testdata/connections/{conn_id}/test")
-async def test_connection(conn_id: str) -> dict:
-    conn_cfg = TestDataConnectionsStore.get_connection(conn_id)
-    if not conn_cfg:
-        raise HTTPException(status_code=404, detail="Подключение не найдено")
-
-    def _test():
-        try:
-            conn, driver = get_db_connection(conn_cfg)
-            cur = conn.cursor()
-            if driver.get("sql_dialect") == "oracle":
-                cur.execute("SELECT 1 FROM DUAL")
-            else:
-                cur.execute("SELECT 1")
-            cur.fetchone()
-            cur.close()
-            conn.close()
-            return {"status": "green", "message": "Соединение установлено"}
-        except Exception as e:
-            return {"status": "red", "message": f"Ошибка подключения: {describe_db_error(e)}"}
-
-    return await asyncio.to_thread(_test)
-
-
-# ── Schema introspect ─────────────────────────────────────────────────────────
-
-@router.post("/api/testdata/connections/{conn_id}/introspect")
-async def introspect_connection(conn_id: str) -> dict:
-    conn_cfg = TestDataConnectionsStore.get_connection(conn_id)
-    if not conn_cfg:
-        raise HTTPException(status_code=404, detail="Подключение не найдено")
-
-    stats: dict = {}
-
-    def _do():
-        conn, _driver = get_db_connection(conn_cfg)
-        try:
-            schema = introspect_schema(conn, stats=stats)
-            # Сохраняем в кэш
-            TestDataConnectionsStore.update_cached_schema(conn_id, schema)
-            return schema
-        finally:
-            conn.close()
-
-    try:
-        schema = await asyncio.to_thread(_do)
-        return {
-            "schema": schema,
-            "table_count": len(schema),
-            "column_count": sum(len(cols) for cols in schema.values()),
-            # Неполная выборка обозначается: сколько таблиц в базе и сработал ли предохранитель.
-            "total_tables": stats.get("total", len(schema)),
-            "truncated": bool(stats.get("truncated")),
-        }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Ошибка introspect: {describe_db_error(e)}")
-
-
-# ── Execute query ─────────────────────────────────────────────────────────────
-
 class QueryRequest(BaseModel):
     connection_ids: list[str] = Field(..., min_length=1)
     sql: str = Field(..., min_length=1)
@@ -769,6 +525,58 @@ async def generate_query(req: GenerateQueryRequest) -> dict:
             detail="LLM вернул пустой SQL-запрос. Переформулируйте требование или смените провайдера.",
         )
     return {"sql": sql, "db_type": db_type}
+
+
+# ── Агент поиска: SQL под каждую БД, исправление по ошибке, ослабление при 0 строк ──
+
+class SearchRequest(BaseModel):
+    connection_ids: list[str] = Field(..., min_length=1)
+    requirement: str = Field(..., min_length=1, max_length=8000)
+    provider: str = Field(..., min_length=1)
+
+
+def _search_one(provider: str, requirement: str, conn_cfg: dict) -> dict:
+    from agents.llm_client import LLMClient, Message
+    from agents.testdata_agent import search_db
+
+    driver = JdbcDriversStore.get_driver(conn_cfg.get("driver_id", ""))
+    dialect = driver.get("sql_dialect", "generic") if driver else "generic"
+    label = f"{conn_cfg.get('display_name') or conn_cfg.get('db_name') or ''} ({driver['name'] if driver else 'SQL'})"
+    llm = LLMClient(provider=provider)
+
+    def ask(prompt: str) -> str:
+        return llm.chat_continued([Message(role="user", content=prompt)],
+                                  continuation_instruction="Продолжи SQL точно с места обрыва, без повторов.").content or ""
+
+    def execute(sql: str) -> dict:
+        conn, _ = get_db_connection(conn_cfg)
+        try:
+            return _execute_query(conn, sql)
+        finally:
+            conn.close()
+
+    try:
+        return search_db(ask, requirement, conn_cfg.get("cached_schema") or {}, label, dialect,
+                         lambda sql: _validate_sql(sql, dialect), execute)
+    except Exception as e:  # noqa: BLE001 — сбой модели/подключения одной БД не роняет остальные
+        logger.warning("testdata search %s: %s", conn_cfg.get("id"), e)
+        return {"error": describe_db_error(e) if "jdbc" in type(e).__module__.lower() else str(e)[:400],
+                "rows": [], "columns": [], "row_count": 0, "sql": "", "attempts": []}
+
+
+@router.post("/api/testdata/search")
+async def search(req: SearchRequest) -> dict:
+    """Поиск тестовых данных агентом: по каждой БД свой SELECT (диалект и релевантные таблицы этой БД),
+    ошибка выполнения возвращается модели на исправление, пустой результат — одна попытка ослабить условия."""
+    results: dict = {}
+    for conn_id in dict.fromkeys(req.connection_ids):
+        conn_cfg = TestDataConnectionsStore.get_connection(conn_id)
+        if not conn_cfg:
+            results[conn_id] = {"error": "Подключение не найдено", "rows": [], "columns": [], "row_count": 0, "attempts": []}
+            continue
+        res = await asyncio.to_thread(_search_one, req.provider, req.requirement, conn_cfg)
+        results[conn_id] = {**res, "db_name": conn_cfg.get("display_name", conn_id)}
+    return {"results": results}
 
 
 # ── LLM: Suggest insert script ───────────────────────────────────────────────

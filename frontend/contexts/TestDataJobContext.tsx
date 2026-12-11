@@ -16,7 +16,7 @@ import {
 } from "react";
 import { notify, onPage } from "@/lib/notifications";
 import {
-  executeTestDataQuery, generateTestDataQuery, type TestDataQueryResult,
+  executeTestDataQuery, searchTestData, type TestDataQueryResult,
 } from "@/lib/api";
 
 export type TdPhase = "idle" | "generating" | "executing";
@@ -169,21 +169,19 @@ export function TestDataJobProvider({ children }: { children: ReactNode }) {
     });
     (async () => {
       try {
-        const gen = await generateTestDataQuery(
+        // Агент на бэкенде: по каждой БД свой SQL, исправление по ошибке БД, ослабление условий при 0 строк.
+        const res = await searchTestData(
           { connection_ids: p.connIds, requirement: p.requirement, provider: p.provider },
           ctrl.signal,
         );
         if (ctrl.signal.aborted) return;
-        if (!gen.sql.trim()) {
-          // Бэкенд теперь сам не пропускает пустой SQL (502), но не полагаемся
-          // только на это — иначе пользователь снова увидит голый pydantic 422.
-          finish(p, "natural", "", p.requirement, null, "LLM вернул пустой SQL-запрос — переформулируйте требование");
-          return;
-        }
-        setJob((j) => ({ ...j, phase: "executing", sql: gen.sql }));
-        const res = await executeTestDataQuery({ connection_ids: p.connIds, sql: gen.sql }, ctrl.signal);
-        if (ctrl.signal.aborted) return;
-        finish(p, "natural", gen.sql, p.requirement, res.results, "");
+        const sql = Object.entries(res.results)
+          .filter(([, r]) => r.sql)
+          .map(([id, r]) => (Object.keys(res.results).length > 1 ? `-- ${r.db_name ?? id}\n${r.sql}` : r.sql!))
+          .join("\n\n");
+        const failed = Object.values(res.results).every(r => r.error);
+        finish(p, "natural", sql, p.requirement, res.results,
+          failed ? Object.values(res.results).map(r => `${r.db_name ?? ""}: ${r.error}`).join("; ") : "");
       } catch (e) {
         if (ctrl.signal.aborted || (e as Error)?.name === "AbortError") return;
         finish(p, "natural", "", p.requirement, null, e instanceof Error ? e.message : String(e));

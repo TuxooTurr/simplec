@@ -34,3 +34,30 @@ export function mergeBackupValues(current: unknown, incoming: unknown): unknown 
   }
   return current;
 }
+
+type JiraListLike = { id?: unknown; archivedAt?: unknown; sort?: unknown; keys?: unknown };
+
+/**
+ * Jira tool при слиянии: состояние списков берётся из файла копии, чтобы у всех, кто её восстановил, было одинаково:
+ * порядок списков, архив (архивный в файле — архивный и здесь, и наоборот), сортировка и порядок задач.
+ * Списки, которых в файле нет, остаются в конце в прежнем порядке; задачи, которых нет в файле, — в конце списка.
+ */
+export function mergeJiraToolState(merged: unknown, incoming: unknown): unknown {
+  const m = merged as { lists?: JiraListLike[] } | null, inc = incoming as { lists?: JiraListLike[] } | null;
+  if (!m || !inc || !Array.isArray(m.lists) || !Array.isArray(inc.lists)) return merged;
+  const byId = new Map(m.lists.map(l => [String(l?.id), l]));
+  const fromFile = new Set(inc.lists.map(l => String(l?.id)));
+  const ordered = inc.lists.map(src => {
+    const cur = byId.get(String(src?.id)) ?? src;
+    const out: JiraListLike = { ...cur };
+    for (const field of ["archivedAt", "sort"] as const) {
+      if (src[field] === undefined) delete out[field]; else out[field] = src[field];
+    }
+    if (Array.isArray(src.keys) && Array.isArray(cur.keys)) {
+      const known = new Set(src.keys);
+      out.keys = [...src.keys, ...cur.keys.filter(k => !known.has(k))];
+    }
+    return out;
+  });
+  return { ...m, lists: [...ordered, ...m.lists.filter(l => !fromFile.has(String(l?.id)))] };
+}

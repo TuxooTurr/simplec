@@ -363,13 +363,37 @@ async def _db_schema(sid: str, conn_id: str) -> tuple[dict, str]:
     return schema, ""
 
 
+def _session_db_ids(s: dict) -> list[str]:
+    """Подключения сессии: список db_connection_ids, у старых сессий — одно db_connection_id."""
+    ids = [str(x).strip() for x in (s.get("db_connection_ids") or []) if str(x).strip()]
+    return ids or ([s["db_connection_id"]] if s.get("db_connection_id") else [])
+
+
+async def _db_schemas(sid: str, conn_ids: list[str]) -> tuple[dict, str]:
+    """Схемы нескольких подключений одной картой. У нескольких БД таблица подписана именем подключения
+    («[Имя БД] схема.таблица») — модель видит, в какой базе искать. Сбой одной БД не отменяет остальные."""
+    if len(conn_ids) <= 1:
+        return await _db_schema(sid, conn_ids[0] if conn_ids else "")
+    merged: dict = {}
+    notes: list[str] = []
+    for cid in conn_ids:
+        cfg = _db_connection(cid) or {}
+        name = str(cfg.get("display_name") or cfg.get("db_name") or cid)
+        schema, reason = await _db_schema(sid, cid)
+        if reason:
+            notes.append(f"{name}: {reason}")
+        for table, cols in (schema or {}).items():
+            merged[f"[{name}] {table}"] = cols
+    return merged, "; ".join(notes)[:300]
+
+
 async def _do_db_study(sid: str):
     """Изучение БД: строки карты батчами ↔ живая схема (чекпоинт db_map_draft) → db_map → генерация."""
     from agents import tm_pipeline as tm
     s = _get(sid)
     _upd(sid, status="db_study", error=None)
     note = s.get("db_note") or ""
-    schema, reason = await _db_schema(sid, s.get("db_connection_id") or "")
+    schema, reason = await _db_schemas(sid, _session_db_ids(s))
     if reason:
         note = reason
     rows = (s.get("plan") or {}).get("scenarios") or []
@@ -679,6 +703,8 @@ class ApproveBody(BaseModel):
     plan: dict
     answers: dict = {}
     db_connection_id: str = Field(default="", max_length=100)   # пусто — без этапа «Изучение БД»
+    # Несколько подключений «Тестовых данных» сразу; db_connection_id оставлен для старых клиентов.
+    db_connection_ids: list[str] = Field(default_factory=list, max_length=20)
 
 
 ANSWER_LIMIT = 2200
@@ -717,13 +743,13 @@ async def approve(sid: str, body: ApproveBody) -> dict:
                              RequirementsStore.list_folders())
     if not plan["scenarios"]:
         raise HTTPException(status_code=422, detail="В карте нет ни одного кейса")
-    db_conn = body.db_connection_id.strip()
-    if db_conn and not _db_connection(db_conn):
+    db_ids = list(dict.fromkeys(x.strip() for x in [body.db_connection_id, *body.db_connection_ids] if x and x.strip()))
+    if any(not _db_connection(x) for x in db_ids):
         raise HTTPException(status_code=422, detail="Подключение к БД не найдено — выберите из списка")
     s = _upd(sid, plan=plan, answers=merge_answers(s.get("auto_answers") or {}, body.answers), cases=[], qa_doc="",
-             review=None, review_draft=None, place=plan["place"], db_connection_id=db_conn,
-             db_map=None, db_map_draft=None, db_note=None)
-    if db_conn:
+             review=None, review_draft=None, place=plan["place"], db_connection_id=db_ids[0] if db_ids else "",
+             db_connection_ids=db_ids, db_map=None, db_map_draft=None, db_note=None)
+    if db_ids:
         _launch(sid, _do_db_study)
         return _upd(sid, status="db_study")
     _launch(sid, _do_write)

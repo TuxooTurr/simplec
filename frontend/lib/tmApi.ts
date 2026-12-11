@@ -95,6 +95,8 @@ export interface TmSession {
   ke?: string;
   /** Подключение «Тестовых данных», схему которого модель изучает перед генерацией; пусто — этап выключен. */
   db_connection_id?: string;
+  /** Все выбранные подключения (несколько БД); у старых сессий — только db_connection_id. */
+  db_connection_ids?: string[];
   db_map?: Record<string, unknown> | null;
   /** Почему изучение БД прошло без схемы (подключение не ответило и т. п.) — генерация при этом идёт дальше. */
   db_note?: string | null;
@@ -143,8 +145,8 @@ const post = <T,>(path: string, body: unknown = {}) =>
 
 export const tmStart = (b: TmStart) => post<TmSession>("/api/tm/sessions", b);
 export const tmGet = (id: string) => fetchJson<TmSession>(`/api/tm/sessions/${id}`);
-export const tmApprove = (id: string, plan: TmPlan, answers: Record<string, string>, dbConnectionId = "") =>
-  post<TmSession>(`/api/tm/sessions/${id}/approve`, { plan, answers, db_connection_id: dbConnectionId });
+export const tmApprove = (id: string, plan: TmPlan, answers: Record<string, string>, dbConnectionIds: string[] = []) =>
+  post<TmSession>(`/api/tm/sessions/${id}/approve`, { plan, answers, db_connection_ids: dbConnectionIds });
 export const tmFix = (id: string, remark_ids: string[]) => post<TmSession>(`/api/tm/sessions/${id}/fix`, { remark_ids });
 export const tmRecheck = (id: string) => post<TmSession>(`/api/tm/sessions/${id}/recheck`);
 export const tmAccept = (id: string) => post<TmSession>(`/api/tm/sessions/${id}/accept`);

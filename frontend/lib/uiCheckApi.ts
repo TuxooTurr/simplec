@@ -195,6 +195,30 @@ export async function inspectPage(url: string, opts: { signal?: AbortSignal; onP
   return { ...res, jobId: id };
 }
 
+// ── Запись действий: человек работает в открывшемся браузере, шаги приходят по мере записи ────
+
+export interface UiRecording { steps: UiStep[]; url: string }
+
+export async function recordActions(url: string, opts: {
+  signal?: AbortSignal; onStart?: (id: string) => void; onSteps?: (r: UiRecording, text: string) => void;
+}): Promise<UiRecording> {
+  const { id } = await fetchJson<{ id: string }>(`${P}/record`, json("POST", { url }, opts.signal));
+  opts.onStart?.(id);
+  for (;;) {
+    await new Promise(r => setTimeout(r, 1000));
+    if (opts.signal?.aborted) {
+      fetchJson(`${P}/jobs/${id}`, { method: "DELETE" }).catch(() => undefined);
+      throw new DOMException("Отменено", "AbortError");
+    }
+    const j = await fetchJson<UiJob<{ steps: Partial<UiStep>[]; url: string }>>(`${P}/jobs/${id}`);
+    const rec = j.result ? { url: j.result.url, steps: j.result.steps.map(st => withDefaults(st as UiStep)) } : null;
+    if (rec) opts.onSteps?.(rec, j.text);
+    if (j.status === "done" && rec) return rec;
+    if (j.status !== "running") throw new ApiRequestError(j.detail || (j.status === "cancelled" ? "Запись отменена" : "Запись не выполнена"), 500);
+  }
+}
+export const stopRecording = (id: string) => fetchJson<{ ok: boolean }>(`${P}/record/${id}/stop`, { method: "POST" });
+
 export const startRun = (body: { scenario_id?: string; version?: number; inline?: UiScenario }) =>
   fetchJson<{ run_id: string }>(`${P}/runs`, json("POST", body));
 export const listRuns = () => fetchJson<UiRun[]>(`${P}/runs`);

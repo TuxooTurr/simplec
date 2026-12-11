@@ -2,7 +2,7 @@ import { sortIssueRows } from "../components/jiratool/IssueTable";
 import { authHeaders } from "./authApi";
 import { FIELD_BY_ID } from "./jiraModel";
 import { stageText, textOn, type StageInfo } from "./jiraStages";
-import { BLOCK_COL, DEFECTS_COL, LOAD_COL, PARTICIPANT_COL, REQ_COL, blockersOf, colLabel, colValues, fmtJiraDate,
+import { BLOCK_COL, DEFECTS_COL, LOAD_COL, PARTICIPANT_COL, REQ_COL, STAGE_COL, blockersOf, colLabel, colValues, fmtJiraDate,
   isOpenDefect, isRoleCol, jiraDateKind, linkHref, type ColCtx, type ColRef, type Issue } from "./jiraTool";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL ?? "";
@@ -14,6 +14,13 @@ type Format = "duration" | "date" | "datetime" | "bug";
 type Cell = { v: string | number; link?: string; sheetId?: string; format?: Format; bold?: boolean; rowSpan?: number;
   runs?: { text: string; ink?: string }[] } & Partial<Tone>;
 type Column = { title: string; width: number; group?: string };
+
+/** В Excel цветом выделяются только «Статус (st)» (статус работы) и статус задачи Jira, остальные поля — без заливки. */
+const COLORED_COLS = new Set<ColRef>([STAGE_COL, "jira:status"]);
+function plain(cell: Cell): Cell {
+  const { fill: _fill, ink: _ink, runs, ...rest } = cell;
+  return runs ? { ...rest, runs: runs.map(r => ({ text: r.text })) } : rest;
+}
 
 const white: RGB = [255, 255, 255];
 const hex = (rgb: RGB) => rgb.map(x => Math.round(x).toString(16).padStart(2, "0")).join("").toUpperCase();
@@ -153,7 +160,7 @@ export function jiraViewSheet(table: HTMLTableElement, issues: Issue[], ctx: Col
       const depth = Number(row.dataset.xlsxDepth ?? 0);
       while (sections.length && sections[sections.length - 1].depth >= depth) sections.pop();
       sections.push({ depth, written: false,
-        cell: { v: `${"  ".repeat(depth)}${section}`, bold: true, ...bodyTone, ...tone(row.querySelector(CHIP) ?? row, base) } });
+        cell: { v: `${"  ".repeat(depth)}${section}`, bold: true, ...bodyTone } });
       continue;
     }
     const key = row.dataset.xlsxIssue;
@@ -180,7 +187,8 @@ export function jiraViewSheet(table: HTMLTableElement, issues: Issue[], ctx: Col
       const td = ownCell ?? shared.get(f.ref) ?? row.cells[f.index];
       if (!ownCell && shared.has(f.ref)) return f.columns.map(() => ({ ...bodyTone, v: "" }));
       const source = td.dataset.xlsxValueKey ? byKey.get(td.dataset.xlsxValueKey) ?? issue : issue;
-      return readCell(f.ref, source, td, ctx, base, reqUrls).map(cell => ({
+      const read = readCell(f.ref, source, td, ctx, base, reqUrls);
+      return (COLORED_COLS.has(f.ref) ? read : read.map(plain)).map(cell => ({
         ...bodyTone, ...cell, ...(td.rowSpan > 1 && { rowSpan: td.rowSpan }),
         ...(cell.link && !cell.ink && { ink: "" }),
       }));

@@ -92,6 +92,21 @@ function ResultsView({ results, nameFor }: {
                 </button>
               )}
             </div>
+            {(result.attempts?.length ?? 0) > 0 && (
+              <details className="border-b border-border-main px-4 py-2 text-xs text-text-muted">
+                <summary className="cursor-pointer select-none">
+                  SQL агента{result.attempts!.length > 1 ? ` · попыток ${result.attempts!.length}` : ""}{result.note ? ` · ${result.note}` : ""}
+                </summary>
+                <ol className="mt-2 space-y-2">
+                  {result.attempts!.map((a, i) => (
+                    <li key={i} className="space-y-1">
+                      <pre className="whitespace-pre-wrap break-all rounded bg-bg-subtle p-2 font-mono text-[11px] text-text-main">{a.sql || "—"}</pre>
+                      <p className={a.error ? "text-red-600" : ""}>{a.error ? `Ошибка: ${a.error}` : `Строк: ${a.row_count}`}</p>
+                    </li>
+                  ))}
+                </ol>
+              </details>
+            )}
             {hasError ? (
               <div className="p-4 text-sm text-red-600 bg-red-50/50">
                 <AlertTriangle className="w-4 h-4 inline mr-1.5" />
@@ -152,9 +167,9 @@ export default function TestDataSection() {
     try {
       const conns = await listTestDataConnections();
       setConnections(conns);
-      // Auto-select all connections with cached schema
-      const withSchema = conns.filter(c => c.cached_schema).map(c => c.id);
-      if (withSchema.length > 0) setSelectedConns(new Set(withSchema));
+      // По умолчанию ни одна БД не отмечена: пользователь выбирает сам (кнопки «Выбрать все» / «Снять все»).
+      // После обновления списка остаются отмеченными только ещё существующие подключения.
+      setSelectedConns(prev => new Set(conns.filter(c => prev.has(c.id)).map(c => c.id)));
     } catch { /* backend unavailable */ }
     finally { setConnLoading(false); }
   }, []);
@@ -314,6 +329,17 @@ export default function TestDataSection() {
 
             {connDropdownOpen && (
               <div className="absolute z-20 mt-1 w-full bg-bg-card border border-border-main rounded-lg shadow-lg overflow-hidden">
+                <div className="flex items-center gap-3 border-b border-border-main px-3 py-1.5 text-xs">
+                  <button type="button" onClick={() => setSelectedConns(new Set(connections.map(c => c.id)))}
+                    disabled={selectedConns.size === connections.length} className="text-primary hover:underline disabled:text-text-muted disabled:no-underline">
+                    Выбрать все
+                  </button>
+                  <button type="button" onClick={() => setSelectedConns(new Set())}
+                    disabled={selectedConns.size === 0} className="text-primary hover:underline disabled:text-text-muted disabled:no-underline">
+                    Снять все
+                  </button>
+                  <span className="ml-auto text-text-muted">Выбрано: {selectedConns.size} из {connections.length}</span>
+                </div>
                 {connections.map(c => {
                   const checked = selectedConns.has(c.id);
                   const hasSchema = !!c.cached_schema;
@@ -396,7 +422,7 @@ export default function TestDataSection() {
                 className={BTN_PRIMARY}
               >
                 {executing
-                  ? <><Loader2 className="w-4 h-4 animate-spin" /> {generating ? "Генерация SQL..." : "Поиск данных..."}</>
+                  ? <><Loader2 className="w-4 h-4 animate-spin" /> {generating ? "Агент подбирает SQL и ищет данные..." : "Поиск данных..."}</>
                   : <><Sparkles className="w-4 h-4" /> Найти данные</>}
               </button>
               {executing && (

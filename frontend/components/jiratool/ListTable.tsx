@@ -454,7 +454,8 @@ export default function ListTable({
               <span className="flex items-center gap-1 min-w-0">
                 <span className="min-w-0 flex-1">
                   <ParticipantCell value={list.assignees[cellIssue.key] ?? ""} onChange={pid => onParticipant(cellIssue.key, pid)}
-                    participants={participants.filter(p => inDirection(p, TESTING) || p.id === list.assignees[cellIssue.key])} />
+                    participants={participants.filter(p => inDirection(p, TESTING) || p.id === list.assignees[cellIssue.key])}
+                    onAddPerson={name => onAddPerson(TESTING, name)} />
                 </span>
                 <span className="flex-shrink-0"><PlanCell compact value={list.spend?.[cellIssue.key]?.plan} onChange={m => onSpend(cellIssue.key, { plan: m })} /></span>
               </span>

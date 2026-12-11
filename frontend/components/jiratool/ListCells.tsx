@@ -505,20 +505,50 @@ export function RoleBadge({ participant, size = "sm" }: { participant?: Particip
   );
 }
 
-export function ParticipantCell({ value, participants, onChange }: { value: string; participants: Participant[]; onChange: (id: string) => void }) {
+/**
+ * Тестировщик задачи: выбор из людей направления Testing. Последний пункт «+ Новый тестировщик…» открывает поле:
+ * имя по Enter добавляется в справочник (то же имя в другом направлении — получает направление Testing) и сразу
+ * назначается. Раньше был только выбор из уже заведённых — нового человека отсюда добавить было нельзя.
+ */
+export function ParticipantCell({ value, participants, onChange, onAddPerson }: {
+  value: string; participants: Participant[]; onChange: (id: string) => void;
+  /** Добавить человека в справочник с направлением Testing и вернуть его; нет — пункта «Новый» нет. */
+  onAddPerson?: (name: string) => Participant;
+}) {
   const p = participants.find(x => x.id === value);
+  const [adding, setAdding] = useState(false);
+  const [draft, setDraft] = useState("");
+  const add = () => {
+    const n = draft.trim();
+    if (!n || !onAddPerson) return;
+    const hit = participants.find(x => x.name.trim().toLowerCase() === n.toLowerCase());
+    onChange((hit ?? onAddPerson(n)).id);
+    setDraft(""); setAdding(false);
+  };
+  if (adding) return (
+    <span className="flex items-center gap-1 min-w-0">
+      <input autoFocus value={draft} onChange={e => setDraft(e.target.value)} placeholder="Новый тестировщик, Enter"
+        onKeyDown={e => { if (e.key === "Enter") add(); if (e.key === "Escape") { setAdding(false); setDraft(""); } }}
+        onBlur={() => { if (!draft.trim()) setAdding(false); }} aria-label="Новый тестировщик"
+        className="min-w-0 flex-1 text-sm px-1.5 py-0.5 rounded border border-border-main bg-[var(--color-input-bg)] text-text-main focus:outline-none focus:ring-2 focus:ring-primary/30" />
+      <button type="button" onMouseDown={e => e.preventDefault()} onClick={add} disabled={!draft.trim()} aria-label="Добавить тестировщика"
+        className="p-1 rounded bg-primary text-white disabled:opacity-40"><Plus className="w-3.5 h-3.5" /></button>
+    </span>
+  );
   return (
     <span className="flex items-center gap-1.5 min-w-0">
       <RoleBadge participant={p} />
-      <select value={value} onChange={e => onChange(e.target.value)} aria-label="Тестировщик"
+      <select value={value} onChange={e => (e.target.value === NEW_PERSON ? setAdding(true) : onChange(e.target.value))} aria-label="Тестировщик"
         className="min-w-0 flex-1 bg-transparent px-1 py-0.5 rounded border border-transparent hover:border-border-main focus:outline-none text-sm text-text-main truncate">
         <option value="">— не назначен</option>
         {/* Должность не дописываем: она уже в цветной метке слева. */}
         {participants.map(x => <option key={x.id} value={x.id}>{x.name}</option>)}
+        {onAddPerson && <option value={NEW_PERSON}>+ Новый тестировщик…</option>}
       </select>
     </span>
   );
 }
+const NEW_PERSON = "__new_person__";
 
 /* ── Поля направлений (st): человек, состояние и план ─────────────────────── */
 

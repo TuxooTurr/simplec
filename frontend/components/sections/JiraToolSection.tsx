@@ -58,7 +58,7 @@ import {
   projectKeyOfIssue, saveState, migratePeople, nextColor, inDirection, calendarDays, TESTING, ROLE_FIELDS, DIRECTION_ROLE, DIRECTIONS, directionLoad, directionAssignment, isCommonReserve, ownStageInfo,
   type ColCtx, type Issue, type LoadSettings, type OwnField, type Participant, type TaskList, type ToolState,
 } from "@/lib/jiraTool";
-import { applyStageStyles, blockingDefects, jiraStageOf, makeStageResolver, stageKeyOf, storiesByEpic, type Stage } from "@/lib/jiraStages";
+import { applyStageStyles, blockingDefects, jiraStageOf, makeStageResolver, STAGE_LABEL, stageKeyOf, stageOrder, storiesByEpic, type Stage } from "@/lib/jiraStages";
 import { notify } from "@/lib/notifications";
 import { getCatalog, getProjectFields, getProjects, getRelease, getStructureTree, issueHistory, issuesByKeys, linkIssues, relatedIssues, searchIssues, taskChecklist, writePeopleFields, type IssueHistory } from "@/lib/jiraToolApi";
 import JiraTimeline, { TL_ZOOMS, type TeamMember } from "@/components/jiratool/JiraTimeline";
@@ -879,12 +879,13 @@ export default function JiraToolSection() {
   /* Формы регистрации живут выше раздела: их можно свернуть и уйти на другую вкладку (lib/backgroundForms.ts). */
   const openCreate = () => {
     if (!list || !state) return;
-    openForm(control => <IssueFormModal control={control} project={list.project} participants={state.participants} listName={list.name} onSave={saveIssue} />);
+    openForm(control => <IssueFormModal control={control} project={list.project} participants={state.participants} listName={list.name} onSave={saveIssue}
+      onAddPerson={name => addPerson(TESTING, name)} />);
   };
   const openDraft = (issue: Issue) => {
     if (!state) return;
     openForm(control => <IssueFormModal control={control} project={projectKeyOfIssue(issue.key)} participants={state.participants}
-      initial={draftOf(issue)} onSave={d => saveDraft(issue, d)} />);
+      onAddPerson={name => addPerson(TESTING, name)} initial={draftOf(issue)} onSave={d => saveDraft(issue, d)} />);
   };
   const openDefect = (issue: Issue) => {
     if (!state) return;
@@ -928,37 +929,65 @@ export default function JiraToolSection() {
   };
 
   /**
-   * Импорт из Excel: задачи по ключам, папки, колонки Jira и свои поля (новые — текстовые) со значениями из файла.
-   * Задачи подтягиваются из Jira так же, как после «Добавить задачи» (по ключам списка).
+   * Импорт из Excel: задачи Jira по номерам (данные подтянутся из Jira) и задачи Shark (черновики) из строк без номера;
+   * папки, свои поля (новые — текстовые), колонки Jira, люди направлений и тестировщик, ручной «Статус (st)».
    */
   const importExcel = (r: ExcelImport) => {
-    const apply = (l: TaskList): TaskList => {
-      const ownFields = [...l.ownFields, ...r.newOwn];
-      const folderNames = Array.from(new Set(Object.values(r.folders)));
-      const values = { ...l.values };
-      for (const [key, v] of Object.entries(r.values)) values[key] = { ...values[key], ...v };
-      const extra = [...r.jiraCols, ...r.newOwn.map(f => `own:${f.id}`)].filter(c => !l.columns.includes(c));
-      return {
-        ...l, ownFields, values,
-        keys: [...l.keys, ...r.keys.filter(k => !l.keys.includes(k))],
-        columns: [...l.columns, ...extra],
-        ...(folderNames.length && {
-          folders: { ...l.folders, ...r.folders },
-          folderList: Array.from(new Set([...(l.folderList ?? []), ...folderNames])),
-        }),
-      };
-    };
-    if (r.target === "new") {
+    const now = nowStamp();
+    const project = (() => {
+      if (r.target === "current" && list) return list.project;
       const counts = new Map<string, number>();
-      r.keys.forEach(k => counts.set(projectKeyOfIssue(k), (counts.get(projectKeyOfIssue(k)) ?? 0) + 1));
-      const project = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? list?.project ?? DEFAULT_PROJECT;
-      const l = apply(emptyList(r.name || "Импорт из Excel", project));
-      update(s => ({ ...s, lists: [...s.lists, l] }));
-      openList(l.id);
-    } else updateList(apply);
+      r.items.forEach(i => { if (i.key) counts.set(projectKeyOfIssue(i.key), (counts.get(projectKeyOfIssue(i.key)) ?? 0) + 1); });
+      return [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? list?.project ?? DEFAULT_PROJECT;
+    })();
+    const newListId = r.target === "new" ? newId("lst") : "";
+    update(s => {
+      let next = s.nextKey;
+      // Строка без номера — черновик Shark со своим ключом «ПРОЕКТ-ЧЕРНОВИК-N».
+      const rows = r.items.map(i => ({ ...i, key: i.key ?? draftKey(project, next++) }));
+      const drafts: Issue[] = rows.filter((_, n) => !r.items[n].key)
+        .map(i => ({ key: i.key, local: true, fields: { ...i.fields, created: now, updated: now } }));
+      const name = (pid: string) => s.participants.find(p => p.id === pid)?.name ?? "";
+      const apply = (l: TaskList): TaskList => {
+        const keys = rows.map(i => i.key);
+        const values = { ...l.values };
+        const roles = { ...(l.roles ?? {}) };
+        const assignees = { ...l.assignees };
+        const folders = { ...l.folders };
+        for (const i of rows) {
+          if (Object.keys(i.values).length) values[i.key] = { ...values[i.key], ...i.values };
+          for (const [dir, pid] of Object.entries(i.roles)) roles[i.key] = { ...roles[i.key], [dir]: { ...roles[i.key]?.[dir], pid, name: name(pid) } };
+          if (i.tester) assignees[i.key] = i.tester;
+          if (i.folder) folders[i.key] = i.folder;
+        }
+        const folderNames = Array.from(new Set(rows.map(i => i.folder).filter((f): f is string => !!f)));
+        const roleDirs = new Set(rows.flatMap(i => Object.keys(i.roles)));
+        const extra = [...r.jiraCols, ...(rows.some(i => i.tester) ? [PARTICIPANT_COL] : []), ...[...roleDirs].map(d => `role:${d}`),
+          ...r.newOwn.map(f => `own:${f.id}`)].filter(c => !l.columns.includes(c));
+        return {
+          ...l, values, roles, assignees,
+          ownFields: [...l.ownFields, ...r.newOwn.map(f => ({ ...f, type: "text" as const, options: [] }))],
+          keys: [...l.keys, ...keys.filter(k => !l.keys.includes(k))],
+          columns: [...l.columns, ...extra],
+          ...(folderNames.length && { folders, folderList: Array.from(new Set([...(l.folderList ?? []), ...folderNames])) }),
+        };
+      };
+      const lists = r.target === "new"
+        ? [...s.lists, apply({ ...emptyList(r.name || "Импорт из Excel", project), id: newListId })]
+        : s.lists.map(l => (l.id === activeId ? apply(l) : l));
+      const manual = rows.filter(i => i.stage);
+      const stageManual = { ...s.stageManual };
+      const stageLog = { ...s.stageLog };
+      // Без «base» ручной статус держится, пока его не снимут: этап по Jira в момент импорта ещё не известен.
+      for (const i of manual) { stageManual[i.key] = i.stage!; stageLog[i.key] = [...(stageLog[i.key] ?? []), { at: new Date().toISOString(), stage: i.stage!, base: "" }].slice(-200); }
+      return { ...s, lists, created: [...s.created, ...drafts], nextKey: next, stageManual, stageLog };
+    });
+    if (r.target === "new") openList(newListId);
     setModal(null);
-    notify({ kind: "success", title: `Из Excel: задач ${r.keys.length}`,
-      text: [r.newOwn.length && `новых своих полей ${r.newOwn.length}`, r.skipped && `строк без ключа пропущено ${r.skipped}`].filter(Boolean).join(", ") || undefined });
+    const jira = r.items.filter(i => i.key).length, shark = r.items.length - jira;
+    notify({ kind: "success", title: `Из Excel: задач ${r.items.length}`,
+      text: [`из Jira ${jira}`, shark && `задач Shark без номера ${shark}`, r.newOwn.length && `новых своих полей ${r.newOwn.length}`,
+        r.skipped && `пропущено строк ${r.skipped}`].filter(Boolean).join(", ") });
   };
 
   /** Повторный импорт той же структуры в текущий список: новые задачи и папки подтянутся. */
@@ -1836,7 +1865,8 @@ export default function JiraToolSection() {
           ownStageOf={i => ownStageInfo(stageOf(i), defectIdx.get(i.key))} onTransitions={afterTransitions} onClose={() => setModal(null)}
           onAdd={modal.stageFor.local ? undefined : () => setLinkFor({ issue: modal.stageFor, kind: "stories" })} />
       )}
-      {modal === "excel" && <ExcelImportModal list={list} onImport={importExcel} onClose={() => setModal(null)} />}
+      {modal === "excel" && state && <ExcelImportModal list={list} participants={state.participants} onImport={importExcel} onClose={() => setModal(null)}
+        stages={[...stageOrder(state.customStages), "excluded"].map(id => ({ id, label: STAGE_LABEL[id] ?? state.customStages.find(c => c.id === id)?.label ?? id }))} />}
       {STRUCTURE_ENABLED && modal === "import" && list && (
         <ImportStructureModal open listName={list.name} onImport={importStructure} onClose={() => setModal(null)} />
       )}

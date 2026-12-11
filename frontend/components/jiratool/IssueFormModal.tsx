@@ -1,5 +1,6 @@
 "use client";
 
+import { ParticipantCell } from "./ListCells";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { AlertTriangle, Bug, CheckCircle2, CheckSquare, ChevronUp, ExternalLink, Loader2, Minus, Send, Settings2, Sparkles } from "lucide-react";
@@ -68,7 +69,7 @@ const LBL = "block text-[11px] font-semibold uppercase tracking-wide text-text-m
  * ушедшая в Jira форма остаётся на полке — с данными и причиной. Крестик во время работы тоже сворачивает: отправку
  * нельзя отменить, а молча потерять её результат нельзя.
  */
-export default function IssueFormModal({ control, project, participants, listName, initial, prefill, linkTo, jiraOnly, files: initialFiles, extraFields, afterCreate, createBlocked, epicNote, epicChoices, onSave }: {
+export default function IssueFormModal({ control, project, participants: people0, onAddPerson, listName, initial, prefill, linkTo, jiraOnly, files: initialFiles, extraFields, afterCreate, createBlocked, epicNote, epicChoices, onSave }: {
   control: FormControl;
   /** Свои поля вместо «Тестировщик (st)» — в сетке из двух колонок (плановые даты и исполнитель в «Трекинге AQA»). */
   extraFields?: ReactNode;
@@ -94,6 +95,8 @@ export default function IssueFormModal({ control, project, participants, listNam
   initial?: IssueDraft & { key: string };
   project: string;
   participants: Participant[];
+  /** Добавить нового тестировщика в справочник прямо из формы и вернуть его; нет — только выбор из имеющихся. */
+  onAddPerson?: (name: string) => Participant;
   onSave: (d: IssueDraft) => void;
 }) {
   const { provider } = useWorkspace();
@@ -151,6 +154,13 @@ export default function IssueFormModal({ control, project, participants, listNam
   const story = storyKey.trim().toUpperCase();
   const storyInvalid = storyMode && !ISSUE_KEY_RE.test(story);
   const [participantId, setParticipantId] = useState(initial?.participantId ?? "");
+  // Справочник на момент открытия формы + добавленные из неё (форма живёт и после ухода из раздела).
+  const [participants, setParticipants] = useState(people0);
+  const addPerson = onAddPerson && ((name: string) => {
+    const p = onAddPerson(name);
+    setParticipants(list => (list.some(x => x.id === p.id) ? list.map(x => (x.id === p.id ? p : x)) : [...list, p]));
+    return p;
+  });
   /**
    * Плановое начало и окончание (поля Jira «Плановое начало / окончание», как в «Трекинге AQA») и исполнитель из Jira —
    * необязательны, пишутся в задачу сразу после создания тем же кодом, что окно задачи (/api/aqa/issue/{key}):
@@ -649,10 +659,10 @@ export default function IssueFormModal({ control, project, participants, listNam
               {extraFields ?? (
                 <div className="col-span-2">
                   <label htmlFor="if-ptc" className={LBL}>Тестировщик (st)</label>
-                  <select id="if-ptc" value={participantId} onChange={e => setParticipantId(e.target.value)} className={INPUT}>
-                    <option value="">— не назначен</option>
-                    {participants.filter(p => inDirection(p, TESTING) || p.id === participantId).map(p => <option key={p.id} value={p.id}>{p.role ? `${p.name} · ${p.role}` : p.name}</option>)}
-                  </select>
+                  <div id="if-ptc" className={INPUT}>
+                    <ParticipantCell value={participantId} onChange={setParticipantId} onAddPerson={addPerson}
+                      participants={participants.filter(p => inDirection(p, TESTING) || p.id === participantId)} />
+                  </div>
                 </div>
               )}
             </div>

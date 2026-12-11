@@ -60,13 +60,15 @@ export function renderField(
 /** Kafka, из которой раздел «Метрики ОД» читает данные, метаданные и пороги. */
 export const METRICS_KAFKA_FIELDS: FieldDef[] = [
   { key: "kafka_bootstrap_servers", label: "Bootstrap servers" },
-  { key: "kafka_security_protocol", label: "Security protocol", type: "select", options: ["PLAINTEXT", "SASL_PLAINTEXT", "SASL_SSL", "SSL"] },
+  { key: "kafka_security_protocol", label: "Способ подключения", type: "select", options: ["SSL", "SASL_SSL", "SASL_PLAINTEXT", "PLAINTEXT"] },
   { key: "kafka_sasl_mechanism", label: "SASL механизм", type: "select", options: ["", "PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512", "GSSAPI"] },
   { key: "kafka_sasl_username", label: "SASL логин" },
   { key: "kafka_sasl_password", label: "SASL пароль", type: "password" },
-  { key: "kafka_ssl_cafile", label: "SSL CA файл", type: "file", accept: ".pem,.crt,.cer,.txt" },
-  { key: "kafka_ssl_certfile", label: "SSL client cert", type: "file", accept: ".pem,.crt,.cer,.txt" },
-  { key: "kafka_ssl_keyfile", label: "SSL client key", type: "file", accept: ".pem,.key,.txt" },
+  // accept "" — любой файл: выданные сертификаты бывают без расширения («-----BEGIN CERTIFICATE-----»);
+  // содержимое проверяет бэкенд (карточка сертификата в окне Kafka).
+  { key: "kafka_ssl_cafile", label: "SSL CA файл", type: "file", accept: "" },
+  { key: "kafka_ssl_certfile", label: "SSL client cert", type: "file", accept: "" },
+  { key: "kafka_ssl_keyfile", label: "SSL client key", type: "file", accept: "" },
   { key: "kafka_ssl_password", label: "SSL key password", type: "password" },
   { key: "kafka_topic_data", label: "Топик DATA" },
   { key: "kafka_topic_metadata", label: "Топик METADATA" },

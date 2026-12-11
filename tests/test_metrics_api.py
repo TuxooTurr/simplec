@@ -149,7 +149,9 @@ def test_плановая_отправка_несёт_точки_за_сутки
         db.commit()
     MetricsScheduler._do_send(mid)
     MetricsScheduler._do_send(mid)
-    data = [json.loads(p) for t, p in sent if t.endswith(".data")]
+    from backend.api.metrics_settings import _DEFAULTS
+    data_topic = _DEFAULTS["kafka_topic_data"]["value"]
+    data = [json.loads(p) for t, p in sent if t == data_topic]
     assert len(data) == 2
     assert len(data[0]["metrics"]["data"]) == 1
     assert len(data[1]["metrics"]["data"]) == 2   # вторая отправка несёт и первую точку (лог теперь пишется)

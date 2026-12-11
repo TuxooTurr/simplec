@@ -377,3 +377,28 @@ export async function getMetricLogs(id: number, limit = 20): Promise<LogEntry[]>
   const d = await r.json();
   return (d as { logs: LogEntry[] }).logs;
 }
+
+// ── Подключение к Kafka: пошаговая проверка и сертификаты ─────────────────────
+
+export interface KafkaStep { name: string; ok: boolean; detail: string; hint: string }
+export interface KafkaCertInfo {
+  ok: boolean; subject: string; issuer: string; not_after: string; expired: boolean; days_left: number | null;
+  key_matches: boolean | null; key_encrypted: boolean | null; aia: string[]; error: string;
+}
+
+async function postJson<T>(path: string, settings?: Record<string, string>): Promise<T> {
+  const r = await af(`${BASE}${path}`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ settings: settings ?? null }),
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(typeof data?.detail === "string" ? data.detail : `Ошибка ${r.status}`);
+  return data as T;
+}
+
+/** Проверка по шагам: сертификат → DNS/TCP/TLS по брокерам → топики. settings — несохранённые значения формы. */
+export const checkKafka = (settings?: Record<string, string>) =>
+  postJson<{ ok: boolean; steps: KafkaStep[] }>("/kafka/check", settings);
+export const kafkaCertInfo = (settings?: Record<string, string>) => postJson<KafkaCertInfo>("/kafka/cert-info", settings);
+/** Скачать цепочку CA по адресам из клиентского сертификата (AIA) и сохранить как CA-файл. */
+export const kafkaCaFromCert = (settings?: Record<string, string>) =>
+  postJson<{ path: string; chain: string[] }>("/kafka/ca-from-cert", settings);

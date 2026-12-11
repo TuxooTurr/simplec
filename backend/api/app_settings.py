@@ -360,6 +360,9 @@ def get_settings(db: Session = Depends(get_db)) -> dict:
     если значение не пустое.
     """
     _ensure_defaults(db)
+    # Ключи Kafka Метрик ОД: заполнить и заменить прежние имена топиков на топики КШУ (как в metrics_settings).
+    from backend.api.metrics_settings import _ensure_defaults as _ensure_metrics_defaults
+    _ensure_metrics_defaults(db)
 
     # Загружаем новые ключи (app_settings) + существующие (metrics_settings)
     rows = {r.key: r for r in db.query(MetricsSettings).all()}
@@ -908,30 +911,18 @@ async def settings_file_upload(purpose: str, file: UploadFile = File(...)) -> di
 
 @router.post("/api/settings/test/kafka-metrics")
 def test_kafka_metrics(db: Session = Depends(get_db)) -> dict:
-    """Тест подключения к Kafka для метрик."""
+    """Тест подключения к Kafka для метрик — та же пошаговая проверка, что в окне раздела (agents/kafka_diag.py):
+    вместо «Unable to bootstrap» — первый неуспешный шаг (сертификат, DNS, TCP, TLS, топик) и подсказка."""
     try:
         from backend.api.metrics_settings import get_kafka_config
+        from agents.kafka_diag import diagnose
         cfg = get_kafka_config(db)
-        bootstrap = cfg.get("kafka_bootstrap_servers", "")
-        if not bootstrap:
-            return {"status": "red", "message": "Bootstrap servers не настроены"}
-        from agents.kafka_client import KafkaClient
-        kafka_cfg = {
-            "kafka_bootstrap_servers":  bootstrap,
-            "kafka_security_protocol":  cfg.get("kafka_security_protocol", "PLAINTEXT"),
-            "kafka_sasl_mechanism":     cfg.get("kafka_sasl_mechanism", ""),
-            "kafka_sasl_username":      cfg.get("kafka_sasl_username", ""),
-            "kafka_sasl_password":      cfg.get("kafka_sasl_password", ""),
-            "kafka_ssl_cafile":         cfg.get("kafka_ssl_cafile", ""),
-            "kafka_ssl_certfile":       cfg.get("kafka_ssl_certfile", ""),
-            "kafka_ssl_keyfile":        cfg.get("kafka_ssl_keyfile", ""),
-            "kafka_ssl_password":       cfg.get("kafka_ssl_password", ""),
-        }
-        kwargs = KafkaClient._build_producer_kwargs(kafka_cfg)
-        from kafka import KafkaProducer
-        producer = KafkaProducer(**kwargs)
-        producer.close(timeout=5)
-        return {"status": "green", "message": f"Подключено к {bootstrap}"}
+        topics = [cfg.get(k, "") for k in ("kafka_topic_data", "kafka_topic_metadata", "kafka_topic_thresholds")]
+        steps = diagnose(cfg, [t for t in topics if t])
+        bad = next((st for st in steps if not st.ok), None)
+        if bad:
+            return {"status": "red", "message": f"{bad.name}: {bad.detail} {bad.hint}".strip()[:400]}
+        return {"status": "green", "message": f"Подключено к {cfg.get('kafka_bootstrap_servers', '')}, топики доступны"}
     except Exception as e:
         return {"status": "red", "message": str(e)[:200]}
 

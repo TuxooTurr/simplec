@@ -2,13 +2,23 @@
 Настройки Kafka для Генератора метрик.
 Хранятся в БД — переопределяют переменные окружения.
 При переезде на Сбер-инфраструктуру достаточно обновить настройки через UI.
+
+Подключение КШУ (ИФТ): SSL с клиентским сертификатом (mTLS), без SASL; топики SNSDELTA.KSHU_*_EVENT.V1.
+Значения по умолчанию берутся из окружения (SHARK_ENV_FILE, пример — config/corporate.env.example).
+
+Эндпоинты:
+  GET  /api/metrics/settings, PUT /api/metrics/settings
+  POST /api/metrics/kafka/check        — пошаговая проверка (файлы → DNS/TCP/TLS по брокерам → топики);
+                                         можно передать несохранённые значения формы
+  POST /api/metrics/kafka/cert-info    — что за клиентский сертификат и подходит ли ключ (без секретов)
+  POST /api/metrics/kafka/ca-from-cert — скачать цепочку CA по AIA клиентского сертификата и сохранить как CA-файл
 """
 
 import os
-from datetime import datetime
-from typing import Dict
+from datetime import datetime, timezone
+from typing import Dict, Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -24,19 +34,19 @@ _DEFAULTS: Dict[str, Dict[str, str]] = {
         "description": "Адрес Kafka-брокера (host:port или host1:port1,host2:port2)",
     },
     "kafka_topic_data": {
-        "value":       "sber911.data",
+        "value":       os.getenv("KAFKA_TOPIC_DATA", "SNSDELTA.KSHU_METRIC_EVENT.V1"),
         "description": "Kafka-топик DATA — значения метрик (каждый period_sec)",
     },
     "kafka_topic_metadata": {
-        "value":       "sber911.metadata",
+        "value":       os.getenv("KAFKA_TOPIC_METADATA", "SNSDELTA.KSHU_METADATA_EVENT.V1"),
         "description": "Kafka-топик METADATA — описание метрики (при старте + каждые 24 ч)",
     },
     "kafka_topic_thresholds": {
-        "value":       "sber911.thresholds",
+        "value":       os.getenv("KAFKA_TOPIC_THRESHOLDS", "SNSDELTA.KSHU_THRESHOLDS_EVENT.V1"),
         "description": "Kafka-топик THRESHOLDS — пороги (при старте + каждые 24 ч, если включены)",
     },
     "kafka_security_protocol": {
-        "value":       os.getenv("KAFKA_SECURITY_PROTOCOL", "PLAINTEXT"),
+        "value":       os.getenv("KAFKA_SECURITY_PROTOCOL", "SSL"),
         "description": "Протокол: PLAINTEXT · SASL_PLAINTEXT · SASL_SSL · SSL",
     },
     "kafka_sasl_mechanism": {
@@ -74,11 +84,24 @@ _DEFAULTS: Dict[str, Dict[str, str]] = {
 }
 
 
+# Прежние имена топиков по умолчанию: если в базе осталось ровно такое значение (его не меняли руками),
+# оно заменяется новым именем топика КШУ.
+_OLD_TOPIC_DEFAULTS = {
+    "kafka_topic_data": "sber911.data",
+    "kafka_topic_metadata": "sber911.metadata",
+    "kafka_topic_thresholds": "sber911.thresholds",
+}
+
+
 def _ensure_defaults(db: Session):
-    """Заполнить дефолтные настройки при первом запуске (идемпотентно)."""
+    """Заполнить дефолтные настройки при первом запуске (идемпотентно); старые топики по умолчанию — на новые."""
     for key, meta in _DEFAULTS.items():
-        if not db.query(MetricsSettings).filter(MetricsSettings.key == key).first():
+        row = db.query(MetricsSettings).filter(MetricsSettings.key == key).first()
+        if not row:
             db.add(MetricsSettings(key=key, value=meta["value"], description=meta["description"]))
+        elif key in _OLD_TOPIC_DEFAULTS and (row.value or "").strip() == _OLD_TOPIC_DEFAULTS[key]:
+            row.value = meta["value"]
+            row.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
     db.commit()
 
 
@@ -117,3 +140,65 @@ def update_settings(body: SettingsUpdate, db: Session = Depends(get_db)):
             row.updated_at = datetime.utcnow()
     db.commit()
     return {"ok": True}
+
+
+# ── Проверка подключения и сертификаты ────────────────────────────────────────
+
+_MASK = "●●●●●●●●●●●●"
+_KAFKA_KEYS = [k for k in _DEFAULTS if k.startswith("kafka_")]
+
+
+class KafkaCheckBody(BaseModel):
+    """Несохранённые значения формы (необязательно). Маска секрета — взять сохранённое значение."""
+    settings: Optional[Dict[str, str]] = None
+
+
+def _effective(db: Session, override: Optional[Dict[str, str]]) -> dict:
+    cfg = get_kafka_config(db)
+    for k, v in (override or {}).items():
+        if k in _KAFKA_KEYS and v != _MASK:
+            cfg[k] = v
+    return cfg
+
+
+@router.post("/api/metrics/kafka/check")
+def kafka_check(body: KafkaCheckBody, db: Session = Depends(get_db)):
+    from agents.kafka_diag import diagnose, steps_json
+    cfg = _effective(db, body.settings)
+    topics = [cfg.get(k, "") for k in ("kafka_topic_data", "kafka_topic_metadata", "kafka_topic_thresholds")]
+    steps = diagnose(cfg, [t for t in topics if t])
+    return {"ok": bool(steps) and all(s.ok for s in steps), "steps": steps_json(steps)}
+
+
+@router.post("/api/metrics/kafka/cert-info")
+def kafka_cert_info(body: KafkaCheckBody, db: Session = Depends(get_db)):
+    from dataclasses import asdict
+    from agents.kafka_diag import cert_info
+    cfg = _effective(db, body.settings)
+    return asdict(cert_info(cfg.get("kafka_ssl_certfile", ""), cfg.get("kafka_ssl_keyfile", ""), cfg.get("kafka_ssl_password", "")))
+
+
+@router.post("/api/metrics/kafka/ca-from-cert")
+def kafka_ca_from_cert(body: KafkaCheckBody, db: Session = Depends(get_db)):
+    """Цепочка CA по адресам AIA клиентского сертификата → файл рядом с остальными сертификатами настроек."""
+    from agents.kafka_diag import build_ca_chain
+    from backend.api.app_settings import _FILES_DIR
+    cfg = _effective(db, body.settings)
+    certfile = cfg.get("kafka_ssl_certfile", "")
+    if not certfile:
+        raise HTTPException(400, "Сначала загрузите клиентский сертификат")
+    try:
+        pem, names = build_ca_chain(certfile)
+    except FileNotFoundError:
+        raise HTTPException(400, f"Файл сертификата не найден: {certfile}")
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(502, str(e)[:400])
+    _FILES_DIR.mkdir(parents=True, exist_ok=True)
+    dest = _FILES_DIR / "kafka_ssl_cafile.pem"
+    dest.write_text(pem, encoding="utf-8")
+    row = db.query(MetricsSettings).filter(MetricsSettings.key == "kafka_ssl_cafile").first()
+    if row:
+        row.value = str(dest)
+        row.updated_at = datetime.utcnow()
+        db.commit()
+    return {"path": str(dest), "chain": names}

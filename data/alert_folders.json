@@ -18,5 +18,9 @@
   {
     "id": "fld-dcedb1d1",
     "name": "AC AKC"
+  },
+  {
+    "id": "fld-mcp-servers",
+    "name": "MCP-серверы"
   }
 ]

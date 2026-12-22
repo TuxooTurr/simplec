@@ -12,9 +12,9 @@
   • пресеты (в т.ч. сценарии из test_sc.json), библиотека описаний (из incident_instruction_examples.json —
     без полей о людях), история отправок.
 
-Интерфейс работает пакетами: сценарий (15 готовых, incident_catalog.SCENARIOS) и строки КЭ (встроенные и свои) — у каждой
-своё количество, приоритет и инструкция. Корзины — сохранённые пользователем готовые сообщения с услугами,
-отправляются одним кликом (новые номера и время при каждой отправке).
+Интерфейс: у каждой КЭ — сколько инцидентов какого приоритета; сколько указано, столько и собирается, у каждого своё
+описание (события incident_catalog). Любой инцидент правится по полям и уходит ровно таким, каким показан. Корзины —
+сохранённые наборы инцидентов, отправляются одним кликом (новые номера и время при каждой отправке).
 """
 
 from __future__ import annotations
@@ -556,129 +556,96 @@ async def import_file(file: UploadFile = File(...)) -> dict:
     raise HTTPException(422, "Не узнал файл: ожидаются incident_instruction_examples.json, test_sc.json или test_sql_templates.json")
 
 
-# ── Пакет по сценарию: сценарий + строки КЭ (количество, приоритет, инструкция) ──
-#
-# Сценарий (backend/api/incident_catalog.py, SCENARIOS) задаёт, из каких событий брать текст, приоритет и инструкцию
-# по умолчанию, сколько других инцидентов на АС зарегистрировать рядом, «массовый» и «потенциальный ВПИ». У каждой КЭ —
-# своё количество основных инцидентов (0 — КЭ не участвует), приоритет и инструкция. Другие инциденты по АС — раньше
-# основного на 5…600 минут, со случайным событием услуги, без инструкции (как дополнительные в ноутбуке).
+# ── Инциденты по одному: КЭ + приоритет → сообщение со своим описанием ─────────
 
 PRIORITIES = ["LOW", "MEDIUM", "HIGH", "CRITICAL"]
 Priority = Literal["LOW", "MEDIUM", "HIGH", "CRITICAL"]
 
+# Значения полей-справочников Sber ESM: из образцов сообщений и тестовой модели Sber911. Полного справочника Sber ESM
+# в проекте нет, поэтому интерфейс разрешает и своё значение.
+FIELD_OPTIONS: dict[str, list[str]] = {
+    "incType": ["AVAILABILITY_INC", "PERFORMANCE_INC", "USER_INC", "CONFIG_INC", "DATA_QUALITY_INC", "DATA_PASS_INC",
+                "AFTERMATH_DEAL_INC", "OPS_RELIABILITY_INC", "PROD_STAND_INC", "VSP_INC"],
+    "stateCode": ["REGISTERED", "INWORKGROUP_ASSIGNED", "IN_WORK", "WAITING", "RESOLVED", "COMPLETED", "CLOSED"],
+    "priorityMethod": ["MANUALLY", "BY_TS"],
+    "creationType": ["MONITORING_SYSTEM", "ENGINEER_INTERFACE", "AUTO"],
+    "standType": ["PSI"],
+}
 
-class PackageItem(BaseModel):
-    """Строка КЭ: сколько основных инцидентов (0 — КЭ не участвует), приоритет и инструкция — свои у каждой КЭ."""
+
+class IncidentAsk(BaseModel):
     ci: str = Field(..., min_length=1)
-    count: int = Field(0, ge=0, le=20)
-    priority: Optional[Priority] = None        # пусто — из сценария
-    instruction: Optional[bool] = None         # пусто — из сценария
+    priority: Priority = "MEDIUM"
+    event: str = ""                            # «вид:id» из каталога; пусто — подобрать, не повторяя уже занятые
 
 
-class Package(BaseModel):
-    scenario: str = Field(..., min_length=1)
-    items: list[PackageItem] = Field(..., min_length=1, max_length=100)
-    extra_min: Optional[int] = Field(None, ge=0, le=20)   # пусто — из сценария
-    extra_max: Optional[int] = Field(None, ge=0, le=20)
+class IncidentsBody(BaseModel):
+    items: list[IncidentAsk] = Field(..., min_length=1, max_length=MAX_TOTAL)
+    used: dict[str, list[str]] = Field(default_factory=dict)      # КЭ → события, которые уже есть в наборе
 
 
-def package_plan(pkg: Package) -> dict:
-    """Что выйдет из пакета (до текстов): сценарий, строки КЭ с count > 0 (приоритет и инструкция уже решены), диапазон других."""
-    from backend.api import incident_catalog as cat
-    try:
-        sc = cat.scenario(pkg.scenario)
-    except KeyError:
-        raise HTTPException(422, f"Нет сценария «{pkg.scenario}»")
-    emin = sc["extra"][0] if pkg.extra_min is None else pkg.extra_min
-    emax = sc["extra"][1] if pkg.extra_max is None else pkg.extra_max
-    if emax < emin:
-        raise HTTPException(422, "Других инцидентов «до» меньше, чем «от»")
-    rows: dict[str, dict] = {}
-    for it in pkg.items:
-        ci = it.ci.strip()
-        if it.count <= 0 or not ci:
-            continue
-        if ci in rows:
-            raise HTTPException(422, f"КЭ {ci} указана дважды")
-        rows[ci] = {"ci": ci, "count": it.count, "priority": it.priority or sc["priority"],
-                    "instruction": sc["instruction"] if it.instruction is None else it.instruction}
-    known = {s["ci"] for s in cat.all_services()}
-    unknown = [c for c in rows if c not in known]
-    if unknown:
-        raise HTTPException(422, f"Нет такой КЭ: {', '.join(unknown)} — добавьте её в списке КЭ")
-    if not rows:
-        raise HTTPException(422, "Ни у одной КЭ не указано количество инцидентов")
-    most = sum(r["count"] + emax for r in rows.values())
-    if most > MAX_TOTAL:
-        raise HTTPException(422, f"За раз — не больше {MAX_TOTAL} инцидентов, а может выйти до {most}")
-    return {"sc": sc, "rows": list(rows.values()), "extra": (emin, emax)}
+def build_incidents(body: IncidentsBody, settings: dict, now: Optional[datetime] = None,
+                    rng: Optional[random.Random] = None) -> list[dict]:
+    """Ровно столько инцидентов, сколько запрошено. События одной КЭ не повторяются, пока не закончатся все."""
+    from collections import Counter
 
-
-def build_package(pkg: Package, settings: dict, now: Optional[datetime] = None,
-                  rng: Optional[random.Random] = None) -> list[dict]:
     from backend.api import incident_catalog as cat
     rng = rng or random.Random()
     now = now or datetime.now(timezone.utc)
-    p = package_plan(pkg)
-    sc = p["sc"]
+    known = {s["ci"] for s in cat.all_services()}
+    count: dict[str, Counter] = {ci: Counter(ev) for ci, ev in body.used.items()}
+    for it in body.items:
+        if it.ci in known and it.event:
+            count.setdefault(it.ci, Counter())[it.event] += 1
     out: list[dict] = []
-    for row in p["rows"]:
-        ci = row["ci"]
-        events = cat.pool(ci, sc["events"])
-        spec = Spec(cis=[Ci(code=ci)], priority=row["priority"], large_scale=bool(sc.get("large_scale")),
-                    potential_vpi=bool(sc.get("potential_vpi")))
-        for _ in range(row["count"]):
-            kind, variant = rng.choice(events)
-            ev = cat.render(ci, kind, variant, rng=rng)
-            msg = esm_message(settings, ci, inc_number(), ev["title"], ev["description"], spec, now)
-            out.append({"ci": ci, "main": True, "message": msg, "instruction": ev["instruction"] if row["instruction"] else "",
-                        "summary": ev["title"], "kind": kind, "variant": variant})
-        other = Spec(cis=[Ci(code=ci)])
-        for _ in range(rng.randint(*p["extra"])):
-            ev = cat.render(ci, rng=rng)
-            shift = timedelta(minutes=-rng.randint(5, 600))
-            msg = esm_message(settings, ci, inc_number(), ev["title"], ev["description"], other, now, shift)
-            out.append({"ci": ci, "main": False, "message": msg, "instruction": "", "summary": ev["title"],
-                        "kind": ev["kind"], "variant": ev["variant"]})
+    for it in body.items:
+        if it.ci not in known:
+            raise HTTPException(422, f"Нет такой КЭ: {it.ci} — добавьте её в списке КЭ")
+        event = it.event
+        if not event:
+            c = count.setdefault(it.ci, Counter())
+            pool = [f"{k}:{v}" for k, v, _ in cat.scenarios(it.ci)]
+            least = min(c[e] for e in pool)
+            event = rng.choice([e for e in pool if c[e] == least])
+            c[event] += 1
+        kind, _, variant = event.partition(":")
+        try:
+            ev = cat.render(it.ci, kind, variant, rng=rng)
+        except KeyError:
+            raise HTTPException(422, f"У КЭ {it.ci} нет описания «{event}»")
+        msg = esm_message(settings, it.ci, inc_number(), ev["title"], ev["description"],
+                          Spec(cis=[Ci(code=it.ci)], priority=it.priority), now)
+        out.append({"ci": it.ci, "event": event, "message": msg, "instruction": ev["instruction"]})
     return out
 
 
 @router.get("/api/incident-gen/catalog")
 def get_catalog() -> dict:
     from backend.api import incident_catalog as cat
-    return {**cat.catalog(), "priorities": PRIORITIES}
+    return {**cat.catalog(), "priorities": PRIORITIES, "fieldOptions": FIELD_OPTIONS, "maxTotal": MAX_TOTAL}
 
 
-@router.post("/api/incident-gen/package/preview")
-def preview_package(pkg: Package) -> dict:
-    """Предпросмотр: все сообщения пакета (их не больше MAX_TOTAL) — их правят и отправляют как есть (package/send-built)."""
-    built = build_package(pkg, store.read()["settings"])
-    return {"total": len(built), "main": sum(1 for b in built if b["main"]), "items": built}
-
-
-@router.post("/api/incident-gen/package/send")
-async def send_package(pkg: Package) -> dict:
-    from backend.api import incident_catalog as cat
-    settings = store.read()["settings"]
-    built = build_package(pkg, settings)
-    return await _send_built(built, settings, cat.scenario(pkg.scenario)["name"], pkg.scenario)
+@router.post("/api/incident-gen/incidents")
+def make_incidents(body: IncidentsBody) -> dict:
+    """Собрать инциденты для списка на экране: по одному сообщению на каждую запрошенную пару КЭ + приоритет."""
+    return {"items": build_incidents(body, store.read()["settings"])}
 
 
 class BuiltItem(BaseModel):
-    """Сообщение из предпросмотра (возможно, поправленное руками) — уходит в Kafka без пересборки."""
+    """Инцидент со страницы (возможно, поправленный руками) — уходит в Kafka без пересборки."""
     ci: str = Field(..., min_length=1, max_length=64)
     main: bool = True
     message: dict[str, Any]
     instruction: str = Field("", max_length=50_000)
     summary: str = Field("", max_length=2000)
+    shift_time: bool = False                   # сдвинуть время к моменту отправки (даты руками не меняли)
 
 
 class BuiltSend(BaseModel):
-    scenario: str = ""
     items: list[BuiltItem] = Field(..., min_length=1, max_length=MAX_TOTAL)
 
 
-def check_built(items: list[BuiltItem]) -> list[dict]:
+def check_built(items: list[BuiltItem], now: Optional[datetime] = None) -> list[dict]:
     """Поправленные сообщения: номер (businessId) и заголовок обязательны — по ним строятся результат и инструкция."""
     out: list[dict] = []
     for i, it in enumerate(items, 1):
@@ -688,6 +655,8 @@ def check_built(items: list[BuiltItem]) -> list[dict]:
             raise HTTPException(422, f"Сообщение {i}: нет номера инцидента (businessId)")
         if not isinstance(title, str) or not title.strip():
             raise HTTPException(422, f"Сообщение {i} ({inc}): нет заголовка (title)")
+        if it.shift_time:
+            msg = shift_times(msg, now or datetime.now(timezone.utc))
         out.append({"ci": it.ci.strip(), "main": it.main, "message": msg, "instruction": it.instruction if it.main else "",
                     "summary": it.summary or title})
     return out
@@ -695,19 +664,11 @@ def check_built(items: list[BuiltItem]) -> list[dict]:
 
 @router.post("/api/incident-gen/package/send-built")
 async def send_built(body: BuiltSend) -> dict:
-    """Отправить ровно те сообщения, что показал (и дал поправить) предпросмотр — тексты и время не выбираются заново."""
-    from backend.api import incident_catalog as cat
-    built = check_built(body.items)
-    name = ""
-    if body.scenario:
-        try:
-            name = cat.scenario(body.scenario)["name"]
-        except KeyError:
-            name = ""
-    return await _send_built(built, store.read()["settings"], name or "Предпросмотр", body.scenario)
+    """Отправить ровно те инциденты, что на экране: тексты и номера не выбираются заново."""
+    return await _send_built(check_built(body.items), store.read()["settings"], "Инциденты")
 
 
-async def _send_built(built: list[dict], settings: dict, preset: str, scenario: str) -> dict:
+async def _send_built(built: list[dict], settings: dict, preset: str) -> dict:
     def work() -> list[dict]:
         done = send_all(built, settings)
         if any(b["instruction"] for b in built):
@@ -718,7 +679,7 @@ async def _send_built(built: list[dict], settings: dict, preset: str, scenario: 
     results = [{k: d.get(k) for k in ("ci", "main", "inc", "title", "offset", "partition", "error",
                                        "instruction_id", "instruction_error")} | {"hasInstruction": bool(d["instruction"])}
                for d in done]
-    run = {"id": store.new_id(), "at": store.stamp(), "preset": preset, "scenario": scenario,
+    run = {"id": store.new_id(), "at": store.stamp(), "preset": preset,
            "topic": settings["topic"], "cis": sorted({b["ci"] for b in built}), "results": results}
     store.update(lambda d: d.update(history=([run] + d["history"])[:store.HISTORY_MAX]))
     return run
@@ -758,7 +719,7 @@ def add_service(body: ServiceBody) -> dict:
             raise HTTPException(409, f"КЭ {ci} уже есть")
         d["services"].append(cat.normalize_service({**body.model_dump(), "ci": ci}))
     store.update(fn)
-    return {"services": cat.all_services()}
+    return {"services": cat.services_with_events()}
 
 
 @router.put("/api/incident-gen/services/{ci}")
@@ -776,7 +737,7 @@ def edit_service(ci: str, body: ServiceBody) -> dict:
             raise HTTPException(409, f"КЭ {new_ci} уже есть")
         d["services"][idx] = cat.normalize_service({**body.model_dump(), "ci": new_ci})
     store.update(fn)
-    return {"services": cat.all_services()}
+    return {"services": cat.services_with_events()}
 
 
 @router.delete("/api/incident-gen/services/{ci}")
@@ -785,13 +746,13 @@ def delete_service(ci: str) -> dict:
     if any(s["ci"] == ci for s in cat.SERVICES):
         raise HTTPException(403, "Встроенную КЭ не удаляют")
     store.update(lambda d: d.update(services=[x for x in d["services"] if x.get("ci") != ci]))
-    return {"services": cat.all_services()}
+    return {"services": cat.services_with_events()}
 
 
 # ── Корзины: готовый набор конкретных инцидентов с услугами, отправка одним кликом ──
 #
-# Сценарий — шаблон (тексты выбираются случайно при каждой отправке), корзина — чистые данные: массив сообщений Sber ESM,
-# собранный пользователем (по услугам, сценарий — за основу) и поправленный руками. Инструкций у корзины нет.
+# Корзина — чистые данные: массив сообщений Sber ESM, собранный пользователем (КЭ, приоритет, описание) и поправленный по
+# полям. Инструкций у корзины нет.
 # При каждой отправке у сообщения новые id и номер (businessId) — иначе повторный клик обновил бы тот же инцидент,
 # а время сдвигается к моменту отправки с сохранением интервалов между полями (опора — updatedAt).
 
@@ -831,12 +792,9 @@ def _parse_ts(v: Any) -> Optional[datetime]:
     return datetime.strptime(f"{m.group(1)}.{frac}", "%Y-%m-%dT%H:%M:%S.%f").replace(tzinfo=timezone.utc)
 
 
-def refresh_message(msg: dict, now: Optional[datetime] = None) -> dict:
-    """Копия сообщения к отправке: новые id и номер, время — от момента отправки с теми же интервалами."""
-    now = now or datetime.now(timezone.utc)
+def shift_times(msg: dict, now: datetime) -> dict:
+    """Копия сообщения, время — от момента отправки с теми же интервалами между полями (опора — updatedAt)."""
     out = json.loads(json.dumps(msg))
-    out["id"] = str(uuid.uuid4())
-    out["businessId"] = inc_number()
     base = _parse_ts(msg.get("updatedAt"))
     if base:
         for k in BASKET_TIME_FIELDS:
@@ -844,6 +802,11 @@ def refresh_message(msg: dict, now: Optional[datetime] = None) -> dict:
             if t:
                 out[k] = ts(now, t - base)
     return out
+
+
+def refresh_message(msg: dict, now: Optional[datetime] = None) -> dict:
+    """Копия сообщения корзины к отправке: новые id и номер, время — от момента отправки."""
+    return {**shift_times(msg, now or datetime.now(timezone.utc)), "id": str(uuid.uuid4()), "businessId": inc_number()}
 
 
 def basket_built(basket: dict, now: Optional[datetime] = None) -> list[dict]:
@@ -907,4 +870,4 @@ async def send_basket(bid: str) -> dict:
     basket = next((b for b in data["baskets"] if b.get("id") == bid), None)
     if basket is None:
         raise HTTPException(404, "Корзины уже нет")
-    return await _send_built(basket_built(basket), data["settings"], basket.get("name") or "Корзина", "")
+    return await _send_built(basket_built(basket), data["settings"], basket.get("name") or "Корзина")

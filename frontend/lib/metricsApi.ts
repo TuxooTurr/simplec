@@ -38,10 +38,16 @@ export interface SystemsResponse {
   activeMetrics: number;
 }
 
+/** Последняя отправка метрики. */
+export interface LastSend { at: string | null; ok: boolean; error: string | null; value: number | null; baseline: number | null; health: number | null }
+
+export interface MetricConfig { values: ValuesConfig; baseline: BaselineConfig; thresholds: ThresholdsConfig; health: HealthConfig }
+
 export interface Metric {
   id:                 number;
   testSystemId:       number;
   metricHash:         string;
+  metricId:           string;
   metricName:         string;
   metricDescription:  string;
   metricType:         string;
@@ -51,41 +57,26 @@ export interface Metric {
   objectCi:           string | null;
   objectId:           string;
   objectName:         string;
-  objectType:         string | null;
-  monSystemMetricId:  string;
-  purposeTypeHint:    number | null;
-  specVersion:        string;
+  objectType:         string;
+  /** Отправляется на самом деле: включена и метрика, и её услуга. */
   isActive:           boolean;
   lastSentAt:         string | null;
-  lastSentValue:      number | null;
-  lastSentHealth:     number | null;
-  thresholdLines:     number[];  // отсортированные health-типы 1–5, позиция равномерная
   createdAt:          string;
-  valuePattern:       string;
-  valueMin:           number;
-  valueMax:           number;
+  last:               LastSend | null;
+  config:             MetricConfig;
 }
 
-export interface MetricCreate {
-  metricName:      string;
-  metricType:      string;
-  metricUnit?:     string;
-  metricPeriodSec: number;
-  ke?:             string;   // КЭ: CI-код или название (опционально)
-  valueMin?:       number;
-  valueMax?:       number;
-  valuePattern?:   string;
-}
-
-export interface MetricUpdate {
-  metricName?:      string;
-  metricType?:      string;
-  metricUnit?:      string;
-  metricPeriodSec?: number;
-  ke?:              string;
-  valueMin?:        number;
-  valueMax?:        number;
-  valuePattern?:    string;
+/** Форма метрики целиком: описание и все настройки уходят одним запросом. */
+export interface MetricBody extends MetricConfig {
+  metricName:        string;
+  metricDescription: string;
+  metricType:        string;
+  metricGroup:       string;
+  metricUnit:        string;
+  metricPeriodSec:   number;
+  objectName:        string;
+  objectCi:          string;
+  objectType:        string;
 }
 
 export interface KafkaSetting {
@@ -141,11 +132,6 @@ export async function toggleSystem(id: number): Promise<{ id: number; isActive: 
   return r.json();
 }
 
-export async function toggleAll(action: "start" | "stop"): Promise<void> {
-  const r = await af(`${BASE}/toggle-all?action=${action}`, { method: "POST" });
-  if (!r.ok) throw new Error(await r.text());
-}
-
 // ── Metrics ───────────────────────────────────────────────────────────────────
 
 export async function getSystemMetrics(systemId: number): Promise<Metric[]> {
@@ -155,7 +141,7 @@ export async function getSystemMetrics(systemId: number): Promise<Metric[]> {
   return d.metrics;
 }
 
-export async function createMetric(systemId: number, body: MetricCreate): Promise<Metric> {
+export async function createMetric(systemId: number, body: MetricBody & { start: boolean }): Promise<Metric> {
   const r = await af(`${BASE}/systems/${systemId}/metrics`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -168,7 +154,7 @@ export async function createMetric(systemId: number, body: MetricCreate): Promis
   return r.json();
 }
 
-export async function updateMetric(id: number, body: MetricUpdate): Promise<Metric> {
+export async function updateMetric(id: number, body: MetricBody): Promise<Metric> {
   const r = await af(`${BASE}/metrics/${id}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
@@ -186,7 +172,7 @@ export async function deleteMetric(id: number): Promise<void> {
   if (!r.ok) throw new Error(await r.text());
 }
 
-export async function toggleMetric(id: number): Promise<{ id: number; isActive: boolean }> {
+export async function toggleMetric(id: number): Promise<{ id: number; isActive: boolean; systemActive: boolean }> {
   const r = await af(`${BASE}/metrics/${id}/toggle`, { method: "POST" });
   if (!r.ok) throw new Error(await r.text());
   return r.json();
@@ -227,21 +213,14 @@ export interface BaselineConfig {
 }
 
 export interface ThresholdRow {
-  id?:         number;
   health_type: number;
   min_value:   number | null;
   max_value:   number | null;
-  is_percent:  boolean;
 }
 
 export interface ThresholdsConfig {
   enabled:              boolean;
   combination_selector: "best" | "worst";
-  threshold_type:       "threshold" | "baseline";
-  exceed_enabled:       boolean;
-  exceed_level:         number | null;
-  exceed_mode:          string | null;
-  exceed_interval_min:  number | null;
   rows:                 ThresholdRow[];
 }
 
@@ -252,17 +231,6 @@ export interface HealthConfig {
   health_pattern:    "stable_ok" | "degrading" | "flapping" | null;
   flap_interval_min: number | null;
   degrade_hours:     number | null;
-}
-
-export interface BuilderConfig {
-  metricId:          number;
-  metricName:        string;
-  metricPeriodSec:   number;
-  isActive:          boolean;
-  valuesConfig:      ValuesConfig;
-  baselineConfig:    BaselineConfig;
-  thresholdsConfig:  ThresholdsConfig;
-  healthConfig:      HealthConfig;
 }
 
 export interface LogEntry {
@@ -279,94 +247,38 @@ export interface LogEntry {
 }
 
 export interface SendNowResult {
-  ok:                   boolean;
-  value?:               number;
-  baseline?:            number | null;
-  health?:              number | null;
-  accumulated_points?:  number;
-  // DATA
-  data_offset?:         number | null;
-  data_partition?:      number | null;
-  data_topic?:          string;
-  // METADATA
-  metadata_offset?:     number | null;
-  metadata_partition?:  number | null;
-  metadata_topic?:      string;
-  // THRESHOLDS (null если не включены)
-  thresholds_offset?:     number | null;
-  thresholds_partition?:  number | null;
-  thresholds_topic?:      string | null;
-  error?:               string;
+  ok:        boolean;
+  value?:    number;
+  baseline?: number | null;
+  health?:   number | null;
+  sent?:     { kind: "METADATA" | "THRESHOLDS" | "DATA"; topic: string; offset: number; partition: number }[];
+  error?:    string;
 }
 
-export interface PreviewResult {
-  value:                    number;
-  baseline:                 number | null;
-  health:                   number | null;
-  accumulated_points:       number;
-  data_message_json:        string;
-  metadata_message_json:    string;
-  thresholds_message_json:  string | null;
+export interface PreviewPoint { ts: number; value: number; baseline: number | null; health: number | null }
+export interface DraftPreview {
+  points:     PreviewPoint[];
+  data:       object;
+  metadata:   object;
+  thresholds: object | null;
 }
 
-// ── Builder API functions ─────────────────────────────────────────────────────
+// ── Отправка, предпросмотр, лог ───────────────────────────────────────────────
 
-export async function getMetricBuilder(id: number): Promise<BuilderConfig> {
-  const r = await af(`${BASE}/metrics/${id}/builder`);
-  if (!r.ok) throw new Error(await r.text());
-  return r.json();
-}
-
-export async function saveValuesConfig(id: number, data: ValuesConfig): Promise<ValuesConfig> {
-  const r = await af(`${BASE}/metrics/${id}/values-config`, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(data),
+/** Как поведёт себя метрика из формы и какие сообщения уйдут; ничего не сохраняет. metricId — правится сохранённая. */
+export async function previewDraft(systemId: number, body: MetricBody, metricId?: number, signal?: AbortSignal): Promise<DraftPreview> {
+  const r = await af(`${BASE}/systems/${systemId}/preview${metricId ? `?metric_id=${metricId}` : ""}`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal,
   });
-  if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error((d as {detail?: string}).detail ?? "Ошибка"); }
-  return r.json();
-}
-
-export async function saveBaselineConfig(id: number, data: BaselineConfig): Promise<BaselineConfig> {
-  const r = await af(`${BASE}/metrics/${id}/baseline-config`, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(data),
-  });
-  if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error((d as {detail?: string}).detail ?? "Ошибка"); }
-  return r.json();
-}
-
-export async function saveThresholdsConfig(id: number, data: ThresholdsConfig): Promise<ThresholdsConfig> {
-  const r = await af(`${BASE}/metrics/${id}/thresholds-config`, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(data),
-  });
-  if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error((d as {detail?: string}).detail ?? "Ошибка"); }
-  return r.json();
-}
-
-export async function saveHealthConfig(id: number, data: HealthConfig): Promise<HealthConfig> {
-  const r = await af(`${BASE}/metrics/${id}/health-config`, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(data),
-  });
-  if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error((d as {detail?: string}).detail ?? "Ошибка"); }
-  return r.json();
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(typeof d?.detail === "string" ? d.detail : `Ошибка ${r.status}`);
+  return d as DraftPreview;
 }
 
 export async function sendNow(id: number): Promise<SendNowResult> {
   const r = await af(`${BASE}/metrics/${id}/send-now`, {
     method: "POST",
   });
-  if (!r.ok) throw new Error(await r.text());
-  return r.json();
-}
-
-export async function previewMessage(id: number): Promise<PreviewResult> {
-  const r = await af(`${BASE}/metrics/${id}/preview`);
   if (!r.ok) throw new Error(await r.text());
   return r.json();
 }

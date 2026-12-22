@@ -242,6 +242,22 @@ class KafkaClient:
         return messages
 
     @classmethod
+    def send_many(cls, messages: list[tuple[str, str, Optional[str]]], kafka_cfg: Optional[dict] = None) -> list[dict]:
+        """Отправить [(топик, тело, ключ)] по порядку одним соединением. Ошибка любого сообщения — исключение с его топиком."""
+        producer = cls._build_producer(kafka_cfg)
+        out: list[dict] = []
+        try:
+            for topic, payload, key in messages:
+                try:
+                    meta = producer.send(topic, value=payload.encode("utf-8"), key=key.encode("utf-8") if key else None).get(timeout=10)
+                except Exception as e:
+                    raise RuntimeError(f"{topic}: {type(e).__name__}: {e}") from e
+                out.append({"topic": topic, "offset": meta.offset, "partition": meta.partition})
+        finally:
+            producer.close(timeout=5)
+        return out
+
+    @classmethod
     def send(
         cls,
         topic:     str,

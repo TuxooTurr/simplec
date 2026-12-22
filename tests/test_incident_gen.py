@@ -162,14 +162,16 @@ def test_импорт_примеров_сценариев_и_sql():
         asyncio.run(ig.import_file(_upload({"x": 1})))
 
 
-# ── Простой режим: строки с услугой, видом события, приоритетом, инструкцией ───
+# ── Инциденты: КЭ + приоритет → свои описания ───
 
-def test_каталог_три_услуги_и_около_двадцати_сценариев():
+def test_каталог_услуги_со_своими_описаниями_без_сценариев():
     from backend.api import incident_catalog as cat
     c = ig.get_catalog()
     assert [s["ci"] for s in c["services"]] == ["CI02302514", "CI00233293", "CI00641491"]
-    assert c["events"] >= 20 and c["priorities"] == ["LOW", "MEDIUM", "HIGH", "CRITICAL"]
-    assert 10 <= len(c["scenarios"]) <= 15 and all(not s["custom"] for s in c["services"])
+    assert all(len(s["events"]) >= 20 and not s["custom"] for s in c["services"])
+    assert c["priorities"] == ["LOW", "MEDIUM", "HIGH", "CRITICAL"] and "scenarios" not in c
+    msg = _basket_msgs(n=1)[0]
+    assert all(msg[f] in opts or msg[f] is None for f, opts in c["fieldOptions"].items())
     kinds = {k for k, _, _ in cat.scenarios("CI00233293")}
     assert kinds == {"monitoring", "manual", "alert"}
 
@@ -198,46 +200,6 @@ def test_случайный_сценарий_время_отправки():
     assert "Зарегистрирован: 25.10.2026 в 14:07" in cat.render("CI00641491", now=now)["description"]
 
 
-def test_все_сценарии_собираются_на_любой_кэ():
-    from backend.api import incident_catalog as cat
-    ig.add_service(ig.ServiceBody(ci="CI09999999", name="Своя услуга"))
-    for sc in cat.SCENARIOS:
-        for ci in ("CI00233293", "CI09999999"):
-            built = ig.build_package(ig.Package(scenario=sc["id"], items=[ig.PackageItem(ci=ci, count=2)]), {}, rng=random.Random(3))
-            main = [b for b in built if b["main"]]
-            assert len(main) == 2 and all(b["message"]["priorityCode"] == sc["priority"] for b in main)
-            assert all(bool(b["instruction"]) == sc["instruction"] for b in main)
-            assert all((b["kind"], b["variant"]) in cat.pool(ci, sc["events"]) for b in main)
-            assert sc["extra"][0] <= len(built) - 2 <= sc["extra"][1]
-            assert all(not b["instruction"] for b in built if not b["main"])
-            assert all("{" not in b["message"]["description"] for b in built)
-
-
-def test_пакет_у_каждой_кэ_своё_количество_приоритет_инструкция():
-    I = ig.PackageItem
-    b = ig.build_package(ig.Package(scenario="mass", extra_min=0, extra_max=0, items=[
-        I(ci="CI00641491", count=2, priority="LOW", instruction=False),
-        I(ci="CI00233293", count=1),                     # приоритет и инструкция — из сценария
-        I(ci="CI02302514", count=0, priority="HIGH")]), {})  # 0 — не регистрируется
-    assert [x["ci"] for x in b] == ["CI00641491", "CI00641491", "CI00233293"]
-    assert [x["message"]["priorityCode"] for x in b] == ["LOW", "LOW", "CRITICAL"]
-    assert [bool(x["instruction"]) for x in b] == [False, False, True]
-    assert all(x["message"]["largeScale"] for x in b)
-    vpi = ig.build_package(ig.Package(scenario="vpi", extra_min=0, extra_max=0, items=[I(ci="CI00233293", count=1)]), {})
-    assert vpi[0]["message"]["potentialVPI"] and vpi[0]["kind"] == "alert"
-    # другие инциденты на АС — раньше основного
-    st = ig.build_package(ig.Package(scenario="storm", items=[I(ci="CI00233293", count=1)]), {}, rng=random.Random(1))
-    main_at = st[0]["message"]["createdAt"]
-    assert all(x["message"]["createdAt"] < main_at for x in st[1:]) and len(st) >= 6
-    for bad in (ig.Package(scenario="нет", items=[I(ci="CI00233293", count=1)]),
-                ig.Package(scenario="full", items=[I(ci="CI1234", count=1)]),
-                ig.Package(scenario="full", items=[I(ci="CI00233293", count=0)]),          # нечего отправлять
-                ig.Package(scenario="full", items=[I(ci="CI00233293", count=1), I(ci="CI00233293", count=2)]),
-                ig.Package(scenario="full", items=[I(ci="CI00233293", count=1)], extra_min=3, extra_max=1)):
-        with pytest.raises(HTTPException):
-            ig.build_package(bad, {})
-
-
 def test_свои_кэ_добавить_изменить_удалить():
     from backend.api import incident_catalog as cat
     r = ig.add_service(ig.ServiceBody(ci="CI01234567", name="Касса", hosts=[], logs=False))
@@ -257,38 +219,49 @@ def test_свои_кэ_добавить_изменить_удалить():
     assert all(s["ci"] != "CI01234568" for s in ig.delete_service("CI01234568")["services"])
 
 
-def test_пакет_отправка_и_история(monkeypatch):
+def test_сколько_указано_столько_и_разных_описаний():
+    A = ig.IncidentAsk
+    asks = [A(ci="CI00233293", priority="HIGH")] * 3 + [A(ci="CI00233293", priority="LOW")] * 5 + [A(ci="CI00641491")] * 2
+    b = ig.build_incidents(ig.IncidentsBody(items=asks), {})
+    assert [x["message"]["priorityCode"] for x in b] == ["HIGH"] * 3 + ["LOW"] * 5 + ["MEDIUM"] * 2       # ничего сверх указанного
+    first = [x["event"] for x in b if x["ci"] == "CI00233293"]
+    assert len(set(first)) == 8 and all(x["instruction"] and "{" not in x["message"]["description"] for x in b)
+    # добавили ещё — не повторяет те, что уже в списке, пока есть свободные
+    from backend.api import incident_catalog as cat
+    pool = [f"{k}:{v}" for k, v, _ in cat.scenarios("CI00233293")]
+    more = ig.build_incidents(ig.IncidentsBody(items=asks[:1], used={"CI00233293": pool[:-1]}), {})
+    assert more[0]["event"] == pool[-1]
+    full = ig.build_incidents(ig.IncidentsBody(items=asks[:1] * (len(pool) + 1)), {})
+    assert {x["event"] for x in full} == set(pool)                       # закончились — идут по второму кругу
+
+
+def test_выбранное_описание_и_ошибки():
+    A = ig.IncidentAsk
+    b = ig.build_incidents(ig.IncidentsBody(items=[A(ci="CI00233293", event="alert:heap")]), {})
+    assert b[0]["event"] == "alert:heap" and "heap" in b[0]["message"]["title"]
+    for bad in (A(ci="CI1234"), A(ci="CI00233293", event="alert:нет"), A(ci="CI00233293", event="x")):
+        with pytest.raises(HTTPException):
+            ig.build_incidents(ig.IncidentsBody(items=[bad]), {})
+    ig.add_service(ig.ServiceBody(ci="CI09999999", name="Своя услуга"))
+    assert "Своя услуга" in ig.make_incidents(ig.IncidentsBody(items=[A(ci="CI09999999")]))["items"][0]["message"]["description"]
+
+
+def test_отправка_инцидентов_со_страницы(monkeypatch):
     from agents.kafka_client import KafkaClient
     FakeProducer.sent = []
     monkeypatch.setattr(KafkaClient, "_build_producer", staticmethod(lambda cfg: FakeProducer()))
     monkeypatch.setattr(ig, "kafka_cfg", lambda s: {})
-    pkg = ig.Package(scenario="full", items=[ig.PackageItem(ci="CI00233293", count=2)], extra_min=1, extra_max=1)
-    p = ig.preview_package(pkg)
-    assert p["total"] == 3 and p["main"] == 2
-    run = asyncio.run(ig.send_package(pkg))
-    assert len(run["results"]) == 3 and run["preset"] == "Полный набор данных" and run["scenario"] == "full"
-    assert "нет SQL-шаблона" in run["results"][0]["instruction_error"] and not run["results"][2]["hasInstruction"]
-    assert ig.history()["history"][0]["id"] == run["id"]
-
-
-def test_предпросмотр_все_сообщения_и_отправка_поправленных(monkeypatch):
-    from agents.kafka_client import KafkaClient
-    FakeProducer.sent = []
-    monkeypatch.setattr(KafkaClient, "_build_producer", staticmethod(lambda cfg: FakeProducer()))
-    monkeypatch.setattr(ig, "kafka_cfg", lambda s: {})
-    pkg = ig.Package(scenario="full", items=[ig.PackageItem(ci="CI00233293", count=20)], extra_min=20, extra_max=20)
-    p = ig.preview_package(pkg)
-    assert p["total"] == 40 and len(p["items"]) == 40                 # без обрезки до 60 — всё, что уйдёт
-    items = p["items"][:2]
-    items[0]["message"]["title"] = "Поправлено руками"
-    items[0]["message"]["extraField"] = 1
-    body = ig.BuiltSend(scenario="full", items=[ig.BuiltItem(**{k: it[k] for k in ("ci", "main", "message", "instruction", "summary")})
-                                                for it in items])
-    run = asyncio.run(ig.send_built(body))
+    old = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+    built = ig.build_incidents(ig.IncidentsBody(items=[ig.IncidentAsk(ci="CI00233293")] * 2), {}, now=old)
+    built[0]["message"]["title"] = "Поправлено руками"
+    items = [ig.BuiltItem(ci=x["ci"], message=x["message"], instruction=x["instruction"] if i else "", shift_time=not i)
+             for i, x in enumerate(built)]
+    run = asyncio.run(ig.send_built(ig.BuiltSend(items=items)))
     sent = [m for _, m, *_ in FakeProducer.sent]
-    assert [m["businessId"] for m in sent] == [it["message"]["businessId"] for it in items]   # те же номера, не заново
-    assert sent[0]["title"] == "Поправлено руками" and sent[0]["extraField"] == 1
-    assert run["preset"] == "Полный набор данных" and run["results"][0]["title"] == "Поправлено руками"
+    assert [m["businessId"] for m in sent] == [x["message"]["businessId"] for x in built]      # те же номера, не заново
+    assert sent[0]["title"] == run["results"][0]["title"] == "Поправлено руками"
+    assert not sent[0]["updatedAt"].startswith("2026-12-01") and sent[1]["updatedAt"].startswith("2026-12-01T10:00")
+    assert [r["hasInstruction"] for r in run["results"]] == [False, True]
     assert ig.history()["history"][0]["id"] == run["id"]
 
 
@@ -304,8 +277,7 @@ def test_отправка_поправленных_без_номера_или_з
 
 
 def _basket_msgs(ci="CI00233293", n=2):
-    pkg = ig.Package(scenario="full", items=[ig.PackageItem(ci=ci, count=n)], extra_min=0, extra_max=0)
-    return [m["message"] for m in ig.build_package(pkg, {})]
+    return [x["message"] for x in ig.build_incidents(ig.IncidentsBody(items=[ig.IncidentAsk(ci=ci)] * n), {})]
 
 
 def test_старый_файл_без_корзин_читается(tmp_path):

@@ -4,6 +4,7 @@ import { useState } from "react";
 import { Loader2, Save } from "lucide-react";
 import Modal from "@/components/ui/Modal";
 import ScenarioIcon, { BASKET_ICONS } from "@/components/incidents/ScenarioIcon";
+import { Segmented, ServicePicker } from "@/components/incidents/kit";
 import { BTN, BTN_PRIMARY, INPUT } from "@/components/incidents/ui";
 import type { IncService } from "@/lib/incidentGenApi";
 import { addChatBasket, editChatBasket, type ChatBasket } from "@/lib/incidentChatApi";
@@ -32,7 +33,6 @@ export default function ChatBasketDialog({ open, editing, draft, services, onClo
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
 
-  const toggle = (ci: string) => setCis(cur => (cur.includes(ci) ? cur.filter(x => x !== ci) : [...cur, ci]));
   const save = async () => {
     setBusy(true); setErr("");
     try {
@@ -55,12 +55,8 @@ export default function ChatBasketDialog({ open, editing, draft, services, onClo
         </div>
       }>
       <div className="space-y-4">
-        <div className="grid grid-cols-[1fr_220px] gap-3">
-          <label className="block"><span className={LABEL}>Название</span>
-            <input value={name} onChange={e => setName(e.target.value)} placeholder="Например: Рефлекс + БС" className={INPUT} autoFocus /></label>
-          <label className="block"><span className={LABEL}>Номер инцидента · необязательно</span>
-            <input value={inc} onChange={e => setInc(e.target.value)} placeholder="из формы при отправке" className={`${INPUT} font-mono text-xs`} /></label>
-        </div>
+        <label className="block"><span className={LABEL}>Название</span>
+          <input value={name} onChange={e => setName(e.target.value)} placeholder="Например: Рефлекс + БС" className={INPUT} autoFocus /></label>
         <div>
           <span className={LABEL}>Значок</span>
           <div role="radiogroup" aria-label="Значок корзины" className="flex flex-wrap gap-1.5">
@@ -72,22 +68,20 @@ export default function ChatBasketDialog({ open, editing, draft, services, onClo
         </div>
         <div>
           <span className={LABEL}>Услуги · по чату на каждую ({cis.length})</span>
-          <div className="max-h-56 overflow-y-auto scrollbar-thin rounded-lg border border-border-main divide-y divide-border-main">
-            {services.map(s => (
-              <label key={s.ci} className="flex cursor-pointer items-center gap-2 px-3 py-1.5 text-sm hover:bg-bg-subtle">
-                <input type="checkbox" checked={cis.includes(s.ci)} onChange={() => toggle(s.ci)} className="h-4 w-4 accent-[var(--color-primary)]" />
-                <span className="font-mono text-xs text-primary">{s.ci}</span>
-                <span className="min-w-0 truncate text-text-main" title={s.name}>{s.name}</span>
-              </label>
-            ))}
-          </div>
+          <ServicePicker services={services} value={cis} onChange={setCis} maxHeight="max-h-56" />
         </div>
-        <label className="flex items-center gap-2 text-sm text-text-main">
-          <input type="checkbox" checked={process} onChange={e => setProcess(e.target.checked)} className="h-4 w-4 accent-[var(--color-primary)]" />
-          Передать инцидент агенту на обработку
-        </label>
-        <label className="block"><span className={LABEL}>Описание инцидента для агента · необязательно</span>
-          <textarea rows={3} value={description} onChange={e => setDescription(e.target.value)} className={INPUT} /></label>
+        <div className="flex flex-wrap items-center gap-3"><span className={`${LABEL} !mb-0`}>Что передать агенту</span>
+          <Segmented label="Что передать агенту" value={process ? "inc" : "chat"} onChange={v => setProcess(v === "inc")}
+            options={[{ value: "inc", label: "Инцидент" }, { value: "chat", label: "Ничего, только чат" }]} /></div>
+        {process && (
+          <>
+            <label className="block"><span className={LABEL}>Номер инцидента · необязательно</span>
+              <input value={inc} onChange={e => setInc(e.target.value)} placeholder="IM0284587308" className={`${INPUT} !w-64 font-mono`} />
+              <span className="mt-1 block text-xs text-text-muted">Пусто — возьмём номер из формы в момент отправки</span></label>
+            <label className="block"><span className={LABEL}>Описание для агента · необязательно</span>
+              <textarea rows={3} value={description} onChange={e => setDescription(e.target.value)} className={INPUT} /></label>
+          </>
+        )}
       </div>
     </Modal>
   );

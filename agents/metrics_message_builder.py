@@ -2,13 +2,14 @@
 Генератор значений метрик и построитель Kafka-сообщений для Sber911.
 Чистые функции без доступа к БД.
 
-Sber911 — 3 раздельных потока:
-  DATA       — значения метрик (каждый period_sec)
+Sber911 — 3 раздельных потока (формат — по образцам реальных сообщений топиков SNSDELTA.KSHU_*_EVENT.V1):
   METADATA   — описание метрики (при старте + каждые 24 ч)
-  THRESHOLDS — пороги/базалайн (при старте + каждые 24 ч, если включены)
+  THRESHOLDS — пороги (при старте + каждые 24 ч, если включены)
+  DATA       — текущее значение, базовая линия и здоровье (каждый period_sec)
+
+compose() — единственное место, где собираются сообщения: расписание, «Отправить сейчас» и предпросмотр зовут её.
 """
 
-import json
 import math
 import random
 import time
@@ -35,6 +36,8 @@ def generate_value(
     value_max: float,
     sine_period_min: Optional[int] = None,
     spike_interval_min: Optional[int] = None,
+    period_sec: int = 0,
+    at: Optional[float] = None,
 ) -> float:
     """
     Генерирует числовое значение метрики по паттерну.
@@ -43,8 +46,11 @@ def generate_value(
         constant — всегда value_min
         random   — равномерное случайное в [min, max]
         sine     — синусоида min..max с периодом sine_period_min минут
-        spike    — обычно value_min, последние 5% интервала = value_max
+        spike    — обычно value_min, в конце каждого интервала — value_max. Всплеск длится 5% интервала, но не
+                   короче периода отправки: иначе он попадал бы между отправками и в Kafka его не было бы.
+    at — момент времени (unix), по умолчанию сейчас.
     """
+    t = time.time() if at is None else at
     vmin = float(value_min)
     vmax = float(value_max)
 
@@ -56,7 +62,6 @@ def generate_value(
 
     if pattern == "sine":
         period_sec = (sine_period_min or 60) * 60
-        t = time.time()
         phase = (t % period_sec) / period_sec           # 0..1
         sine_val = math.sin(2 * math.pi * phase)        # -1..1
         amplitude = (vmax - vmin) / 2
@@ -65,9 +70,9 @@ def generate_value(
 
     if pattern == "spike":
         interval_sec = (spike_interval_min or 15) * 60
-        t = time.time()
         pos = t % interval_sec
-        if pos >= interval_sec * 0.95:
+        width = min(max(interval_sec * 0.05, period_sec * 1.2), interval_sec / 2)
+        if pos >= interval_sec - width:
             return vmax
         return vmin
 
@@ -119,7 +124,6 @@ def _evaluate_thresholds(
     return min(matching) if combination_selector == "best" else max(matching)
 
 
-# in-process flap counter — safe при workers=1
 def calculate_health(
     metric_id: int,
     enabled: bool,
@@ -133,8 +137,10 @@ def calculate_health(
     thresholds_enabled: bool = False,
     combination_selector: str = "worst",
     threshold_rows: Optional[list[dict]] = None,
+    at: Optional[float] = None,
 ) -> Optional[int]:
-    """Рассчитывает статус здоровья (1=OK .. 5=Critical) или None если отключён."""
+    """Статус здоровья 1..5 (HEALTH_TO_STATUS) или None, если не передаётся.
+    metric_created_at — от какого момента считать ухудшение (запуск услуги или создание метрики)."""
     if not enabled:
         return None
 
@@ -148,11 +154,11 @@ def calculate_health(
         if pat == "degrading":
             hours = float(degrade_hours or 4)
             if metric_created_at:
-                now = datetime.now(timezone.utc)
+                now = datetime.now(timezone.utc) if at is None else datetime.fromtimestamp(at, timezone.utc)
                 created = metric_created_at
                 if created.tzinfo is None:
                     created = created.replace(tzinfo=timezone.utc)
-                elapsed_h = (now - created).total_seconds() / 3600
+                elapsed_h = max(0.0, (now - created).total_seconds() / 3600)
                 progress = min(elapsed_h / hours, 1.0)
             else:
                 progress = 0.5
@@ -161,7 +167,7 @@ def calculate_health(
             # По часам, а не по числу вызовов: раньше счётчик считал период отправки равным 10 с, и при периоде
             # 60 с «раз в 5 минут» превращалось в «раз в 30 минут»; ещё и сбрасывался при перезапуске.
             interval_sec = max(1, int(flap_interval_min or 5)) * 60
-            return 1 if int(time.time() // interval_sec) % 2 == 0 else 3
+            return 1 if int((time.time() if at is None else at) // interval_sec) % 2 == 0 else 3
         return 1
 
     if calc_method == "auto":
@@ -179,32 +185,20 @@ def build_data_message(
     value: float,
     baseline: Optional[float],
     health: Optional[int],
-    historical_points: Optional[list[dict]] = None,
     version: str = "1.0",
+    at: Optional[float] = None,
 ) -> dict:
-    """DATA-сообщение: значение метрики + накопленные точки за 24ч.
-
-    historical_points — ранее отправленные точки (из GenerationLog за последние 24 часа).
-    Каждая точка: {"metric_hash", "metric_value", "baseline_value", "metric_ts", "metric_status"}.
-    Текущая точка добавляется в конец массива.
-    """
-    current_point = {
-        "metric_hash":    metric_hash,
-        "metric_value":   value,
-        "baseline_value": baseline,
-        "metric_ts":      int(time.time()),
-        "metric_status":  HEALTH_TO_STATUS.get(health) if health is not None else None,
-    }
-
-    data_points: list[dict] = []
-    if historical_points:
-        data_points.extend(historical_points)
-    data_points.append(current_point)
-
+    """DATA-сообщение: одна текущая точка — как в образцах топика. История за сутки не повторяется: получатель копит её сам."""
     return {
         "version": version,
         "metrics": {
-            "data": data_points
+            "data": [{
+                "metric_hash":    metric_hash,
+                "metric_value":   float(value),
+                "metric_ts":      int(time.time() if at is None else at),
+                "baseline_value": baseline,
+                "metric_status":  HEALTH_TO_STATUS.get(health) if health is not None else None,
+            }]
         },
     }
 
@@ -254,16 +248,16 @@ def build_thresholds_message(
     metric_hash: str,
     threshold_rows: list[dict],
     combination_selector: str = "worst",
-    baseline_deviation: Optional[float] = None,
     version: str = "1.0",
 ) -> dict:
-    """THRESHOLDS-сообщение: пороги. При старте + каждые 24 ч (если включены)."""
+    """THRESHOLDS-сообщение: пороги. baseline_deviation — null, как в образцах: базовая линия идёт в DATA (baseline_value),
+    а число в этом поле получатель принял бы за порог отклонения."""
     thresholds = []
     for row in threshold_rows:
         ht = int(row["health_type"])
         thresholds.append({
-            "min":    float(row["min_value"]) if row.get("min_value") is not None else None,
             "max":    float(row["max_value"]) if row.get("max_value") is not None else None,
+            "min":    float(row["min_value"]) if row.get("min_value") is not None else None,
             "status": HEALTH_TO_STATUS.get(ht, "normal"),
         })
     return {
@@ -271,117 +265,50 @@ def build_thresholds_message(
         "metric_hash":         metric_hash,
         "threshold":           thresholds,
         "combination_selector": combination_selector,
-        "baseline_deviation":  baseline_deviation,
+        "baseline_deviation":  None,
         "threshold_ts":        int(time.time()),
     }
 
 
-# ── Preview (все 3 сообщения без отправки) ────────────────────────────────────
+# ── Сборка всех сообщений метрики ─────────────────────────────────────────────
 
-def build_preview(
-    metric_id: int,
-    metric_hash: str,
-    mon_system_ci: str,
-    it_service_ci: str,
-    object_ci: Optional[str],
-    object_id: str,
-    object_name: str,
-    object_type: Optional[str],
-    mon_system_metric_id: str,
-    metric_name: str,
-    metric_description: str,
-    metric_type: str,
-    metric_group: str,
-    metric_unit: str,
-    metric_period_sec: int,
-    metric_created_at: Optional[datetime],
-    values_cfg: dict,
-    baseline_cfg: dict,
-    health_cfg: dict,
-    thresholds_cfg: dict,
-    threshold_rows: list[dict],
-    historical_points: Optional[list[dict]] = None,
-) -> dict:
-    """Строит превью всех 3 сообщений для UI (без отправки в Kafka)."""
-    value = generate_value(
-        pattern=values_cfg.get("pattern", "random"),
-        value_min=float(values_cfg.get("value_min", 0)),
-        value_max=float(values_cfg.get("value_max", 100)),
-        sine_period_min=values_cfg.get("sine_period_min"),
-        spike_interval_min=values_cfg.get("spike_interval_min"),
-    )
-
-    baseline = calculate_baseline(
-        enabled=baseline_cfg.get("enabled", False),
-        calc_method=baseline_cfg.get("calc_method", "offset"),
-        current_value=value,
-        fixed_value=baseline_cfg.get("fixed_value"),
-        offset_value=baseline_cfg.get("offset_value"),
-    )
-
-    health = calculate_health(
-        metric_id=metric_id,
-        enabled=health_cfg.get("enabled", False),
-        calc_method=health_cfg.get("calc_method", "auto"),
-        value=value,
-        fixed_status=health_cfg.get("fixed_status"),
-        health_pattern=health_cfg.get("health_pattern"),
-        flap_interval_min=health_cfg.get("flap_interval_min"),
-        degrade_hours=health_cfg.get("degrade_hours"),
-        metric_created_at=metric_created_at,
-        thresholds_enabled=thresholds_cfg.get("enabled", False),
-        combination_selector=thresholds_cfg.get("combination_selector", "worst"),
-        threshold_rows=threshold_rows,
-    )
-
-    data_msg = build_data_message(
-        metric_hash, value, baseline, health,
-        historical_points=historical_points,
-    )
-
-    meta_msg = build_metadata_message(
-        metric_hash=metric_hash,
-        mon_system_ci=mon_system_ci,
-        it_service_ci=it_service_ci,
-        object_ci=object_ci,
-        object_id=object_id,
-        object_name=object_name,
-        object_type=object_type,
-        metric_id=mon_system_metric_id,
-        metric_name=metric_name,
-        metric_description=metric_description,
-        metric_type=metric_type,
-        metric_group=metric_group,
-        metric_unit=metric_unit,
-        metric_period_sec=metric_period_sec,
-    )
-
-    thr_msg_json: Optional[str] = None
-    if thresholds_cfg.get("enabled") and threshold_rows:
-        baseline_deviation: Optional[float] = None
-        if baseline_cfg.get("enabled"):
-            cm = baseline_cfg.get("calc_method", "offset")
-            if cm == "offset":
-                ov = baseline_cfg.get("offset_value")
-                baseline_deviation = float(ov) if ov is not None else None
-            elif cm == "fixed":
-                fv = baseline_cfg.get("fixed_value")
-                baseline_deviation = float(fv) if fv is not None else None
-        thr_msg = build_thresholds_message(
-            metric_hash=metric_hash,
-            threshold_rows=threshold_rows,
-            combination_selector=thresholds_cfg.get("combination_selector", "worst"),
-            baseline_deviation=baseline_deviation,
-        )
-        thr_msg_json = json.dumps(thr_msg, ensure_ascii=False, indent=2)
-
-    accumulated_count = len(data_msg.get("metrics", {}).get("data", []))
+def point(cfg: dict, metric_id: int = 0, period_sec: int = 60, since: Optional[datetime] = None,
+          at: Optional[float] = None) -> dict:
+    """Значение, базовая линия и здоровье на момент at. cfg — {values, baseline, thresholds, health}, как их отдаёт API."""
+    v, b, t, h = cfg["values"], cfg["baseline"], cfg["thresholds"], cfg["health"]
+    value = generate_value(v["pattern"], v["value_min"], v["value_max"], v.get("sine_period_min"), v.get("spike_interval_min"),
+                           period_sec=period_sec, at=at)
     return {
-        "value":                   value,
-        "baseline":                baseline,
-        "health":                  health,
-        "accumulated_points":      accumulated_count,
-        "data_message_json":       json.dumps(data_msg, ensure_ascii=False, indent=2),
-        "metadata_message_json":   json.dumps(meta_msg, ensure_ascii=False, indent=2),
-        "thresholds_message_json": thr_msg_json,
+        "value": value,
+        "baseline": calculate_baseline(b["enabled"], b["calc_method"], value, b.get("fixed_value"), b.get("offset_value")),
+        "health": calculate_health(
+            metric_id, h["enabled"], h["calc_method"], value, h.get("fixed_status"), h.get("health_pattern"),
+            h.get("flap_interval_min"), h.get("degrade_hours"), since, t["enabled"], t["combination_selector"], t["rows"], at=at),
     }
+
+
+def compose(meta: dict, cfg: dict, metric_id: int = 0, since: Optional[datetime] = None) -> dict:
+    """Точка и три сообщения метрики. meta — аргументы build_metadata_message; thresholds — None, если пороги выключены."""
+    p = point(cfg, metric_id, meta["metric_period_sec"], since)
+    t = cfg["thresholds"]
+    return {
+        **p,
+        "data": build_data_message(meta["metric_hash"], p["value"], p["baseline"], p["health"]),
+        "metadata": build_metadata_message(**meta),
+        "thresholds": build_thresholds_message(meta["metric_hash"], t["rows"], t["combination_selector"])
+        if t["enabled"] and t["rows"] else None,
+    }
+
+
+def simulate(cfg: dict, period_sec: int, points: int = 60) -> list[dict]:
+    """Как метрика поведёт себя дальше — точки для графика в форме; в Kafka ничего не уходит. Шаг — период отправки, а если
+    за столько точек не видно полного цикла (волна, два всплеска, мигание, ухудшение) — кратный ему, чтобы цикл поместился."""
+    v, h = cfg["values"], cfg["health"]
+    cycle = {"sine": (v.get("sine_period_min") or 60) * 60, "spike": (v.get("spike_interval_min") or 15) * 120}.get(v["pattern"], 0)
+    if h["enabled"] and h["calc_method"] == "pattern":
+        cycle = max(cycle, {"flapping": (h.get("flap_interval_min") or 5) * 120,
+                            "degrading": (h.get("degrade_hours") or 4) * 3600}.get(h.get("health_pattern"), 0))
+    step = period_sec * max(1, math.ceil(cycle / (period_sec * (points - 1))))
+    now = time.time()
+    since = datetime.fromtimestamp(now, timezone.utc)
+    return [{"ts": int(now + i * step), **point(cfg, 0, period_sec, since, now + i * step)} for i in range(points)]

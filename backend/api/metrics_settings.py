@@ -27,10 +27,21 @@ from db.metrics_models import MetricsSettings
 
 router = APIRouter()
 
+# Брокеры Kafka КШУ (ИФТ) — рабочее подключение «Метрик ОД» (решение владельца 22.12.2026: не вводить на каждой установке).
+KSHU_BROKERS = "tvlsq-csmbo0002.delta.sbrf.ru:9093,tvlsq-csmbo0003.delta.sbrf.ru:9093,tvlsq-csmbo0004.delta.sbrf.ru:9093"
+# Заглушка из .env репозитория: адресом брокера не считается, иначе она перекрывает рабочее значение.
+_PLACEHOLDER = "localhost:9092"
+
+
+def _env_brokers() -> str:
+    v = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "").strip()
+    return v if v and v != _PLACEHOLDER else KSHU_BROKERS
+
+
 # Дефолтные значения — берём из .env, чтобы при первом запуске уже были заполнены
 _DEFAULTS: Dict[str, Dict[str, str]] = {
     "kafka_bootstrap_servers": {
-        "value":       os.getenv("KAFKA_BOOTSTRAP_SERVERS", ""),
+        "value":       _env_brokers(),
         "description": "Адрес Kafka-брокера (host:port или host1:port1,host2:port2)",
     },
     "kafka_topic_data": {
@@ -93,6 +104,32 @@ _OLD_TOPIC_DEFAULTS = {
 }
 
 
+# Отметка «заглушка localhost уже заменена»: замена разовая, localhost, введённый позже вручную, остаётся.
+_KSHU_MARK = "kafka_kshu_defaults"
+_CERT_KEYS = ("kafka_ssl_certfile", "kafka_ssl_keyfile", "kafka_ssl_cafile")
+
+
+def _fill_kshu(db: Session) -> None:
+    """Рабочее подключение КШУ вместо заглушки и пути к сертификатам, которые уже лежат в папке данных."""
+    rows = {r.key: r for r in db.query(MetricsSettings).filter(MetricsSettings.key.like("kafka_%")).all()}
+    if _KSHU_MARK not in rows:
+        servers, protocol = rows["kafka_bootstrap_servers"], rows["kafka_security_protocol"]
+        if (servers.value or "").strip() in ("", _PLACEHOLDER) and (protocol.value or "").upper() in ("", "PLAINTEXT", "SSL"):
+            servers.value = _DEFAULTS["kafka_bootstrap_servers"]["value"]
+            protocol.value = _DEFAULTS["kafka_security_protocol"]["value"]
+        db.add(MetricsSettings(key=_KSHU_MARK, value="1", description="Подключение КШУ подставлено по умолчанию"))
+
+    # Файлы загружены или восстановлены из копии, а пути пустые либо ведут в прежнюю папку Shark.
+    from backend.api.app_settings import _FILES_DIR
+    fresh = not any((rows[k].value or "").strip() for k in _CERT_KEYS)
+    for key in _CERT_KEYS:
+        path = (rows[key].value or "").strip()
+        if (path and not os.path.exists(path)) or (not path and fresh):
+            found = sorted(_FILES_DIR.glob(f"{key}.*")) if _FILES_DIR.is_dir() else []
+            if found:
+                rows[key].value = str(found[0])
+
+
 def _ensure_defaults(db: Session):
     """Заполнить дефолтные настройки при первом запуске (идемпотентно); старые топики по умолчанию — на новые."""
     for key, meta in _DEFAULTS.items():
@@ -102,6 +139,8 @@ def _ensure_defaults(db: Session):
         elif key in _OLD_TOPIC_DEFAULTS and (row.value or "").strip() == _OLD_TOPIC_DEFAULTS[key]:
             row.value = meta["value"]
             row.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    db.flush()
+    _fill_kshu(db)
     db.commit()
 
 

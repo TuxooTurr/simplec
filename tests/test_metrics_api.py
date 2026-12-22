@@ -1,4 +1,9 @@
 """Генератор Метрик ОД: создание и правка метрик, пороги, повторная отправка METADATA/THRESHOLDS после правок."""
+import asyncio
+import json
+import time
+from datetime import timedelta
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -7,7 +12,9 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 import db.metrics_models  # noqa: F401 — регистрирует таблицы метрик в Base
-from backend.api import metrics_builder, metrics_systems
+from agents.metrics_scheduler import MetricsScheduler
+from backend.api import metrics_builder, metrics_settings, metrics_systems
+from db.metrics_models import MetricsSettings
 from db.metrics_models import TestMetric as MetricRow
 from db.postgres import Base, get_db
 
@@ -132,29 +139,163 @@ def test_мигание_по_интервалу_времени(monkeypatch):
     assert health() == 1
 
 
-def test_плановая_отправка_несёт_точки_за_сутки(env, monkeypatch):
-    client, Session, sid, _ = env
-    mid = _metric(client, sid).json()["id"]
-    client.post(f"/api/metrics/systems/{sid}/toggle")
-    sent = []
+TOPICS = ("SNSDELTA.KSHU_METRIC_EVENT.V1", "SNSDELTA.KSHU_METADATA_EVENT.V1", "SNSDELTA.KSHU_THRESHOLDS_EVENT.V1")
+FULL = {
+    "metricName": "CERT-REQUEST-FAIL", "metricType": "Errors", "metricDescription": "Ошибка запроса", "metricUnit": "tps",
+    "objectName": "certificate-service",
+    "values": {"pattern": "constant", "value_min": 7, "value_max": 7},
+    "baseline": {"enabled": True, "calc_method": "fixed", "fixed_value": 2},
+    "thresholds": {"enabled": True, "rows": [{"health_type": 1, "min_value": 0, "max_value": 5},
+                                             {"health_type": 2, "min_value": 5, "max_value": None}]},
+    "health": {"enabled": True, "calc_method": "auto"},
+}
+
+
+@pytest.fixture
+def kafka(env, monkeypatch):
+    """Отправленное в Kafka: [(топик, сообщение, ключ)]; box["fail"] — ошибка брокера."""
+    _, Session, *_ = env
     import agents.kafka_client as kc
-    monkeypatch.setattr(kc.KafkaClient, "send", classmethod(lambda cls, topic, payload, key=None, kafka_cfg=None, **kw:
-                                                            sent.append((topic, payload)) or {"offset": len(sent)}))
     import db.postgres as pg
     monkeypatch.setattr(pg, "SessionLocal", Session)
-    from agents.metrics_scheduler import MetricsScheduler
-    import json
+    box = {"sent": [], "fail": ""}
+
+    def send_many(cls, messages, kafka_cfg=None):
+        if box["fail"]:
+            raise RuntimeError(box["fail"])
+        box["sent"] += [(t, json.loads(p), k) for t, p, k in messages]
+        return [{"topic": t, "offset": i, "partition": 0} for i, (t, *_) in enumerate(messages)]
+    monkeypatch.setattr(kc.KafkaClient, "send_many", classmethod(send_many))
     with Session() as db:
-        db.get(MetricRow, mid).is_active = True
+        db.add(MetricsSettings(key="kafka_bootstrap_servers", value="broker:9093"))
+        for key, topic in zip(("data", "metadata", "thresholds"), TOPICS):
+            db.add(MetricsSettings(key=f"kafka_topic_{key}", value=topic))
+        db.commit()
+    return box
+
+
+def _full(client, sid, **kw):
+    r = client.post(f"/api/metrics/systems/{sid}/metrics", json={**FULL, **kw})
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def test_сообщения_по_образцам_топиков(env, kafka):
+    """Набор полей и типы — как в реальных сообщениях SNSDELTA.KSHU_*_EVENT.V1."""
+    client, _, sid, _ = env
+    m = _full(client, sid)
+    client.post(f"/api/metrics/systems/{sid}/toggle")
+    MetricsScheduler._do_send(m["id"])
+    assert [t for t, *_ in kafka["sent"]] == [TOPICS[1], TOPICS[2], TOPICS[0]]      # описание и пороги — до значения
+    meta, thr, data = (msg for _, msg, _ in kafka["sent"])
+    assert {k for *_, k in kafka["sent"]} == {m["metricHash"]}
+    assert meta == {
+        "version": "1.0", "metric_hash": m["metricHash"], "mon_system_ci": "CI00000002", "it_service_ci": "CI00000001",
+        "object_ci": "CI00000001", "object_id": "certificate-service", "object_name": "certificate-service", "object_type": "service",
+        "metric_id": "CERT-REQUEST-FAIL", "metric_name": "CERT-REQUEST-FAIL", "metric_description": "Ошибка запроса",
+        "metric_type": "Errors", "metric_group": "App", "metric_unit": "tps", "metric_period_sec": 60}
+    assert thr.pop("threshold_ts") == pytest.approx(time.time(), abs=5)
+    assert thr == {"version": "1.0", "metric_hash": m["metricHash"], "combination_selector": "worst", "baseline_deviation": None,
+                   "threshold": [{"max": 5.0, "min": 0.0, "status": "normal"}, {"max": None, "min": 5.0, "status": "warning"}]}
+    (point,) = data["metrics"]["data"]
+    assert point.pop("metric_ts") == pytest.approx(time.time(), abs=5)
+    assert point == {"metric_hash": m["metricHash"], "metric_value": 7.0, "baseline_value": 2.0, "metric_status": "warning"}
+
+
+def test_повторные_отправки_без_ошибки_и_без_лишних_описаний(env, kafka):
+    """Раньше вторая отправка падала: дата с зоной минус дата без зоны, а описание и пороги больше не обновлялись."""
+    client, Session, sid, _ = env
+    mid = _full(client, sid)["id"]
+    client.post(f"/api/metrics/systems/{sid}/toggle")
+    for _ in range(3):
+        MetricsScheduler._do_send(mid)
+    assert [t for t, *_ in kafka["sent"]].count(TOPICS[0]) == 3
+    assert [t for t, *_ in kafka["sent"]].count(TOPICS[1]) == 1
+    assert all(len(msg["metrics"]["data"]) == 1 for t, msg, _ in kafka["sent"] if t == TOPICS[0])
+    logs = client.get(f"/api/metrics/metrics/{mid}/logs").json()["logs"]
+    assert [x["status"] for x in logs] == ["success"] * 3 and logs[0]["sentAt"].endswith("Z")
+    with Session() as db:                                  # сутки прошли — описание и пороги уходят снова
+        m = db.get(MetricRow, mid)
+        m.last_metadata_sent_at = m.last_thresholds_sent_at = m.last_metadata_sent_at - timedelta(hours=25)
         db.commit()
     MetricsScheduler._do_send(mid)
-    MetricsScheduler._do_send(mid)
-    from backend.api.metrics_settings import _DEFAULTS
-    data_topic = _DEFAULTS["kafka_topic_data"]["value"]
-    data = [json.loads(p) for t, p in sent if t == data_topic]
-    assert len(data) == 2
-    assert len(data[0]["metrics"]["data"]) == 1
-    assert len(data[1]["metrics"]["data"]) == 2   # вторая отправка несёт и первую точку (лог теперь пишется)
+    assert [t for t, *_ in kafka["sent"]][-3:] == [TOPICS[1], TOPICS[2], TOPICS[0]]
+
+
+def test_ошибка_kafka_видна_у_метрики(env, kafka):
+    client, _, sid, _ = env
+    mid = _full(client, sid)["id"]
+    kafka["fail"] = "NoBrokersAvailable"
+    r = client.post(f"/api/metrics/metrics/{mid}/send-now").json()
+    assert r["ok"] is False and "NoBrokers" in r["error"]
+    row = client.get(f"/api/metrics/systems/{sid}/metrics").json()["metrics"][0]
+    assert row["last"]["ok"] is False and "NoBrokers" in row["last"]["error"] and row["lastSentAt"] is None
+    kafka["fail"] = ""
+    r = client.post(f"/api/metrics/metrics/{mid}/send-now").json()
+    assert r["ok"] and [x["kind"] for x in r["sent"]] == ["METADATA", "THRESHOLDS", "DATA"]
+    last = client.get(f"/api/metrics/metrics/{mid}").json()["last"]
+    assert (last["value"], last["baseline"], last["health"]) == (7.0, 2.0, 2)
+
+
+def test_без_адреса_kafka_понятная_ошибка(env, monkeypatch):
+    client, _, sid, _ = env
+    import agents.metrics_sender as sender
+    monkeypatch.setattr(sender, "MOCK", False)
+    monkeypatch.setitem(metrics_settings._DEFAULTS, "kafka_bootstrap_servers", {"value": "", "description": ""})
+    mid = _full(client, sid)["id"]
+    assert "Не указан адрес Kafka" in client.post(f"/api/metrics/metrics/{mid}/send-now").json()["error"]
+
+
+def test_включение_метрики_включает_услугу(env):
+    """Раньше метрика выключенной услуги выглядела включённой, но молча не отправлялась."""
+    client, _, sid, _ = env
+    a, b = _full(client, sid)["id"], _full(client, sid, metricName="B")["id"]
+    assert client.post(f"/api/metrics/metrics/{a}/toggle").json() == {"id": a, "isActive": True, "systemActive": True}
+    assert client.get(f"/api/metrics/metrics/{b}").json()["isActive"] is False
+
+
+def test_первая_отправка_сразу(monkeypatch):
+    order = []
+    sched = MetricsScheduler()
+    monkeypatch.setattr(sched, "_do_send", lambda mid: order.append("send"))
+    monkeypatch.setattr(sched, "_get_period", lambda mid: order.append("period"))   # None — метрики нет, цикл завершается
+    asyncio.run(sched._run_metric(1))
+    assert order == ["send", "period"]
+
+
+def test_форма_одним_запросом_и_неверный_раздел_ничего_не_меняет(env):
+    client, _, sid, _ = env
+    m = _full(client, sid)
+    assert m["config"]["thresholds"]["rows"][1]["health_type"] == 2 and m["config"]["baseline"]["fixed_value"] == 2
+    url = f"/api/metrics/metrics/{m['id']}"
+    bad = {"metricName": "Новое", "thresholds": {"enabled": True, "rows": []}}
+    assert client.patch(url, json=bad).status_code == 400
+    assert client.patch(url, json={"thresholds": {"enabled": False}}).status_code == 400     # здоровье «по порогам» без порогов
+    assert client.get(url).json()["metricName"] == "CERT-REQUEST-FAIL"
+    assert client.get(url).json()["config"]["thresholds"]["enabled"] is True
+    assert client.post(f"/api/metrics/systems/{sid}/metrics", json=FULL).status_code == 409  # тот же объект и название
+    renamed = client.patch(url, json={"metricName": "Новое"}).json()
+    assert (renamed["metricId"], renamed["metricHash"]) == ("CERT-REQUEST-FAIL", m["metricHash"])
+    assert client.patch(url, json={"objectName": "другой"}).json()["metricHash"] != m["metricHash"]
+
+
+def test_предпросмотр_формы_не_сохраняет(env):
+    client, Session, sid, _ = env
+    r = client.post(f"/api/metrics/systems/{sid}/preview", json=FULL)
+    assert r.status_code == 200, r.text
+    p = r.json()
+    assert len(p["points"]) == 60 and p["points"][1]["ts"] - p["points"][0]["ts"] == 60
+    assert p["data"]["metrics"]["data"][0]["metric_status"] == "warning" and p["thresholds"]["threshold"][0]["status"] == "normal"
+    with Session() as db:
+        assert db.query(MetricRow).count() == 0
+
+
+def test_всплеск_не_проскакивает_между_отправками():
+    from agents.metrics_message_builder import generate_value
+    # интервал 15 минут, отправка раз в минуту: 5% = 45 с — раньше всплеск мог не попасть ни в одну отправку
+    for start in range(0, 60, 7):
+        vals = [generate_value("spike", 1, 9, spike_interval_min=15, period_sec=60, at=start + i * 60) for i in range(15)]
+        assert 1 <= vals.count(9.0) <= 2
 
 
 def test_sqlite_лог_со_старым_bigint_пересоздаётся(tmp_path, monkeypatch):
@@ -180,3 +321,37 @@ def test_удаление_услуги_останавливает_её_метр�
     ids = [_metric(client, sid, metricName=f"M{i}").json()["id"] for i in range(2)]
     assert client.delete(f"/api/metrics/systems/{sid}").status_code == 200
     assert sorted(sched.stopped) == sorted(ids)
+
+
+def test_метрика_включается_по_одной_и_показывается_честно(env):
+    client, Session, sid, _ = env
+    a, b = (_metric(client, sid, metricName=n, start=False).json() for n in ("A", "B"))
+    with Session() as db:                     # как в старых данных: отметка у метрики стоит, а услуга выключена
+        db.query(MetricRow).update({"is_active": True})
+        db.commit()
+    rows = client.get(f"/api/metrics/systems/{sid}/metrics").json()["metrics"]
+    assert [m["isActive"] for m in rows] == [False, False]
+    assert client.post(f"/api/metrics/metrics/{a['id']}/toggle").json() == {"id": a["id"], "isActive": True, "systemActive": True}
+    on = {m["id"]: m["isActive"] for m in client.get(f"/api/metrics/systems/{sid}/metrics").json()["metrics"]}
+    assert on == {a["id"]: True, b["id"]: False}
+    assert _metric(client, sid, metricName="C", start=False).json()["isActive"] is False     # услуга работает, метрику не запускали
+
+
+def test_создать_и_запустить_включает_услугу(env):
+    client, _, sid, _ = env
+    assert _metric(client, sid, start=True).json()["isActive"] is True
+    assert client.get("/api/metrics/systems").json()["systems"][0]["isActive"] is True
+
+
+def test_график_формы_показывает_весь_цикл(env):
+    client, _, sid, _ = env
+    body = {**FULL, "metricPeriodSec": 60, "health": {"enabled": True, "calc_method": "pattern", "health_pattern": "degrading", "degrade_hours": 4}}
+    pts = client.post(f"/api/metrics/systems/{sid}/preview", json=body).json()["points"]
+    assert pts[0]["health"] == 1 and pts[-1]["health"] == 5 and (pts[1]["ts"] - pts[0]["ts"]) % 60 == 0
+
+
+def test_предпросмотр_переименования_оставляет_идентификатор(env):
+    client, _, sid, _ = env
+    m = _full(client, sid)
+    p = client.post(f"/api/metrics/systems/{sid}/preview?metric_id={m['id']}", json={**FULL, "metricName": "Новое"}).json()
+    assert (p["metadata"]["metric_hash"], p["metadata"]["metric_id"], p["metadata"]["metric_name"]) == (m["metricHash"], m["metricId"], "Новое")

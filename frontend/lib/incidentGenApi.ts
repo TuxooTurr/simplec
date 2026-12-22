@@ -99,14 +99,11 @@ export interface IncResult {
   instruction_error?: string | null;
 }
 
-export interface IncRun { id: string; at: string; preset: string; scenario?: string; topic: string; cis: string[]; results: IncResult[] }
+export interface IncRun { id: string; at: string; preset: string; topic: string; cis: string[]; results: IncResult[] }
 
-export interface IncPreviewItem { ci: string; main: boolean; message: Record<string, unknown>; instruction: string; summary?: string }
 
 export const getIncState = () => call<IncState>("/api/incident-gen/state");
 export const saveIncSettings = (s: IncSettings) => call<{ settings: IncSettings; instructionsBlocked: string }>("/api/incident-gen/settings", "PUT", s);
-export const previewIncidents = (spec: IncSpec) => call<{ total: number; main: number; items: IncPreviewItem[] }>("/api/incident-gen/preview", "POST", spec);
-export const sendIncidents = (spec: IncSpec, preset: string) => call<IncRun>("/api/incident-gen/send", "POST", { spec, preset });
 export const getIncHistory = () => call<{ history: IncRun[] }>("/api/incident-gen/history");
 export const clearIncHistory = () => call<{ history: IncRun[] }>("/api/incident-gen/history", "DELETE");
 export const saveIncPreset = (name: string, spec: IncSpec) => call<{ presets: IncPreset[] }>("/api/incident-gen/presets", "POST", { name, spec });
@@ -121,9 +118,7 @@ export function importIncFile(file: File) {
 }
 export const getKeCatalog = () => call<{ ke: string[] }>("/api/ke-catalog");
 
-// ── Пакет по сценарию: сценарий × КЭ × количество ──
-// Сценарий задаёт виды событий, приоритет, инструкцию и другие инциденты на АС; текст события сервер выбирает случайно
-// из событий сценария, время — момент отправки.
+// ── Инциденты: КЭ + приоритет → сообщение Sber ESM со своим описанием ──
 
 export type IncPriority = "LOW" | "MEDIUM" | "HIGH" | "CRITICAL";
 
@@ -132,43 +127,33 @@ export interface IncService {
   /** Есть ли на стенде логи / метрики по КЭ; null — не отмечено. */
   logs: boolean | null; metrics: boolean | null;
   custom: boolean;
+  /** Описания, которые можно выбрать для инцидента этой КЭ. */
+  events: IncEvent[];
 }
-export type IncServiceBody = Omit<IncService, "custom">;
-
-export interface IncScenario {
-  id: string; name: string; icon: string; short: string; events: string[];
-  priority: IncPriority; instruction: boolean; extra: [number, number];
-  large_scale: boolean; potential_vpi: boolean;
-  /** Сценарий test_sc.json, который покрывает этот. */
-  notebook?: string | null;
-}
+export interface IncEvent { id: string; kind: "monitoring" | "manual" | "alert"; title: string }
+export type IncServiceBody = Omit<IncService, "custom" | "events">;
 
 export interface IncCatalog {
   services: IncService[];
-  scenarios: IncScenario[];
-  /** Сколько разных событий (текстов) под капотом. */
-  events: number;
   priorities: IncPriority[];
   crits: string[];
+  /** Известные значения полей-справочников сообщения (incType, stateCode, …). */
+  fieldOptions: Record<string, string[]>;
+  /** Больше за одну отправку нельзя. */
+  maxTotal: number;
 }
 
-/** Строка КЭ: count 0 — КЭ не участвует; priority и instruction пустые — из сценария. */
-export interface IncPackageItem { ci: string; count: number; priority?: IncPriority | null; instruction?: boolean | null }
-
-export interface IncPackage {
-  scenario: string;
-  items: IncPackageItem[];
-  /** Другие инциденты на АС; пусто — из сценария. */
-  extra_min?: number | null;
-  extra_max?: number | null;
-}
+export type IncMessage = Record<string, unknown>;
+export interface IncAsk { ci: string; priority: IncPriority; event?: string }
+export interface IncBuilt { ci: string; event: string; message: IncMessage; instruction: string }
+export interface IncSendItem { ci: string; message: IncMessage; instruction: string; shift_time: boolean }
 
 export const getIncCatalog = () => call<IncCatalog>("/api/incident-gen/catalog");
-export const previewIncPackage = (p: IncPackage) => call<{ total: number; main: number; items: IncPreviewItem[] }>("/api/incident-gen/package/preview", "POST", p);
-export const sendIncPackage = (p: IncPackage) => call<IncRun>("/api/incident-gen/package/send", "POST", p);
-/** Отправить сообщения предпросмотра как есть (с правками) — без пересборки текстов и времени. */
-export const sendIncBuilt = (scenario: string, items: IncPreviewItem[]) =>
-  call<IncRun>("/api/incident-gen/package/send-built", "POST", { scenario, items });
+/** Собрать инциденты: сколько запрошено, столько и вернётся; used — события КЭ, которые уже в списке (чтобы не повторялись). */
+export const makeIncidents = (items: IncAsk[], used: Record<string, string[]> = {}) =>
+  call<{ items: IncBuilt[] }>("/api/incident-gen/incidents", "POST", { items, used });
+/** Отправить инциденты как есть (с правками). */
+export const sendIncBuilt = (items: IncSendItem[]) => call<IncRun>("/api/incident-gen/package/send-built", "POST", { items });
 export const addIncService = (s: IncServiceBody) => call<{ services: IncService[] }>("/api/incident-gen/services", "POST", s);
 export const editIncService = (ci: string, s: IncServiceBody) => call<{ services: IncService[] }>(`/api/incident-gen/services/${encodeURIComponent(ci)}`, "PUT", s);
 export const deleteIncService = (ci: string) => call<{ services: IncService[] }>(`/api/incident-gen/services/${encodeURIComponent(ci)}`, "DELETE");

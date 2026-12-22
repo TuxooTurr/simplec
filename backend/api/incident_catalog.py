@@ -1,7 +1,7 @@
 """
-Каталог «Генератора инцидентов»: услуги (КЭ), на которые регистрируем тестовые инциденты, и ~20 сценариев событий —
-по образцам реальных инцидентов (без людей и телефонов: везде «Уточняется»). Сценарий для каждого инцидента
-выбирается случайно; время в тексте — момент отправки.
+Каталог «Генератора инцидентов»: услуги (КЭ), на которые регистрируем тестовые инциденты, и ~20 событий —
+по образцам реальных инцидентов (без людей и телефонов: везде «Уточняется»). Событие — это заголовок, описание и
+инструкция одного инцидента; интерфейс подбирает разные события, пользователь может выбрать другое.
 
 Три вида событий:
   • monitoring — авто-инцидент от мониторинга (Zabbix): один хост, несколько хостов кластера, все узлы,
@@ -14,11 +14,6 @@
 КЭ: три встроенные (SERVICES) и свои — команда добавляет их в интерфейсе (data/incident_gen.json, ключ services).
 У КЭ отмечено, есть ли на стенде логи и метрики: от этого зависят проверки «без логов» / «без метрик» из ноутбука
 test_incident_pakage_generator.ipynb — сам инцидент этого не задаёт, задаёт выбор КЭ.
-
-Сценарии (SCENARIOS, 15) — готовые наборы: какие события брать, приоритет, нужна ли инструкция, сколько других
-инцидентов на АС зарегистрировать рядом, «массовый» и «потенциальный ВПИ». Покрывают сочетания ноутбука
-(инструкция × другие инциденты на АС) и добавляют виды событий: один хост, кластер, хост не определён, массовый,
-БД, обращения, алерты Рефлекса, ВПИ, сеть и сертификаты.
 """
 
 from __future__ import annotations
@@ -226,103 +221,13 @@ def scenarios(ci: str) -> list[tuple[str, str, str]]:
             + [("alert", a["id"], a["title"]) for a in ALERT])
 
 
-# ── Сценарии ─────────────────────────────────────────────────────────────────
-# events — из каких событий выбирается случайное для основного инцидента:
-#   "monitoring:*" — любое событие мониторинга, "monitoring:cpu" — конкретное, "monitoring@one|many|all|unknown" — по
-#   масштабу; "manual:own" — обращения по услуге, "manual:outage" / "manual:unclear"; "alert:*", "alert:heap" и т.д.
-# extra — сколько других инцидентов на ту же АС зарегистрировать рядом (случайно от–до, раньше основного, без инструкции).
-# notebook — какой сценарий test_sc.json это покрывает (для сверки).
-
-SCENARIOS: list[dict] = [
-    {"id": "full", "name": "Полный набор данных", "icon": "layers",
-     "short": "Инцидент с инструкцией и другими инцидентами на АС — всё, что нужно для разбора.",
-     "events": ["monitoring:*", "alert:*"], "priority": "MEDIUM", "instruction": True, "extra": [1, 5], "notebook": "all"},
-    {"id": "no-instruction", "name": "Без инструкции", "icon": "file-x",
-     "short": "Инструкции нет, другие инциденты на АС есть: проверка, что разбор идёт без неё.",
-     "events": ["monitoring:*", "alert:*"], "priority": "MEDIUM", "instruction": False, "extra": [1, 5], "notebook": "no-instruction"},
-    {"id": "alone", "name": "Единственный инцидент на АС", "icon": "circle-dot",
-     "short": "С инструкцией, но других инцидентов по услуге нет — история пустая.",
-     "events": ["monitoring:*", "alert:*"], "priority": "MEDIUM", "instruction": True, "extra": [0, 0], "notebook": "no-add_inc"},
-    {"id": "bare", "name": "Только инцидент", "icon": "file",
-     "short": "Ни инструкции, ни других инцидентов: минимум данных.",
-     "events": ["monitoring:*", "alert:*"], "priority": "MEDIUM", "instruction": False, "extra": [0, 0],
-     "notebook": "no-instruction-add_inc"},
-    {"id": "storm", "name": "Серия инцидентов на АС", "icon": "repeat",
-     "short": "Основной и 5–10 похожих инцидентов по той же услуге за последние часы.",
-     "events": ["monitoring@one", "monitoring@many"], "priority": "HIGH", "instruction": True, "extra": [5, 10]},
-    {"id": "one-host", "name": "Сбой одного хоста", "icon": "server",
-     "short": "CPU, диск, память или health-check на одном узле.",
-     "events": ["monitoring@one"], "priority": "HIGH", "instruction": True, "extra": [0, 2]},
-    {"id": "cluster", "name": "Несколько узлов кластера", "icon": "network",
-     "short": "Проблема сразу на 2–3 хостах: CPU кластера, сеть, задержка между ЦОД.",
-     "events": ["monitoring@many"], "priority": "HIGH", "instruction": True, "extra": [1, 3]},
-    {"id": "unknown-host", "name": "Хост не определён", "icon": "help-circle",
-     "short": "Сработал групповой триггер или отставание Kafka — конкретный узел не указан.",
-     "events": ["monitoring@unknown"], "priority": "MEDIUM", "instruction": True, "extra": [0, 2]},
-    {"id": "mass", "name": "Массовый: услуга недоступна", "icon": "siren",
-     "short": "Недоступны все узлы, массовые обращения. Признак «массовый», критичный приоритет.",
-     "events": ["monitoring:all-down", "manual:outage"], "priority": "CRITICAL", "instruction": True, "extra": [3, 6],
-     "large_scale": True},
-    {"id": "database", "name": "Проблемы с базой данных", "icon": "database",
-     "short": "Исчерпан пул соединений или БД недоступна.",
-     "events": ["monitoring:db-pool", "alert:db-down"], "priority": "HIGH", "instruction": True, "extra": [1, 3]},
-    {"id": "user", "name": "Обращение пользователя", "icon": "user-round",
-     "short": "Сотрудник сообщил об ошибке — зарегистрировано вручную.",
-     "events": ["manual:own"], "priority": "MEDIUM", "instruction": True, "extra": [0, 1]},
-    {"id": "unclear", "name": "Непонятные жалобы", "icon": "message-circle-question",
-     "short": "Разные симптомы из разных подразделений, что сломалось — не ясно. Без инструкции.",
-     "events": ["manual:unclear"], "priority": "MEDIUM", "instruction": False, "extra": [1, 3]},
-    {"id": "alert", "name": "Алерт Рефлекса", "icon": "bell-ring",
-     "short": "Алерт с первичным анализом: корневая причина, отклонения, рекомендации.",
-     "events": ["alert:*"], "priority": "HIGH", "instruction": True, "extra": [0, 2]},
-    {"id": "vpi", "name": "Потенциальный ВПИ", "icon": "trending-up",
-     "short": "Рост ошибок или времени ответа — отмечен как потенциально влияющий на клиентов.",
-     "events": ["alert:errors", "alert:latency", "alert:multi"], "priority": "HIGH", "instruction": True, "extra": [1, 3],
-     "potential_vpi": True},
-    {"id": "infra", "name": "Сеть и сертификаты", "icon": "shield-alert",
-     "short": "Потеря пакетов, задержка между ЦОД, истекающий сертификат TLS.",
-     "events": ["monitoring:unreachable", "monitoring:net-latency", "monitoring:cert"], "priority": "LOW",
-     "instruction": True, "extra": [0, 1]},
-]
-
-
-def scenario(sid: str) -> dict:
-    for sc in SCENARIOS:
-        if sc["id"] == sid:
-            return sc
-    raise KeyError(sid)
-
-
-def pool(ci: str, events: list[str]) -> list[tuple[str, str]]:
-    """События сценария для услуги: [(вид, вариант)]. Пустой список — все события услуги."""
-    if not events:
-        return [(k, v) for k, v, _ in scenarios(ci)]
-    out: list[tuple[str, str]] = []
-    for token in events:
-        kind, _, rest = token.partition(":")
-        if "@" in kind:
-            kind, scope = kind.split("@", 1)
-            out += [(kind, m["id"]) for m in MONITORING if m["scope"] == scope]
-        elif kind == "monitoring":
-            out += [(kind, m["id"]) for m in MONITORING if rest in ("*", m["id"])]
-        elif kind == "alert":
-            out += [(kind, a["id"]) for a in ALERT if rest in ("*", a["id"])]
-        elif kind == "manual":
-            items = manual_pool(ci) if rest == "own" else (manual_pool(ci) + MANUAL_COMMON if rest == "*"
-                                                            else [m for m in MANUAL_COMMON if m["id"] == rest])
-            out += [(kind, m["id"]) for m in items]
-    if not out:
-        raise KeyError(",".join(events))
-    return list(dict.fromkeys(out))
+def services_with_events() -> list[dict]:
+    """КЭ со списком их событий (описаний) — для выпадающих списков интерфейса."""
+    return [{**s, "events": [{"id": f"{k}:{v}", "kind": k, "title": t} for k, v, t in scenarios(s["ci"])]} for s in all_services()]
 
 
 def catalog() -> dict:
-    return {"services": all_services(),
-            "scenarios": [{k: sc.get(k) for k in ("id", "name", "icon", "short", "events", "priority", "instruction",
-                                                  "extra", "notebook")}
-                          | {"large_scale": bool(sc.get("large_scale")), "potential_vpi": bool(sc.get("potential_vpi"))}
-                          for sc in SCENARIOS],
-            "events": len(scenarios(SERVICES[0]["ci"])), "crits": CRITS}
+    return {"services": services_with_events(), "crits": CRITS}
 
 
 def _header(svc: dict, now: datetime, inner: str, auto: bool) -> str:

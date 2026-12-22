@@ -104,3 +104,73 @@ def test_старые_топики_заменяются_новыми_ксшу(mo
     assert cfg["kafka_topic_data"] == "SNSDELTA.KSHU_METRIC_EVENT.V1"          # не меняли руками — заменён
     assert cfg["kafka_topic_metadata"] == "MY.CUSTOM.TOPIC"                   # свой — не трогаем
     assert cfg["kafka_topic_thresholds"] == "SNSDELTA.KSHU_THRESHOLDS_EVENT.V1"
+
+
+def _settings_db():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    import db.metrics_models  # noqa: F401
+    from db.postgres import Base
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    return sessionmaker(bind=engine)()
+
+
+def test_заглушка_localhost_заменяется_брокерами_кшу_один_раз(monkeypatch, tmp_path):
+    from db.metrics_models import MetricsSettings
+    from backend.api import app_settings, metrics_settings as S
+    monkeypatch.setattr(app_settings, "_FILES_DIR", tmp_path)
+    monkeypatch.setenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
+    assert S._env_brokers() == S.KSHU_BROKERS
+    monkeypatch.setenv("KAFKA_BOOTSTRAP_SERVERS", "own:9093")
+    assert S._env_brokers() == "own:9093"
+    monkeypatch.setitem(S._DEFAULTS, "kafka_bootstrap_servers", {"value": S.KSHU_BROKERS, "description": ""})
+    monkeypatch.setitem(S._DEFAULTS, "kafka_security_protocol", {"value": "SSL", "description": ""})
+    db = _settings_db()
+    db.add_all([MetricsSettings(key="kafka_bootstrap_servers", value="localhost:9092"),
+                MetricsSettings(key="kafka_security_protocol", value="PLAINTEXT")])
+    db.commit()
+    cfg = S.get_kafka_config(db)
+    assert (cfg["kafka_bootstrap_servers"], cfg["kafka_security_protocol"]) == (S.KSHU_BROKERS, "SSL")
+    S.update_settings(S.SettingsUpdate(settings={"kafka_bootstrap_servers": "localhost:9092"}), db)
+    assert S.get_kafka_config(db)["kafka_bootstrap_servers"] == "localhost:9092"   # введён вручную — остаётся
+
+
+def test_свой_адрес_kafka_не_меняется(monkeypatch, tmp_path):
+    from db.metrics_models import MetricsSettings
+    from backend.api import app_settings, metrics_settings as S
+    monkeypatch.setattr(app_settings, "_FILES_DIR", tmp_path)
+    db = _settings_db()
+    db.add_all([MetricsSettings(key="kafka_bootstrap_servers", value="my:9092"),
+                MetricsSettings(key="kafka_security_protocol", value="PLAINTEXT")])
+    db.commit()
+    cfg = S.get_kafka_config(db)
+    assert (cfg["kafka_bootstrap_servers"], cfg["kafka_security_protocol"]) == ("my:9092", "PLAINTEXT")
+
+
+def test_сертификаты_из_папки_данных_подхватываются(monkeypatch, tmp_path):
+    from db.metrics_models import MetricsSettings
+    from backend.api import app_settings, metrics_settings as S
+    monkeypatch.setattr(app_settings, "_FILES_DIR", tmp_path)
+    for n in ("kafka_ssl_certfile.pem", "kafka_ssl_keyfile.key", "kafka_ssl_cafile.pem"):
+        (tmp_path / n).write_text("x")
+    db = _settings_db()
+    cfg = S.get_kafka_config(db)
+    assert cfg["kafka_ssl_keyfile"] == str(tmp_path / "kafka_ssl_keyfile.key")
+    db.query(MetricsSettings).filter_by(key="kafka_ssl_certfile").one().value = "/старая/папка/kafka_ssl_certfile.pem"
+    db.query(MetricsSettings).filter_by(key="kafka_ssl_cafile").one().value = ""      # CA убрали сами — системные сертификаты
+    db.commit()
+    cfg = S.get_kafka_config(db)
+    assert cfg["kafka_ssl_certfile"] == str(tmp_path / "kafka_ssl_certfile.pem")
+    assert cfg["kafka_ssl_cafile"] == ""
+
+
+def test_значения_генераторов_по_умолчанию_рабочие():
+    """Настройки инцидентов, чата и МПР на чистой установке — те же, что в рабочей копии Shark от 21.12.2026."""
+    from db import incident_chat_store, incident_gen_store, kafka_explorer_store, mpr_gen_store
+    seed = kafka_explorer_store._SEED_CONNECTIONS[0]
+    for st in (incident_gen_store, incident_chat_store, mpr_gen_store):
+        assert st.DEFAULT_SETTINGS["kafka_connection_id"] == seed["id"]
+    assert incident_gen_store.DEFAULT_SETTINGS["topic"] == "repl.sber_esm_input"
+    assert incident_chat_store.DEFAULT_SETTINGS["topic"] == "agent-in"
+    assert mpr_gen_store.DEFAULT_SETTINGS["mpr_topic"] == "REPL.PKAP1173.911_MPR"

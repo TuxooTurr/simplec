@@ -1,113 +1,104 @@
 "use client";
 
 import { useSplitView } from "@/contexts/WorkspaceContext";
-import { useCallback, useEffect, useState } from "react";
-import { AlertTriangle, Check, ChevronRight, Copy, Eye, History, Loader2, Pencil, Plus, Send, Settings2, Trash2 } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { AlertTriangle, Check, ChevronRight, History, Loader2, Pencil, Plus, Send, Settings2, ShoppingBasket, Trash2, X } from "lucide-react";
 import BasketDialog from "@/components/incidents/BasketDialog";
 import Modal from "@/components/ui/Modal";
-import IncidentPreview from "@/components/incidents/IncidentPreview";
+import Toggle from "@/components/ui/Toggle";
 import IncidentGenSettings from "@/components/incidents/IncidentGenSettings";
-import ScenarioIcon from "@/components/incidents/ScenarioIcon";
+import IncidentRow from "@/components/incidents/IncidentRow";
 import ServiceDialog from "@/components/incidents/ServiceDialog";
-import { BTN, BTN_PRIMARY, INPUT } from "@/components/incidents/ui";
+import { ciOf, copyDraft, draftError, freshNumber, newDraft, plural, PRIORITY_LABEL, priorityOf, type Draft } from "@/components/incidents/draft";
+import { Baskets, CARD, CopyButton, ICON_BTN, ICON_BTN_DANGER, PriorityDot, SendBar, ServiceName, Stepper, TITLE } from "@/components/incidents/kit";
+import { BTN, BTN_PRIMARY } from "@/components/incidents/ui";
 import { openForm } from "@/lib/backgroundForms";
 import { notify, onPage } from "@/lib/notifications";
 import {
-  clearIncHistory, deleteIncBasket, deleteIncService, getIncCatalog, getIncHistory, getIncState, previewIncPackage, sendIncBasket,
-  sendIncPackage, type IncBasket, type IncCatalog, type IncPackage, type IncPriority, type IncResult, type IncRun, type IncService, type IncState,
+  clearIncHistory, deleteIncBasket, deleteIncService, getIncCatalog, getIncHistory, getIncState, makeIncidents, sendIncBasket, sendIncBuilt,
+  type IncAsk, type IncBasket, type IncCatalog, type IncMessage, type IncPriority, type IncResult, type IncRun, type IncService, type IncState,
 } from "@/lib/incidentGenApi";
 
-const PRIORITY: Record<IncPriority, string> = { LOW: "Низкий", MEDIUM: "Средний", HIGH: "Высокий", CRITICAL: "Критический" };
-
-/** Результат отправки: по каждому инциденту — номер, сценарий, смещение в Kafka или ошибка, инструкция. */
+/** Результат отправки: по каждому инциденту — заголовок, номер, смещение в Kafka или ошибка, инструкция. */
 function ResultTable({ results }: { results: IncResult[] }) {
-  const [copied, setCopied] = useState(false);
-  const ok = results.filter(r => !r.error);
-  const copy = async () => {
-    try { await navigator.clipboard.writeText(ok.map(r => r.inc).join("\n")); setCopied(true); setTimeout(() => setCopied(false), 1500); }
-    catch { /* браузер не дал доступ к буферу */ }
+  return (
+    <ul className="divide-y divide-border-main">
+      {results.map((r, i) => (
+        <li key={i} className="flex gap-2.5 px-4 py-2.5 text-xs">
+          <span aria-hidden className={`mt-0.5 flex h-4 w-4 flex-none items-center justify-center rounded-full text-white ${r.error ? "bg-red-600" : "bg-green-600"}`}>
+            {r.error ? <X className="h-3 w-3" strokeWidth={3} /> : <Check className="h-3 w-3" strokeWidth={3} />}</span>
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-sm text-text-main" title={r.title}>{r.title}</p>
+            <p className="font-mono text-text-muted">{r.inc} · {r.ci}{!r.error && <span className="font-sans"> · offset {r.offset}</span>}</p>
+            {!r.main && <p className="text-text-muted">Инцидент на другой АС</p>}
+            {r.error && <p className="break-words text-red-600 dark:text-red-400">Не отправлен: {r.error}</p>}
+            {r.hasInstruction && (r.instruction_id ? <p className="text-green-700 dark:text-green-400">Инструкция записана, id {r.instruction_id}</p>
+              : <p className="text-amber-700 dark:text-amber-300">Инструкция: {r.instruction_error || "не записана"}</p>)}
+          </div>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+const COUNTS_KEY = "st_incident_counts";   // сколько инцидентов по КЭ и приоритетам — черновик одного браузера
+const OLD_KEY = "st_incident_form";        // прежний черновик: одна строка на КЭ, без разбивки по приоритетам
+
+/** КЭ → приоритет → сколько инцидентов. */
+type Counts = Record<string, Partial<Record<IncPriority, number>>>;
+const MAX_CELL = 50;
+
+/** Собранные инциденты с правками: переживают переход между разделами (до перезагрузки страницы). */
+let kept: Draft[] = [];
+
+function savedCounts(cat: IncCatalog): Counts {
+  const out: Counts = {};
+  const put = (ci: string, p: IncPriority, n: number) => {
+    if (n > 0 && cat.priorities.includes(p) && cat.services.some(s => s.ci === ci)) out[ci] = { ...out[ci], [p]: Math.min(MAX_CELL, Math.floor(n)) };
   };
-  return (
-    <div>
-      <div className="mb-2 flex items-center gap-3 text-sm">
-        <span className="text-green-700 dark:text-green-400">Отправлено: {ok.length}</span>
-        {results.length > ok.length && <span className="text-red-600 dark:text-red-400">Ошибок: {results.length - ok.length}</span>}
-        <span className="flex-1" />
-        {ok.length > 0 && <button type="button" className={BTN} onClick={() => void copy()}>
-          {copied ? <Check className="w-3.5 h-3.5 text-green-600" /> : <Copy className="w-3.5 h-3.5" />} Номера INC</button>}
-      </div>
-      <div className="max-h-[360px] overflow-auto scrollbar-thin rounded-lg border border-border-main">
-        <table className="w-full text-sm">
-          <thead className="sticky top-0 bg-bg-subtle text-[11px] uppercase tracking-wide text-text-muted">
-            <tr><th className="text-left px-3 py-2">Инцидент</th><th className="text-left px-3 py-2">КЭ</th>
-              <th className="text-left px-3 py-2">Kafka</th><th className="text-left px-3 py-2">Инструкция</th></tr>
-          </thead>
-          <tbody>
-            {results.map((r, i) => (
-              <tr key={i} className="border-t border-border-main align-top">
-                <td className="px-3 py-1.5"><span className="font-mono text-xs text-primary">{r.inc}</span>
-                  {!r.main && <span className="ml-1.5 text-[10px] text-text-muted">другой на АС</span>}
-                  <span className="block text-xs text-text-muted truncate max-w-[380px]" title={r.title}>{r.title}</span></td>
-                <td className="px-3 py-1.5 font-mono text-xs whitespace-nowrap">{r.ci}</td>
-                <td className="px-3 py-1.5 text-xs">{r.error ? <span className="text-red-600 dark:text-red-400">{r.error}</span>
-                  : <span className="text-text-muted">p{r.partition} · offset {r.offset}</span>}</td>
-                <td className="px-3 py-1.5 text-xs">{!r.hasInstruction ? <span className="text-text-muted">—</span>
-                  : r.instruction_id ? <span className="text-green-700 dark:text-green-400">id {r.instruction_id}</span>
-                  : <span className="text-amber-700 dark:text-amber-300">{r.instruction_error || "не записана"}</span>}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-    </div>
-  );
+  try {
+    const now = localStorage.getItem(COUNTS_KEY);
+    if (now) {
+      for (const [ci, row] of Object.entries(JSON.parse(now) as Counts)) for (const p of cat.priorities) put(ci, p, Number(row?.[p]) || 0);
+    } else {
+      const old = JSON.parse(localStorage.getItem(OLD_KEY) || "{}") as { rows?: Record<string, { count?: number; priority?: IncPriority }> };
+      for (const [ci, row] of Object.entries(old.rows ?? {})) put(ci, row.priority || "MEDIUM", Number(row.count) || 0);
+    }
+  } catch { /* черновика нет */ }
+  return out;
 }
 
-const FORM_KEY = "st_incident_form";   // сценарий и строки КЭ — черновик одного браузера
-
-/** Строка КЭ: count 0 — КЭ не регистрируется; priority "" и instruction null — как в сценарии. */
-interface KeRow { count: number; priority: IncPriority | ""; instruction: boolean | null }
-interface Form { scenario: string; rows: Record<string, KeRow> }
-const NO_ROW: KeRow = { count: 0, priority: "", instruction: null };
-
-const STEP = "flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-text-muted";
-const NUM = "inline-flex h-5 w-5 flex-none items-center justify-center rounded-full bg-primary/10 text-[11px] font-bold text-primary";
-
-function plural(n: number, one: string, few: string, many: string) {
-  const m10 = n % 10, m100 = n % 100;
-  return m10 === 1 && m100 !== 11 ? one : m10 >= 2 && m10 <= 4 && (m100 < 10 || m100 >= 20) ? few : many;
+function countOf(drafts: Draft[]): Counts {
+  const out: Counts = {};
+  for (const d of drafts) {
+    const ci = ciOf(d.message), p = priorityOf(d.message);
+    out[ci] = { ...out[ci], [p]: (out[ci]?.[p] ?? 0) + 1 };
+  }
+  return out;
 }
 
-/** Есть ли на стенде логи / метрики по КЭ — маленькая метка. */
-function Flag({ label, value }: { label: string; value: boolean | null }) {
-  if (value === null) return null;
-  return (
-    <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${value
-      ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300"
-      : "bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300"}`}>
-      {value ? label : `без ${label.toLowerCase()}`}
-    </span>
-  );
-}
-
-function extraText(e: [number, number]) {
-  return e[1] === 0 ? "без других на АС" : e[0] === e[1] ? `+${e[0]} на АС` : `+${e[0]}–${e[1]} на АС`;
+/** Чего нет на стенде по КЭ: без логов или метрик агенту нечего разбирать. Когда всё есть, метка не нужна. */
+function Missing({ service }: { service: IncService }) {
+  const no = [service.logs === false && "логов", service.metrics === false && "метрик"].filter(Boolean);
+  return no.length ? <span className="font-sans text-amber-700 dark:text-amber-300">нет {no.join(" и ")}</span> : null;
 }
 
 /**
- * Генератор инцидентов: сценарий (15 готовых наборов) → у каждой КЭ (встроенные и свои) — сколько инцидентов, приоритет
- * и инструкция. Пусто в «Инцидентов» — КЭ не регистрируется.
- * Текст каждого инцидента сервер выбирает случайно из событий сценария, время — момент отправки; рядом с основным
- * регистрируются другие инциденты по той же АС, как в ноутбуке test_incident_pakage_generator. Отправка — сообщениями
- * Sber ESM в Kafka; подключение и SQL инструкций — «Настройки».
+ * Генератор инцидентов: у каждой КЭ — сколько инцидентов какого приоритета. Сколько указано, столько строк и появляется
+ * ниже, у каждой своё описание; КЭ, приоритет, описание и остальные поля правятся в строке. Уходит ровно то, что на экране, —
+ * сообщениями Sber ESM в Kafka; подключение и SQL инструкций — «Настройки».
  */
 export default function IncidentGenSection() {
   const split = useSplitView();
   const [cat, setCat] = useState<IncCatalog | null>(null);
   const [st, setSt] = useState<IncState | null>(null);
-  const [form, setFormState] = useState<Form | null>(null);
+  const [want, setWant] = useState<Counts>({});
+  const [drafts, setDrafts] = useState<Draft[]>(kept);
+  const [allInstr, setAllInstr] = useState(false);
+  const [building, setBuilding] = useState(false);
+  const inFlight = useRef(false);
   const [err, setErr] = useState("");
-  const [busy, setBusy] = useState<"" | "preview" | "send">("");
+  const [busy, setBusy] = useState(false);
   const [run, setRun] = useState<IncRun | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -116,72 +107,83 @@ export default function IncidentGenSection() {
   const [svcDialog, setSvcDialog] = useState<{ editing: IncService | null } | null>(null);
   const [sending, setSending] = useState<string | null>(null);   // id корзины, которая сейчас отправляется
 
-  const setForm = (p: Partial<Form>) => setFormState(prev => {
-    if (!prev) return prev;
-    const v = { ...prev, ...p };
-    try { localStorage.setItem(FORM_KEY, JSON.stringify(v)); } catch { /* приватный режим */ }
-    return v;
-  });
   const load = useCallback(() => {
     getIncState().then(setSt, e => setErr((e as Error).message));
     getIncCatalog().then(c => {
       setCat(c);
-      let saved: Partial<Form> = {};
-      try { saved = JSON.parse(localStorage.getItem(FORM_KEY) || "{}"); } catch { /* черновика нет */ }
-      const known = new Set(c.services.map(s => s.ci));
-      const rows: Record<string, KeRow> = {};
-      for (const [ci, r] of Object.entries(saved.rows ?? {})) {
-        if (known.has(ci)) rows[ci] = { count: Math.min(20, Math.max(0, Number(r.count) || 0)), priority: r.priority ?? "", instruction: r.instruction ?? null };
-      }
-      if (!Object.values(rows).some(r => r.count > 0)) rows[c.services[0].ci] = { ...NO_ROW, ...rows[c.services[0].ci], count: 1 };
-      setFormState({ scenario: c.scenarios.some(s => s.id === saved.scenario) ? saved.scenario! : c.scenarios[0].id, rows });
+      setWant(kept.length ? countOf(kept) : savedCounts(c));
     }, e => setErr((e as Error).message));
   }, []);
   useEffect(() => { load(); }, [load]);
   useEffect(() => { if (historyOpen) getIncHistory().then(r => setHistory(r.history), e => setErr((e as Error).message)); }, [historyOpen]);
+  useEffect(() => { kept = drafts; }, [drafts]);
+  useEffect(() => {
+    if (!cat) return;
+    try { localStorage.setItem(COUNTS_KEY, JSON.stringify(want)); } catch { /* приватный режим */ }
+  }, [want, cat]);
 
-  if (!cat || !st || !form) return (
+  // Список догоняет таблицу: лишние строки убираются с конца, недостающие собирает сервер. Один запрос за раз — быстрый ввод
+  // («1», «12») не плодит лишних: после ответа разница считается заново.
+  useEffect(() => {
+    if (!cat || inFlight.current) return;
+    const have = countOf(drafts);
+    const drop = new Set<number>();
+    const need: IncAsk[] = [];
+    for (const ci of new Set([...Object.keys(want), ...Object.keys(have)])) {
+      for (const p of new Set([...cat.priorities, ...Object.keys(have[ci] ?? {}) as IncPriority[]])) {
+        const diff = (want[ci]?.[p] ?? 0) - (have[ci]?.[p] ?? 0);
+        if (diff < 0) drafts.filter(d => ciOf(d.message) === ci && priorityOf(d.message) === p).slice(diff).forEach(d => drop.add(d.key));
+        for (let i = 0; i < diff; i++) need.push({ ci, priority: p });
+      }
+    }
+    if (drop.size) { setDrafts(prev => prev.filter(d => !drop.has(d.key))); return; }
+    if (!need.length) return;
+    const used: Record<string, string[]> = {};
+    for (const d of drafts) if (d.event) (used[ciOf(d.message)] ??= []).push(d.event);
+    inFlight.current = true; setBuilding(true);
+    makeIncidents(need, used).then(
+      r => { inFlight.current = false; setErr(""); setDrafts(prev => [...prev, ...r.items.map(b => newDraft(b, allInstr))]); },
+      e => { inFlight.current = false; setErr((e as Error).message); setWant(countOf(drafts)); },
+    ).finally(() => setBuilding(false));
+  }, [want, drafts, cat, allInstr]);
+
+  if (!cat || !st) return (
     <div className="flex items-center justify-center h-full">
       {err ? <p className="text-sm text-red-600">{err}</p> : <Loader2 className="w-6 h-6 animate-spin text-primary" />}
     </div>
   );
 
-  const sc = cat.scenarios.find(s => s.id === form.scenario) ?? cat.scenarios[0];
-  const rowOf = (ci: string): KeRow => form.rows[ci] ?? NO_ROW;
-  const active = cat.services.filter(s => rowOf(s.ci).count > 0);
-  const mainTotal = active.reduce((n, s) => n + rowOf(s.ci).count, 0);
-  const minTotal = mainTotal + active.length * sc.extra[0], maxTotal = mainTotal + active.length * sc.extra[1];
-  const wantInstr = active.some(s => rowOf(s.ci).instruction ?? sc.instruction);
-  const pkg: IncPackage = {
-    scenario: sc.id,
-    items: active.map(s => {
-      const r = rowOf(s.ci);
-      return { ci: s.ci, count: r.count, priority: r.priority || null, instruction: r.instruction };
-    }),
+  const rowTotal = (ci: string) => cat.priorities.reduce((n, p) => n + (want[ci]?.[p] ?? 0), 0);
+  const total = Object.keys(want).reduce((n, ci) => n + rowTotal(ci), 0);
+  const setCount = (ci: string, p: IncPriority, value: string) => {
+    const others = total - (want[ci]?.[p] ?? 0);
+    const n = Math.max(0, Math.min(MAX_CELL, cat.maxTotal - others, Math.floor(Number(value) || 0)));
+    setWant(prev => ({ ...prev, [ci]: { ...prev[ci], [p]: n } }));
   };
+  /** Правка строк списка: таблица сверху пересчитывается по ним. */
+  const editDrafts = (next: Draft[]) => { setDrafts(next); setWant(countOf(next)); };
 
-  const patchRow = (ci: string, p: Partial<KeRow>) => setForm({ rows: { ...form.rows, [ci]: { ...rowOf(ci), ...p } } });
+  const invalid = drafts.filter(d => draftError(d)).length;
+  const cis = new Set(drafts.map(d => ciOf(d.message)));
+  const wantInstr = drafts.some(d => d.withInstruction && d.instruction.trim());
 
-  const doPreview = async () => {
-    setBusy("preview"); setErr("");
-    try {
-      const { items } = await previewIncPackage(pkg);
-      openForm(control => <IncidentPreview control={control} items={items} scenario={sc.id} scenarioName={sc.name}
-        topic={st.settings.topic} onSent={setRun} />);
-    } catch (e) { setErr((e as Error).message); }
-    setBusy("");
-  };
   const doSend = async () => {
-    const total = minTotal === maxTotal ? `${minTotal}` : `${minTotal}–${maxTotal}`;
-    if (!confirm(`Зарегистрировать в Sber911 инцидентов: ${total} на ${active.length} ${plural(active.length, "КЭ", "КЭ", "КЭ")} (сценарий «${sc.name}») через топик ${st.settings.topic}?`)) return;
-    setBusy("send"); setErr(""); setRun(null);
-    try { setRun(await sendIncPackage(pkg)); } catch (e) { setErr((e as Error).message); }
-    setBusy("");
+    if (!confirm(`Зарегистрировать в Sber911 ${drafts.length} ${plural(drafts.length, "инцидент", "инцидента", "инцидентов")} через топик ${st.settings.topic}?`)) return;
+    setBusy(true); setErr(""); setRun(null);
+    try {
+      const r = await sendIncBuilt(drafts.map(d => ({ ci: ciOf(d.message), message: d.message, instruction: d.withInstruction ? d.instruction : "", shift_time: !d.datesEdited })));
+      setRun(r);
+      const ok = r.results.filter(x => !x.error).length;
+      notify({ kind: ok === r.results.length ? "success" : "error", title: `Инциденты: отправлено ${ok} из ${r.results.length}`, text: `Топик ${r.topic}`,
+        links: [{ label: "Генераторы событий", href: "/event-generators" }], silent: onPage("/event-generators") });
+      setDrafts(prev => prev.map(d => ({ ...d, message: freshNumber(d.message) })));   // следующая отправка — новые инциденты
+    } catch (e) { setErr((e as Error).message); }
+    setBusy(false);
   };
   const baskets: IncBasket[] = st.baskets ?? [];
   const setBaskets = (b: IncBasket[]) => setSt(prev => (prev ? { ...prev, baskets: b } : prev));
-  const editBasket = (editing: IncBasket | null) => openForm(control => (
-    <BasketDialog control={control} editing={editing} services={cat.services} scenarios={cat.scenarios} onSaved={setBaskets} />
+  const editBasket = (editing: IncBasket | null, initial?: IncMessage[]) => openForm(control => (
+    <BasketDialog control={control} editing={editing} initial={initial} cat={cat} onSaved={setBaskets} />
   ));
   /** Клик по корзине — сразу отправка её инцидентов (без предпросмотра), результат — уведомлением и таблицей. */
   const sendBasket = async (b: IncBasket) => {
@@ -209,212 +211,145 @@ export default function IncidentGenSection() {
     try {
       const r = await deleteIncService(s.ci);
       setCat({ ...cat, services: r.services });
-      const rows = { ...form.rows }; delete rows[s.ci];
-      setForm({ rows });
+      setWant(prev => { const next = { ...prev }; delete next[s.ci]; return next; });
     } catch (e) { setErr((e as Error).message); }
   };
 
+  const inc = (n: number) => `${n} ${plural(n, "инцидент", "инцидента", "инцидентов")}`;
+  const basketOf = (id: string) => baskets.find(b => b.id === id)!;
+  const okRun = run ? run.results.filter(r => !r.error) : [];
+
   return (
     <div className="h-full overflow-y-auto scrollbar-thin">
-      <div className="p-6 space-y-4">
+      <div className="p-6 space-y-5">
         <div className="flex items-center gap-2">
-          <p className="text-sm text-text-muted">Отправьте корзину одним кликом или выберите сценарий и укажите у КЭ, сколько инцидентов завести. Регистрируются по-настоящему
-            (топик <code className="font-mono">{st.settings.topic}</code>).</p>
-          <span className="flex-1" />
+          <p className="min-w-0 flex-1 text-sm text-text-muted">Регистрирует в Sber911 настоящие инциденты: укажите, сколько и какого приоритета нужно на каждую услугу.</p>
           <button type="button" className={BTN} onClick={() => setHistoryOpen(true)}><History className="w-4 h-4" /> История</button>
           <button type="button" className={BTN} onClick={() => setSettingsOpen(true)}><Settings2 className="w-4 h-4" /> Настройки</button>
         </div>
-        {err && <p className="flex items-start gap-2 text-sm text-red-600 dark:text-red-400"><AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" /> {err}</p>}
+        {err && <p role="alert" className="flex items-start gap-2 text-sm text-red-600 dark:text-red-400"><AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" /> {err}</p>}
+
+        <Baskets sending={sending} disabled={busy} onAdd={() => editBasket(null)}
+          onSend={id => void sendBasket(basketOf(id))} onEdit={id => editBasket(basketOf(id))} onRemove={id => void removeBasket(basketOf(id))}
+          items={baskets.map(b => {
+            const codes = [...new Set(b.messages.map(ciOf))].filter(Boolean);
+            return { id: b.id, name: b.name, icon: b.icon, hint: `${inc(b.messages.length)} · ${codes.length} ${plural(codes.length, "услуга", "услуги", "услуг")}`,
+              title: `Отправить ${inc(b.messages.length)}: ${codes.join(", ")}` };
+          })} />
 
         {/* Зона одна — результат отправки сбоку, зон две — под формой */}
-        <div className={run && !split ? "grid grid-cols-[minmax(0,3fr)_minmax(0,2fr)] items-start gap-4" : "space-y-4"}>
-        <div className="space-y-4">
-        <section className="rounded-xl border border-border-main bg-bg-card p-4" aria-labelledby="inc-baskets">
-          <div className="flex items-center gap-2">
-            <h3 id="inc-baskets" className={STEP}>Корзины
-              <span className="font-normal normal-case tracking-normal">· готовые наборы инцидентов с услугами — клик отправляет сразу</span></h3>
-          </div>
-          <div className="mt-3 grid grid-cols-[repeat(auto-fill,minmax(230px,1fr))] gap-2">
-            {baskets.map(b => {
-              const cis = [...new Set(b.messages.map(m => String((m.itService as { code?: string } | undefined)?.code ?? "")))].filter(Boolean);
-              const now = sending === b.id;
-              return (
-                <div key={b.id} className="group relative">
-                  <button type="button" onClick={() => void sendBasket(b)} disabled={!!sending}
-                    title={`Отправить ${b.messages.length} ${plural(b.messages.length, "инцидент", "инцидента", "инцидентов")} в ${st.settings.topic}`}
-                    className="flex w-full items-start gap-2.5 rounded-lg border border-border-main p-2.5 pr-14 text-left transition-colors
-                      hover:border-primary/40 hover:bg-bg-subtle disabled:cursor-wait disabled:opacity-60
-                      focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40">
-                    {now ? <span className="inline-flex h-8 w-8 flex-none items-center justify-center rounded-lg bg-primary text-white">
-                      <Loader2 className="h-4 w-4 animate-spin" /></span> : <ScenarioIcon name={b.icon} />}
-                    <span className="min-w-0">
-                      <span className="block truncate text-sm font-medium leading-tight text-text-main">{b.name}</span>
-                      <span className="mt-0.5 block truncate text-[11px] leading-snug text-text-muted" title={cis.join(", ")}>
-                        {now ? "Отправляю…" : <>{b.messages.length} {plural(b.messages.length, "инцидент", "инцидента", "инцидентов")} · {cis.join(", ")}</>}</span>
-                    </span>
-                  </button>
-                  <span className="absolute right-1.5 top-1.5 flex gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
-                    <button type="button" title="Изменить" aria-label={`Изменить корзину ${b.name}`} onClick={() => editBasket(b)}
-                      className="rounded p-1.5 text-text-muted hover:bg-bg-subtle hover:text-text-main"><Pencil className="h-3.5 w-3.5" /></button>
-                    <button type="button" title="Удалить" aria-label={`Удалить корзину ${b.name}`} onClick={() => void removeBasket(b)}
-                      className="rounded p-1.5 text-text-muted hover:bg-red-50 hover:text-red-500 dark:hover:bg-red-950/40"><Trash2 className="h-3.5 w-3.5" /></button>
-                  </span>
-                </div>
-              );
-            })}
-            <button type="button" onClick={() => editBasket(null)} aria-label="Новая корзина"
-              className="flex items-center justify-center gap-2 rounded-lg border border-dashed border-border-main p-2.5 text-sm text-text-muted
-                transition-colors hover:border-primary/40 hover:bg-bg-subtle hover:text-primary min-h-[58px]
-                focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40">
-              <Plus className="h-4 w-4" /> {baskets.length ? "Корзина" : "Собрать первую корзину"}</button>
-          </div>
-        </section>
-
-        <section className="rounded-xl border border-border-main bg-bg-card p-4" aria-labelledby="inc-step-1">
-          <h3 id="inc-step-1" className={STEP}><span className={NUM}>1</span> Сценарии
-            <span className="font-normal normal-case tracking-normal">· {cat.scenarios.length} шаблонов — тексты выбираются при каждой отправке</span></h3>
-          <div role="radiogroup" aria-labelledby="inc-step-1" className="mt-3 grid grid-cols-[repeat(auto-fill,minmax(230px,1fr))] gap-2">
-            {cat.scenarios.map(s => {
-              const on = s.id === sc.id;
-              return (
-                <button key={s.id} type="button" role="radio" aria-checked={on} onClick={() => setForm({ scenario: s.id })}
-                  className={`flex items-start gap-2.5 rounded-lg border p-2.5 text-left transition-colors
-                    focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40
-                    ${on ? "border-primary bg-primary/5" : "border-border-main hover:border-primary/40 hover:bg-bg-subtle"}`}>
-                  <ScenarioIcon name={s.icon} active={on} />
-                  <span className="min-w-0">
-                    <span className="block text-sm font-medium leading-tight text-text-main">{s.name}</span>
-                    <span className="mt-0.5 block text-[11px] leading-snug text-text-muted line-clamp-2" title={s.short}>{s.short}</span>
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-          <div className="mt-3 flex flex-wrap items-center gap-1.5 text-[11px]">
-            <span className="text-text-muted">По умолчанию:</span>
-            <span className="rounded bg-bg-subtle px-1.5 py-0.5 text-text-main">{PRIORITY[sc.priority]} приоритет</span>
-            <span className="rounded bg-bg-subtle px-1.5 py-0.5 text-text-main">{sc.instruction ? "с инструкцией" : "без инструкции"}</span>
-            <span className="rounded bg-bg-subtle px-1.5 py-0.5 text-text-main">{extraText(sc.extra)}</span>
-            {sc.large_scale && <span className="rounded bg-red-50 px-1.5 py-0.5 text-red-700 dark:bg-red-950/40 dark:text-red-300">массовый</span>}
-            {sc.potential_vpi && <span className="rounded bg-amber-50 px-1.5 py-0.5 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300">потенциальный ВПИ</span>}
-            <button type="button" onClick={() => void doPreview()} disabled={!active.length || !!busy}
-              className="ml-1 inline-flex items-center gap-1 text-primary hover:underline disabled:opacity-50">
-              <Eye className="h-3.5 w-3.5" /> предпросмотр</button>
-          </div>
-        </section>
-
-        <section className="rounded-xl border border-border-main bg-bg-card p-4" aria-labelledby="inc-step-2">
-          <div className="flex items-center gap-2">
-            <h3 id="inc-step-2" className={STEP}><span className={NUM}>2</span> КЭ
-              <span className="font-normal normal-case tracking-normal">· пусто в «Инцидентов» — КЭ не регистрируется</span></h3>
-            <span className="flex-1" />
-            <button type="button" className={BTN} onClick={() => setSvcDialog({ editing: null })}><Plus className="w-4 h-4" /> Своя КЭ</button>
-          </div>
-          <div className="mt-3 overflow-x-auto rounded-lg border border-border-main">
-            <table className="w-full text-sm">
-              <thead className="bg-bg-subtle text-[11px] uppercase tracking-wide text-text-muted">
-                <tr>
-                  <th className="px-3 py-2 text-left font-semibold">КЭ</th>
-                  <th className="w-[96px] px-2 py-2 text-left font-semibold">Инцидентов</th>
-                  <th className="w-[170px] px-2 py-2 text-left font-semibold">Приоритет</th>
-                  <th className="w-[96px] px-2 py-2 text-center font-semibold">Инструкция</th>
-                  <th className="w-[64px] px-2 py-2" aria-label="Действия" />
-                </tr>
-              </thead>
-              <tbody>
-                {cat.services.map(s => {
-                  const r = rowOf(s.ci);
-                  const on = r.count > 0;
-                  const instr = r.instruction ?? sc.instruction;
-                  return (
-                    <tr key={s.ci} className={`border-t border-border-main ${on ? "bg-primary/5" : ""}`}>
-                      <td className="px-3 py-1.5">
-                        <div className="flex min-w-0 items-center gap-2">
-                          <span className="flex-none font-mono text-xs text-primary">{s.ci}</span>
-                          <span className={`min-w-0 truncate ${on ? "text-text-main" : "text-text-muted"}`} title={s.name}>{s.name}</span>
-                          <span className="flex flex-none items-center gap-1">
-                            <Flag label="Логи" value={s.logs} /><Flag label="Метрики" value={s.metrics} />
-                            {s.custom && <span className="rounded bg-bg-subtle px-1.5 py-0.5 text-[10px] text-text-muted">своя</span>}
-                          </span>
-                        </div>
-                      </td>
-                      <td className="px-2 py-1.5">
-                        <input type="number" min={0} max={20} inputMode="numeric" placeholder="—" aria-label={`Инцидентов на ${s.ci}`}
-                          value={r.count || ""} onChange={e => patchRow(s.ci, { count: Math.min(20, Math.max(0, Number(e.target.value) || 0)) })}
-                          className={`${INPUT} py-1 text-center`} />
-                      </td>
-                      <td className="px-2 py-1.5">
-                        <select value={r.priority} aria-label={`Приоритет, ${s.ci}`} disabled={!on} title={r.priority ? undefined : "Как в сценарии"}
-                          onChange={e => patchRow(s.ci, { priority: e.target.value as IncPriority | "" })} className={`${INPUT} py-1 disabled:opacity-50`}>
-                          <option value="">{PRIORITY[sc.priority]}</option>
-                          {cat.priorities.map(p => <option key={p} value={p}>{PRIORITY[p]}</option>)}
-                        </select>
-                      </td>
-                      <td className="px-2 py-1.5 text-center">
-                        <input type="checkbox" checked={instr} disabled={!on} aria-label={`Инструкция, ${s.ci}`}
-                          title={r.instruction === null ? "Как в сценарии" : undefined}
-                          onChange={e => patchRow(s.ci, { instruction: e.target.checked })}
-                          className="h-4 w-4 accent-[var(--color-primary)] disabled:opacity-40" />
-                      </td>
-                      <td className="px-2 py-1.5">
-                        {s.custom && (
-                          <span className="flex justify-end gap-0.5">
-                            <button type="button" title="Изменить" aria-label={`Изменить КЭ ${s.ci}`} onClick={() => setSvcDialog({ editing: s })}
-                              className="rounded p-1.5 text-text-muted hover:bg-bg-subtle hover:text-text-main"><Pencil className="h-3.5 w-3.5" /></button>
-                            <button type="button" title="Удалить" aria-label={`Удалить КЭ ${s.ci}`} onClick={() => void removeService(s)}
-                              className="rounded p-1.5 text-text-muted hover:bg-red-50 hover:text-red-500 dark:hover:bg-red-950/40"><Trash2 className="h-3.5 w-3.5" /></button>
-                          </span>
-                        )}
-                      </td>
+        <div className={run && !split ? "grid grid-cols-[minmax(0,1fr)_340px] items-start gap-4" : "space-y-4"}>
+          <div className="space-y-4">
+            <section className={CARD} aria-labelledby="inc-counts">
+              <div className="flex items-center gap-2 px-4 py-3">
+                <h3 id="inc-counts" className={`${TITLE} flex-1`}>Сколько инцидентов</h3>
+                {total > 0 && <button type="button" className={BTN} onClick={() => { if (confirm("Убрать все инциденты из списка?")) editDrafts([]); }}>Очистить</button>}
+                <button type="button" className={BTN} onClick={() => setSvcDialog({ editing: null })}><Plus className="w-4 h-4" /> Своя КЭ</button>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[680px] table-fixed text-sm">
+                  <thead className="text-xs text-text-muted">
+                    <tr className="border-y border-border-main bg-bg-subtle">
+                      <th className="px-4 py-2 text-left font-medium">Услуга</th>
+                      {cat.priorities.map(p => <th key={p} className="w-[112px] px-1 py-2 font-medium">
+                        <span className="flex items-center justify-center gap-1.5"><PriorityDot priority={p} />{PRIORITY_LABEL[p]}</span></th>)}
+                      <th className="w-[76px] px-2 py-2" aria-label="Действия" />
                     </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-          <p className="mt-2 text-[11px] text-text-muted">Логи и метрики — то, что есть на стенде по КЭ. Проверяете «без логов» — берите КЭ без логов.
-            Рядом с каждым основным инцидентом сценарий заводит {extraText(sc.extra).replace("+", "")} — другие инциденты по той же АС.</p>
-        </section>
+                  </thead>
+                  <tbody>
+                    {cat.services.map(s => (
+                      <tr key={s.ci} className="border-b border-border-main last:border-0">
+                        <td className="px-4 py-2"><ServiceName service={s}><Missing service={s} /></ServiceName></td>
+                        {cat.priorities.map(p => {
+                          const v = want[s.ci]?.[p] ?? 0;
+                          return <td key={p} className="px-1 py-2 text-center"><Stepper value={v} max={Math.min(MAX_CELL, v + cat.maxTotal - total)}
+                            label={`${s.name}, приоритет ${PRIORITY_LABEL[p].toLowerCase()}`} onChange={n => setCount(s.ci, p, String(n))} /></td>;
+                        })}
+                        <td className="px-2 py-2">
+                          {s.custom && (
+                            <span className="flex justify-end">
+                              <button type="button" title="Изменить" aria-label={`Изменить КЭ ${s.ci}`} onClick={() => setSvcDialog({ editing: s })} className={ICON_BTN}><Pencil className="h-3.5 w-3.5" /></button>
+                              <button type="button" title="Удалить" aria-label={`Удалить КЭ ${s.ci}`} onClick={() => void removeService(s)} className={ICON_BTN_DANGER}><Trash2 className="h-3.5 w-3.5" /></button>
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
 
-        <div className="sticky bottom-0 flex flex-wrap items-center gap-3 rounded-xl border border-border-main bg-bg-card px-4 py-3 shadow-sm">
-          <ScenarioIcon name={sc.icon} active />
-          <div className="min-w-0 flex-1 basis-[280px] text-sm">
-            <p className="font-medium text-text-main">{sc.name}</p>
-            <p className="text-xs text-text-muted">
-              {active.length ? <>Основных: {mainTotal} на {active.length} {plural(active.length, "КЭ", "КЭ", "КЭ")}
-                {sc.extra[1] > 0 && <>, других на АС: {sc.extra[0] === sc.extra[1] ? sc.extra[0] : `${sc.extra[0]}–${sc.extra[1]}`} на каждую</>}
-                {" "}· всего {minTotal === maxTotal ? minTotal : `${minTotal}–${maxTotal}`}</> : "Укажите количество инцидентов хотя бы у одной КЭ"}
-            </p>
-            {wantInstr && st.instructionsBlocked && (
-              <p className="text-xs text-amber-700 dark:text-amber-300">Инструкции не запишутся: {st.instructionsBlocked} — задать в «Настройках».</p>
-            )}
+            <section className={CARD} aria-labelledby="inc-list">
+              <div className="flex min-h-[52px] items-center gap-3 border-b border-border-main px-4 py-2">
+                <h3 id="inc-list" className={TITLE}>Что будет отправлено</h3>
+                {building && <Loader2 className="h-4 w-4 animate-spin text-primary" aria-label="Собираю" />}
+                <span className="flex-1" />
+                {drafts.length > 0 && <Toggle label="Все с инструкцией" value={drafts.every(d => d.withInstruction)}
+                  onChange={on => { setAllInstr(on); setDrafts(prev => prev.map(d => ({ ...d, withInstruction: on }))); }} />}
+              </div>
+              {!drafts.length && !building && (
+                <p className="px-6 py-10 text-center text-sm text-text-muted">Прибавьте инциденты в таблице выше, и они появятся здесь, каждый со своим описанием</p>
+              )}
+              <div className="divide-y divide-border-main">
+                {drafts.map((d, i) => (
+                  <IncidentRow key={d.key} index={i} draft={d} cat={cat} instructions
+                    onChange={next => {
+                      // функцией: ответ сервера на смену описания приходит позже, список за это время мог измениться
+                      const was = d.message, now = next.message;
+                      setDrafts(prev => prev.map(x => (x.key === d.key ? next : x)));
+                      if (ciOf(was) !== ciOf(now) || priorityOf(was) !== priorityOf(now)) setWant(prev => {
+                        const a = ciOf(was), pa = priorityOf(was), b = ciOf(now), pb = priorityOf(now);
+                        const out = { ...prev, [a]: { ...prev[a], [pa]: Math.max(0, (prev[a]?.[pa] ?? 0) - 1) } };
+                        return { ...out, [b]: { ...out[b], [pb]: (out[b]?.[pb] ?? 0) + 1 } };
+                      });
+                    }}
+                    onCopy={() => { if (drafts.length < cat.maxTotal) editDrafts([...drafts.slice(0, i + 1), copyDraft(d), ...drafts.slice(i + 1)]); }}
+                    onRemove={() => editDrafts(drafts.filter(x => x.key !== d.key))} />
+                ))}
+              </div>
+            </section>
           </div>
-          <button type="button" className={BTN} disabled={!active.length || !!busy} onClick={() => void doPreview()}>
-            {busy === "preview" ? <Loader2 className="w-4 h-4 animate-spin" /> : <Eye className="w-4 h-4" />} Предпросмотр</button>
-          <button type="button" className={BTN_PRIMARY} disabled={!active.length || !!busy} onClick={() => void doSend()}>
-            {busy === "send" ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
-            {busy === "send" ? "Отправляю…" : "Отправить"}</button>
-        </div>
+
+          {run && (
+            <section className={CARD} aria-labelledby="inc-result" aria-live="polite">
+              <div className="flex min-h-[52px] items-center gap-2 border-b border-border-main px-4 py-2">
+                <div className="min-w-0 flex-1"><h3 id="inc-result" className={TITLE}>Отправлено: {okRun.length} из {run.results.length}</h3>
+                  {run.preset && <p className="truncate text-xs text-text-muted" title={run.preset}>{run.preset}</p>}</div>
+                {okRun.length > 0 && <CopyButton text={okRun.map(r => r.inc).join("\n")} label="Номера" />}
+                <button type="button" title="Закрыть" aria-label="Закрыть результат" onClick={() => setRun(null)} className={ICON_BTN}><X className="h-4 w-4" /></button>
+              </div>
+              <div className="max-h-[560px] overflow-y-auto scrollbar-thin"><ResultTable results={run.results} /></div>
+            </section>
+          )}
         </div>
 
-        {run && (
-          <section className="rounded-xl border border-border-main bg-bg-card p-4">
-            <h3 className="text-sm font-semibold text-text-main mb-3">Результат · {run.preset || "отправка"}</h3>
-            <ResultTable results={run.results} />
-          </section>
-        )}
-        </div>
+        <SendBar title={drafts.length ? `${inc(drafts.length)} на ${cis.size} ${plural(cis.size, "услугу", "услуги", "услуг")}` : "Инциденты не выбраны"}
+          tone={invalid ? "error" : wantInstr && st.instructionsBlocked ? "warn" : "muted"}
+          hint={invalid ? `Заполните отмеченные инциденты: ${invalid}`
+            : wantInstr && st.instructionsBlocked ? `Инструкции не запишутся: ${st.instructionsBlocked}. Это задаётся в «Настройках»`
+            : drafts.length ? `Уйдут в топик ${st.settings.topic}` : "Укажите количество хотя бы у одной услуги"}>
+          <button type="button" className={BTN} disabled={!drafts.length || building} onClick={() => editBasket(null, drafts.map(d => d.message))}>
+            <ShoppingBasket className="w-4 h-4" /> Сохранить как корзину</button>
+          <button type="button" className={BTN_PRIMARY} disabled={!drafts.length || !!invalid || busy || building} onClick={() => void doSend()}>
+            {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
+            {busy ? "Отправляю…" : "Отправить"}</button>
+        </SendBar>
       </div>
 
       <ServiceDialog open={!!svcDialog} editing={svcDialog?.editing ?? null} crits={cat.crits} onClose={() => setSvcDialog(null)}
         onSaved={(services, ci) => {
           const was = svcDialog?.editing?.ci;
           setCat({ ...cat, services });
-          const rows = { ...form.rows };
-          const prev = was ? rows[was] : undefined;
-          if (was) delete rows[was];
-          rows[ci] = prev ?? { ...NO_ROW, count: 1 };
-          setForm({ rows });
+          // Изменили КЭ — её инциденты собираются заново (в описании другие хосты и название).
+          if (was) setDrafts(prev => prev.filter(d => ciOf(d.message) !== was));
+          setWant(prev => {
+            const next = { ...prev };
+            const row = was ? next[was] : undefined;
+            if (was) delete next[was];
+            next[ci] = row ?? { MEDIUM: 1 };
+            return next;
+          });
           setSvcDialog(null);
         }} />
       <Modal open={settingsOpen} onClose={() => setSettingsOpen(false)} title="Генератор инцидентов — настройки" size="max-w-3xl">
@@ -445,7 +380,7 @@ export default function IncidentGenSection() {
                       <span className="text-green-700 dark:text-green-400">{ok}</span>
                       {ok < h.results.length && <span className="text-red-600 dark:text-red-400">· ошибок {h.results.length - ok}</span>}
                     </button>
-                    {openRun === h.id && <div className="mt-3"><ResultTable results={h.results} /></div>}
+                    {openRun === h.id && <div className="mt-3 -mx-3 -mb-3 border-t border-border-main"><ResultTable results={h.results} /></div>}
                   </div>
                 );
               })}

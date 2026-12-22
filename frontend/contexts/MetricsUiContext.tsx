@@ -3,8 +3,7 @@
 /**
  * MetricsUiContext
  *
- * Persists selected service/metric IDs across page navigations so the user
- * returns to the same service+metric view when switching tabs.
+ * Выбранная услуга сохраняется при переходе между разделами.
  */
 
 import { createContext, useContext, useState, ReactNode, Dispatch, SetStateAction } from "react";
@@ -12,25 +11,19 @@ import { createContext, useContext, useState, ReactNode, Dispatch, SetStateActio
 interface MetricsUiCtx {
   selectedServiceId: number | null;
   setSelectedServiceId: Dispatch<SetStateAction<number | null>>;
-  selectedMetricId: number | null;
-  setSelectedMetricId: Dispatch<SetStateAction<number | null>>;
 }
 
 const MetricsUiContext = createContext<MetricsUiCtx>({
   selectedServiceId: null,
   setSelectedServiceId: () => {},
-  selectedMetricId: null,
-  setSelectedMetricId: () => {},
 });
 
 export function MetricsUiProvider({ children }: { children: ReactNode }) {
   const [selectedServiceId, setSelectedServiceId] = useState<number | null>(null);
-  const [selectedMetricId, setSelectedMetricId] = useState<number | null>(null);
 
   return (
     <MetricsUiContext.Provider value={{
       selectedServiceId, setSelectedServiceId,
-      selectedMetricId, setSelectedMetricId,
     }}>
       {children}
     </MetricsUiContext.Provider>
